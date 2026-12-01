@@ -7,10 +7,62 @@ use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::theme::{FONT_SM, OnyxTheme, RADIUS_SM};
 use gpui_kit::{
-    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton, Orientation,
-    ParentElement, Role, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
+    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, Orientation, ParentElement, Role, StatefulInteractiveElement, Styled, Window,
+    WindowControlArea, div, px,
 };
 use std::time::Instant;
+
+/// Horizontal pointer movement in pixels before a tab press enters drag-reorder mode.
+pub(crate) const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+/// Active pointer drag state for reordering a tab within the tab strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TabDragState {
+    pub tab_id: u64,
+    pub origin_index: usize,
+    pub start_x: f32,
+    pub current_x: f32,
+    pub active: bool,
+}
+
+/// Computes the target slot index for a dragged tab given its current index,
+/// the total tab count, the pointer X coordinate, and the window viewport width.
+///
+/// Uses a 25% neighbor-interior hysteresis threshold so reordering feels smooth
+/// without oscillating across slot boundaries.
+#[must_use]
+pub(crate) fn compute_tab_drag_target(
+    current_idx: usize,
+    tab_count: usize,
+    pointer_x: f32,
+    viewport_w: f32,
+) -> usize {
+    if tab_count <= 1 || current_idx >= tab_count {
+        return current_idx.min(tab_count.saturating_sub(1));
+    }
+
+    const STRIP_LEFT_PX: f32 = 8.0;
+    const RESERVED_RIGHT_PX: f32 = 228.0;
+    let avail_w = (viewport_w - STRIP_LEFT_PX - RESERVED_RIGHT_PX).max(110.0);
+    let slot_w = (avail_w / tab_count as f32).clamp(110.0, 236.0);
+
+    let move_right_at = STRIP_LEFT_PX + (current_idx as f32 + 1.25) * slot_w;
+    let move_left_at = STRIP_LEFT_PX + (current_idx as f32 - 0.25) * slot_w;
+
+    if current_idx + 1 < tab_count && pointer_x > move_right_at {
+        let raw = ((pointer_x - STRIP_LEFT_PX - 0.25 * slot_w) / slot_w).floor() as isize;
+        let max_idx = tab_count - 1;
+        usize::try_from(raw)
+            .unwrap_or(max_idx)
+            .clamp(current_idx + 1, max_idx)
+    } else if current_idx > 0 && pointer_x < move_left_at {
+        let raw = ((pointer_x - STRIP_LEFT_PX + 0.25 * slot_w) / slot_w).floor() as isize;
+        usize::try_from(raw).unwrap_or(0).min(current_idx - 1)
+    } else {
+        current_idx
+    }
+}
 
 /// Renders the 40px Win11-style custom titlebar with tabs, quick toggles, and native window controls.
 pub fn render_tab_bar(
@@ -47,6 +99,9 @@ pub fn render_tab_bar(
         }
         let is_active = idx == active_idx;
         let next_is_active = idx + 1 == active_idx;
+        let is_dragging = view
+            .tab_drag
+            .is_some_and(|d| d.active && d.tab_id == tab.id);
         let tab_id = tab.id;
         let drop_path = tab.path.clone();
         let external_drop_path = tab.path.clone();
@@ -77,14 +132,21 @@ pub fn render_tab_bar(
             .px(px(10.0))
             .gap(px(6.0))
             .cursor_pointer()
-            .bg(if is_active {
+            .bg(if is_dragging {
+                theme.bg_elevated()
+            } else if is_active {
                 theme.bg_chrome()
             } else {
                 gpui_kit::transparent_black()
             })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |explorer, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    explorer.switch_tab(tab_id, cx);
+                    explorer.begin_tab_drag(tab_id, f32::from(ev.position.x), cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |explorer, _, _, cx| {
@@ -92,14 +154,13 @@ pub fn render_tab_bar(
                     explorer.close_tab(Some(tab_id), cx);
                 }),
             )
-            .on_click(cx.listener(move |explorer, _, _, cx| {
-                explorer.switch_tab(tab_id, cx);
-            }))
             .on_mouse_move(cx.listener(move |explorer, _, _, cx| {
-                explorer.set_drop_hover(
-                    crate::components::drag_drop::DropTarget::Directory(drop_path.clone()),
-                    cx,
-                );
+                if explorer.tab_drag.is_none() {
+                    explorer.set_drop_hover(
+                        crate::components::drag_drop::DropTarget::Directory(drop_path.clone()),
+                        cx,
+                    );
+                }
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style
@@ -121,7 +182,11 @@ pub fn render_tab_bar(
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
-                .border_color(theme.border_subtle())
+                .border_color(if is_dragging {
+                    theme.accent_bright()
+                } else {
+                    theme.border_subtle()
+                })
                 // Top specular accent matching `tab_bar.slint`
                 .child(
                     div()
@@ -140,8 +205,15 @@ pub fn render_tab_bar(
                         .left(px(0.0))
                         .right(px(0.0))
                         .h(px(2.0))
-                        .bg(theme.bg_chrome()),
+                        .bg(if is_dragging {
+                            theme.bg_elevated()
+                        } else {
+                            theme.bg_chrome()
+                        }),
                 );
+            if is_dragging {
+                tab_card = tab_card.shadow_sm();
+            }
         } else {
             tab_card = tab_card
                 .rounded(px(6.0))
@@ -171,70 +243,6 @@ pub fn render_tab_bar(
             title_el = title_el.font_weight(FontWeight::SEMIBOLD);
         }
         tab_card = tab_card.child(title_el.child(title.clone()));
-
-        if tab_count > 1 && idx > 0 {
-            tab_card = tab_card.child(with_tooltip(
-                div()
-                    .id(("tab-left", tab_id))
-                    .role(Role::Button)
-                    .aria_label("Move tab left")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(RADIUS_SM)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_pressed()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |explorer, _, _, cx| {
-                        cx.stop_propagation();
-                        explorer.reorder_tab(idx, idx - 1, cx);
-                    }))
-                    .child(render_glyph(
-                        OnyxGlyph::ChevronLeft,
-                        px(11.0),
-                        theme.text_muted(),
-                    )),
-                "Move tab left",
-                None,
-                theme,
-            ));
-        }
-
-        if tab_count > 1 && idx + 1 < tab_count {
-            tab_card = tab_card.child(with_tooltip(
-                div()
-                    .id(("tab-right", tab_id))
-                    .role(Role::Button)
-                    .aria_label("Move tab right")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(RADIUS_SM)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_pressed()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |explorer, _, _, cx| {
-                        cx.stop_propagation();
-                        explorer.reorder_tab(idx, idx + 1, cx);
-                    }))
-                    .child(render_glyph(
-                        OnyxGlyph::ChevronRight,
-                        px(11.0),
-                        theme.text_muted(),
-                    )),
-                "Move tab right",
-                None,
-                theme,
-            ));
-        }
 
         if view.dual_pane {
             tab_card = tab_card.child(with_tooltip(
@@ -556,4 +564,26 @@ fn render_closing_tab_slot(
                 .text_color(theme.text_secondary())
                 .child(anim.title.clone()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_tab_drag_target_reorders_with_hysteresis_and_clamping() {
+        // With 3 tabs in a 900px viewport: avail = 900 - 8 - 228 = 664, slot_w = 221.33px
+        // Tab 0 covers [8 .. 229.33], Tab 1 covers [229.33 .. 450.66], Tab 2 covers [450.66 .. 672]
+        assert_eq!(compute_tab_drag_target(0, 3, 180.0, 900.0), 0);
+        // Just inside tab 1 (< 25% past boundary) stays at 0 due to hysteresis
+        assert_eq!(compute_tab_drag_target(0, 3, 240.0, 900.0), 0);
+        // Past 25% into tab 1 (~285px) moves right to index 1
+        assert_eq!(compute_tab_drag_target(0, 3, 300.0, 900.0), 1);
+        // Far right clamps to last index (2)
+        assert_eq!(compute_tab_drag_target(0, 3, 800.0, 900.0), 2);
+        // Moving left from index 2 back into index 0's interior moves to index 0
+        assert_eq!(compute_tab_drag_target(2, 3, 120.0, 900.0), 0);
+        // Single tab stays at index 0
+        assert_eq!(compute_tab_drag_target(0, 1, 500.0, 900.0), 0);
+    }
 }

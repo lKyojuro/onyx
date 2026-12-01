@@ -796,6 +796,7 @@ pub struct OnyxExplorer {
     pub(crate) preview_side: PreviewSide,
     pub(crate) pane_split_ratio: f32,
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
+    pub(crate) tab_drag: Option<crate::components::tab_bar::TabDragState>,
     pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) settings_open: bool,
     pub(crate) batch_rename: Option<BatchRenameState>,
@@ -1029,6 +1030,7 @@ impl OnyxExplorer {
             preview_side: PreviewSide::Right,
             pane_split_ratio: onyx_config::DEFAULT_PANE_SPLIT_RATIO,
             splitter_drag: None,
+            tab_drag: None,
             command_palette: None,
             settings_open: false,
             batch_rename: None,
@@ -2012,6 +2014,78 @@ impl OnyxExplorer {
             SplitterKind::Sidebar => self.sidebar_width = drag.start_sidebar_w,
             SplitterKind::DualPane => self.pane_split_ratio = drag.start_split_ratio,
             SplitterKind::Preview => self.preview_width = drag.start_preview_pref,
+        }
+        cx.notify();
+    }
+
+    // ---- Tab drag-to-reorder ----
+
+    pub(crate) fn begin_tab_drag(&mut self, tab_id: u64, x: f32, cx: &mut Context<Self>) {
+        let tabs = self.tabs.tabs();
+        if tabs.len() <= 1 {
+            return;
+        }
+        let Some(origin_index) = tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.tab_drag = Some(crate::components::tab_bar::TabDragState {
+            tab_id,
+            origin_index,
+            start_x: x,
+            current_x: x,
+            active: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_tab_drag(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.tab_drag else {
+            return;
+        };
+        drag.current_x = x;
+        if !drag.active
+            && (x - drag.start_x).abs() >= crate::components::tab_bar::TAB_DRAG_THRESHOLD_PX
+        {
+            drag.active = true;
+        }
+        self.tab_drag = Some(drag);
+        if !drag.active {
+            return;
+        }
+        let tab_count = self.tabs.tabs().len();
+        if let Some(current_idx) = self.tabs.tabs().iter().position(|t| t.id == drag.tab_id) {
+            let target = crate::components::tab_bar::compute_tab_drag_target(
+                current_idx,
+                tab_count,
+                x,
+                self.viewport_size.0,
+            );
+            if target != current_idx {
+                self.reorder_tab(current_idx, target, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn end_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn cancel_tab_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if let Some(current_idx) = self.tabs.tabs().iter().position(|t| t.id == drag.tab_id) {
+            let origin = drag
+                .origin_index
+                .min(self.tabs.tabs().len().saturating_sub(1));
+            if current_idx != origin {
+                self.reorder_tab(current_idx, origin, cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -7389,6 +7463,15 @@ impl OnyxExplorer {
         // A live splitter drag swallows Escape so the resized boundary snaps back.
         // Any other key reports the drag as finished first, so a release outside the
         // window can never leave the splitter stuck and keyboard input dead.
+        if self.tab_drag.is_some() {
+            if key == "escape" {
+                self.cancel_tab_drag(cx);
+                cx.stop_propagation();
+                return;
+            }
+            self.end_tab_drag(cx);
+        }
+
         if self.splitter_drag.is_some() {
             if key == "escape" {
                 self.cancel_splitter_drag(cx);
@@ -7759,7 +7842,13 @@ impl Render for OnyxExplorer {
             )
             .on_mouse_move(cx.listener(|explorer, ev: &MouseMoveEvent, _, cx| {
                 let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
-                if explorer.splitter_drag.is_some() {
+                if explorer.tab_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        explorer.update_tab_drag(pointer.0, cx);
+                    } else {
+                        explorer.end_tab_drag(cx);
+                    }
+                } else if explorer.splitter_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         explorer.update_splitter_drag(pointer.0, cx);
                     } else {
@@ -7786,6 +7875,7 @@ impl Render for OnyxExplorer {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
+                    explorer.end_tab_drag(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
@@ -7794,6 +7884,7 @@ impl Render for OnyxExplorer {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
+                    explorer.end_tab_drag(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);

@@ -13,7 +13,6 @@ use std::sync::Arc;
 /// Standard Onyx vector icon glyphs matching `icons.slint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OnyxGlyph {
-    ChevronLeft,
     ChevronRight,
     ChevronDown,
     SortAscending,
@@ -71,7 +70,6 @@ impl OnyxGlyph {
     #[must_use]
     pub const fn svg_bytes(self) -> &'static [u8] {
         match self {
-            Self::ChevronLeft => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>"#,
             Self::ChevronRight => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#,
             Self::ChevronDown => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l7 7 7-7"/></svg>"#,
             Self::SortAscending => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 15l7-7 7 7"/></svg>"#,
