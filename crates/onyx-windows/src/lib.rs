@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod com;
 mod console;
 pub mod context_menu;
+pub mod default_explorer;
 pub mod dnd;
 pub mod drives;
 pub mod dwm;
@@ -27,6 +28,7 @@ pub use clipboard::{get_clipboard_files, set_clipboard_files};
 pub use com::ComGuard;
 pub use console::attach_parent_console;
 pub use context_menu::show_context_menu;
+pub use default_explorer::{is_default_file_manager, set_default_file_manager};
 pub use dnd::{
     DragImageSource, DragOutcome, DropEvent, DropTargetGuard, decode_cf_hdrop, encode_cf_hdrop,
     register_file_drop_target, start_external_file_drag,

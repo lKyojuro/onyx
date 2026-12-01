@@ -813,6 +813,7 @@ pub struct OnyxExplorer {
     _single_instance: Option<SingleInstanceServer>,
     /// Listener of `WM_DEVICECHANGE` volume hotplug broadcasts; stops with the explorer.
     _hotplug_watcher: Option<VolumeHotplugWatcher>,
+    pub(crate) is_default_file_manager: bool,
     session_write_gate: Arc<Mutex<()>>,
     layout_touched: bool,
     config_store: ConfigStore,
@@ -1028,6 +1029,7 @@ impl OnyxExplorer {
             deferred_started: false,
             _single_instance: None,
             _hotplug_watcher: None,
+            is_default_file_manager: false,
             session_write_gate: Arc::new(Mutex::new(())),
             layout_touched: false,
             config_store,
@@ -1170,7 +1172,7 @@ impl OnyxExplorer {
         };
 
         // A forwarded file opens its folder with that file revealed.
-        let (directory, selection) = if path.is_dir() {
+        let (directory, selection) = if Self::is_recycle_bin_path(&path) || path.is_dir() {
             (path.clone(), None)
         } else if let Some(parent) = path.parent() {
             (parent.to_path_buf(), Some(path.clone()))
@@ -1983,6 +1985,9 @@ impl OnyxExplorer {
 
         runtime.spawn_blocking(move || {
             let config = store.load_config();
+            let resolved_accent_rgb =
+                crate::theme::resolve_accent_rgb(config.accent_hex.as_deref());
+            let is_default_file_manager = onyx_windows::is_default_file_manager();
             let db_path = store.dir().join("cache").join("folder_sizes.db");
             let size_store = FolderSizeStore::open(&db_path).ok().map(Arc::new);
             let known_folders = enumerate_known_folders();
@@ -2009,6 +2014,8 @@ impl OnyxExplorer {
             let session = store.load_session();
             let _ = tx.send((
                 config,
+                resolved_accent_rgb,
+                is_default_file_manager,
                 session,
                 size_store,
                 known_folders,
@@ -2018,7 +2025,16 @@ impl OnyxExplorer {
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((config, session, size_store, known_folders, drives, sidebar_icons)) = rx.await
+            let Ok((
+                config,
+                resolved_accent_rgb,
+                is_default_file_manager,
+                session,
+                size_store,
+                known_folders,
+                drives,
+                sidebar_icons,
+            )) = rx.await
             else {
                 return;
             };
@@ -2032,6 +2048,8 @@ impl OnyxExplorer {
                 }
                 explorer.theme.dark_mode = settings_overlay::resolve_dark_mode(config.theme);
                 explorer.theme.oled_mode = settings_overlay::resolve_oled_mode(config.theme);
+                explorer.theme.accent_rgb = resolved_accent_rgb;
+                explorer.is_default_file_manager = is_default_file_manager;
                 explorer.config = config;
                 explorer.apply_session_layout(&session, cx);
                 if explorer.config.indexed_search {
@@ -6627,6 +6645,22 @@ impl OnyxExplorer {
         // Start on the first settings control; the header close affordances are
         // reachable with Shift+Tab.
         a11y::open_modal(self, ModalSurface::Settings, 2, window, cx);
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let _ = tx.send(onyx_windows::is_default_file_manager());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(is_default) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    if explorer.is_default_file_manager != is_default {
+                        explorer.is_default_file_manager = is_default;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -6655,6 +6689,66 @@ impl OnyxExplorer {
         self.theme.sync_gpui_theme(Some(window), cx);
         self.persist_config();
         cx.notify();
+    }
+
+    pub fn set_accent_hex(&mut self, accent_hex: Option<String>, cx: &mut Context<Self>) {
+        self.config.accent_hex = accent_hex.clone();
+        self.persist_config();
+        if let Some(hex) = accent_hex {
+            if let Some(rgb_val) = crate::theme::parse_accent_hex(&hex) {
+                self.theme.accent_rgb = rgb_val;
+            }
+            cx.notify();
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let _ = tx.send(crate::theme::resolve_accent_rgb(None));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(rgb_val) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    if explorer.config.accent_hex.is_none() {
+                        explorer.theme.accent_rgb = rgb_val;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_default_file_manager(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = onyx_windows::set_default_file_manager(enable);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                match result {
+                    Ok(()) => {
+                        explorer.is_default_file_manager = enable;
+                        explorer.status_message = Some(if enable {
+                            "Onyx registered as default file manager.".to_string()
+                        } else {
+                            "Restored Windows File Explorer as default.".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        explorer.status_message =
+                            Some(format!("Failed to update default file manager: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_default_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {

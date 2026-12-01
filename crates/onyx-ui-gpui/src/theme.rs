@@ -6,8 +6,90 @@
 
 use gpui_kit::{App, Hsla, Pixels, Window, component::Theme, component::ThemeMode, px, rgb, rgba};
 
-/// Default Onyx steel-blue / aurora accent (`#9eafc5` from `tokens.slint`).
-pub const DEFAULT_ACCENT_RGB: u32 = 0x9eafc5;
+/// Default Windows 11 Dark Fluent accent (`#60cdff`).
+pub const DEFAULT_ACCENT_RGB: u32 = 0x60cdff;
+
+/// User-selectable accent color preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentPreset {
+    pub name: &'static str,
+    pub hex: Option<&'static str>,
+    pub preview_rgb: u32,
+}
+
+/// Curated accent presets shown in Settings (`System` resolves dynamically on a background thread).
+pub const ACCENT_PRESETS: &[AccentPreset] = &[
+    AccentPreset {
+        name: "System",
+        hex: None,
+        preview_rgb: DEFAULT_ACCENT_RGB,
+    },
+    AccentPreset {
+        name: "Windows Blue",
+        hex: Some("#60CDFF"),
+        preview_rgb: 0x60cdff,
+    },
+    AccentPreset {
+        name: "Violet",
+        hex: Some("#B48EFF"),
+        preview_rgb: 0xb48eff,
+    },
+    AccentPreset {
+        name: "Emerald",
+        hex: Some("#4ADE80"),
+        preview_rgb: 0x4ade80,
+    },
+    AccentPreset {
+        name: "Amber",
+        hex: Some("#F5B942"),
+        preview_rgb: 0xf5b942,
+    },
+    AccentPreset {
+        name: "Rose",
+        hex: Some("#F472B6"),
+        preview_rgb: 0xf472b6,
+    },
+    AccentPreset {
+        name: "Coral",
+        hex: Some("#FB7185"),
+        preview_rgb: 0xfb7185,
+    },
+    AccentPreset {
+        name: "Teal",
+        hex: Some("#2DD4BF"),
+        preview_rgb: 0x2dd4bf,
+    },
+    AccentPreset {
+        name: "Graphite",
+        hex: Some("#9EAFC5"),
+        preview_rgb: 0x9eafc5,
+    },
+];
+
+/// Parses an `#RRGGBB` or `RRGGBB` hex string into a 24-bit RGB integer.
+#[must_use]
+pub fn parse_accent_hex(hex: &str) -> Option<u32> {
+    let trimmed = hex.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok()
+}
+
+/// Resolves the effective RGB accent color from an optional configured hex string,
+/// falling back to the Windows DWM system accent color and finally [`DEFAULT_ACCENT_RGB`].
+#[must_use]
+pub fn resolve_accent_rgb(accent_hex: Option<&str>) -> u32 {
+    accent_hex
+        .and_then(parse_accent_hex)
+        .or_else(|| {
+            onyx_windows::detect_system_accent_hex()
+                .as_deref()
+                .and_then(parse_accent_hex)
+        })
+        .unwrap_or(DEFAULT_ACCENT_RGB)
+}
 
 /// Runtime theme state mirroring `OnyxTheme` in `tokens.slint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,14 +142,14 @@ impl OnyxTheme {
         Theme::change(mode, window, cx);
     }
 
-    // ---- Core surfaces (window chrome -> raised panels) ----
+    // ---- Core surfaces (Windows 11 Fluent Dark / Pure Black OLED / Light) ----
 
     #[must_use]
     pub fn bg_base(self) -> Hsla {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x101722).into()
+            rgb(0x191919).into()
         } else {
             rgb(0xedf1f6).into()
         }
@@ -78,7 +160,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x141c29).into()
+            rgb(0x202020).into()
         } else {
             rgb(0xe4eaf2).into()
         }
@@ -89,7 +171,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x182230).into()
+            rgb(0x1c1c1c).into()
         } else {
             rgb(0xe8edf4).into()
         }
@@ -100,7 +182,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x0a0a0a).into()
         } else if self.dark_mode {
-            rgb(0x202a38).into()
+            rgb(0x242424).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -111,7 +193,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x080808).into()
         } else if self.dark_mode {
-            rgb(0x1c2634).into()
+            rgb(0x202020).into()
         } else {
             rgb(0xf5f7fa).into()
         }
@@ -122,7 +204,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x121212).into()
         } else if self.dark_mode {
-            rgb(0x263242).into()
+            rgb(0x2c2c2c).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -133,7 +215,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x181818).into()
         } else if self.dark_mode {
-            rgb(0x2c394b).into()
+            rgb(0x2d2d2d).into()
         } else {
             rgb(0xdfe7f1).into()
         }
@@ -144,7 +226,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x222222).into()
         } else if self.dark_mode {
-            rgb(0x37475c).into()
+            rgb(0x383838).into()
         } else {
             rgb(0xcfdae8).into()
         }
@@ -153,9 +235,9 @@ impl OnyxTheme {
     #[must_use]
     pub fn bg_selected(self) -> Hsla {
         if self.oled_mode {
-            rgb(0x1c232d).into()
+            rgb(0x1f1f1f).into()
         } else if self.dark_mode {
-            rgb(0x35465d).into()
+            rgb(0x323232).into()
         } else {
             rgb(0xd5e0ee).into()
         }
@@ -166,7 +248,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x080808).into()
         } else if self.dark_mode {
-            rgb(0x141e2b).into()
+            rgb(0x272727).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -178,7 +260,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x070707).into()
         } else if self.dark_mode {
-            rgb(0x131d2b).into()
+            rgb(0x1b1b1b).into()
         } else {
             rgb(0xeef2f7).into()
         }
@@ -189,7 +271,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x161616).into()
         } else if self.dark_mode {
-            rgb(0x2b394b).into()
+            rgb(0x323232).into()
         } else {
             rgb(0xdfe7f1).into()
         }
@@ -201,7 +283,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgba(0x000000cc).into()
         } else if self.dark_mode {
-            rgba(0x0d1520c4).into()
+            rgba(0x000000a8).into()
         } else {
             rgba(0x202a3870).into()
         }
@@ -214,7 +296,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x1f1f1f).into()
         } else if self.dark_mode {
-            rgb(0x334154).into()
+            rgb(0x323232).into()
         } else {
             rgb(0xcbd5e2).into()
         }
@@ -225,7 +307,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x363636).into()
         } else if self.dark_mode {
-            rgb(0x586b83).into()
+            rgb(0x4d4d4d).into()
         } else {
             rgb(0x8798ac).into()
         }
@@ -234,7 +316,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn border_specular(self) -> Hsla {
         if self.dark_mode {
-            rgba(0xffffff12).into()
+            rgba(0xffffff10).into()
         } else {
             rgba(0xffffffaa).into()
         }
@@ -254,7 +336,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn text_primary(self) -> Hsla {
         if self.dark_mode {
-            rgb(0xeef3f9).into()
+            rgb(0xffffff).into()
         } else {
             rgb(0x141c29).into()
         }
@@ -263,7 +345,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn text_secondary(self) -> Hsla {
         if self.dark_mode {
-            rgb(0xc0ccdc).into()
+            rgb(0xd2d2d2).into()
         } else {
             rgb(0x3f5065).into()
         }
@@ -272,7 +354,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn text_muted(self) -> Hsla {
         if self.dark_mode {
-            rgb(0xa4b3c6).into()
+            rgb(0x9e9e9e).into()
         } else {
             rgb(0x516177).into()
         }
@@ -282,7 +364,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn text_on_accent(self) -> Hsla {
         if self.dark_mode {
-            rgb(0x141c29).into()
+            rgb(0x000000).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -298,20 +380,12 @@ impl OnyxTheme {
     #[allow(dead_code)]
     #[must_use]
     pub fn accent_effective(self) -> Hsla {
-        if self.dark_mode {
-            self.accent_color()
-        } else {
-            rgb(0x465c78).into()
-        }
+        self.accent_color()
     }
 
     #[must_use]
     pub fn accent_bright(self) -> Hsla {
-        if self.dark_mode {
-            rgb(0xb4c2d4).into()
-        } else {
-            rgb(0x3b516d).into()
-        }
+        self.accent_color()
     }
 
     #[must_use]
@@ -319,7 +393,7 @@ impl OnyxTheme {
         if self.dark_mode {
             rgba((self.accent_rgb << 8) | 0x29).into()
         } else {
-            rgba(0x465c781c).into()
+            rgba((self.accent_rgb << 8) | 0x22).into()
         }
     }
 
@@ -328,14 +402,14 @@ impl OnyxTheme {
         if self.dark_mode {
             rgba((self.accent_rgb << 8) | 0x6b).into()
         } else {
-            rgba(0x465c7866).into()
+            rgba((self.accent_rgb << 8) | 0x77).into()
         }
     }
 
     #[must_use]
     pub fn folder_tint(self) -> Hsla {
         if self.dark_mode {
-            rgb(0xb4c2d4).into()
+            rgb(0xd4d4d4).into()
         } else {
             rgb(0x465c78).into()
         }
@@ -344,7 +418,7 @@ impl OnyxTheme {
     #[must_use]
     pub fn file_tint(self) -> Hsla {
         if self.dark_mode {
-            rgb(0xa4b3c6).into()
+            rgb(0xa6a6a6).into()
         } else {
             rgb(0x516177).into()
         }
@@ -453,7 +527,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x050505).into()
         } else if self.dark_mode {
-            rgb(0x0b1018).into()
+            rgb(0x141414).into()
         } else {
             rgb(0x161f2c).into()
         }
@@ -526,5 +600,16 @@ mod tests {
         assert_ne!(oled.bg_base(), dark.bg_base());
         assert_ne!(oled.bg_surface(), dark.bg_surface());
         assert_ne!(oled.border_subtle(), dark.border_subtle());
+    }
+
+    #[test]
+    fn parse_accent_hex_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_accent_hex("#60CDFF"), Some(0x60cdff));
+        assert_eq!(parse_accent_hex("b48eff"), Some(0xb48eff));
+        assert_eq!(parse_accent_hex("  #4ade80 "), Some(0x4ade80));
+        assert_eq!(parse_accent_hex("#12345"), None);
+        assert_eq!(parse_accent_hex("#1234567"), None);
+        assert_eq!(parse_accent_hex("#GGGGGG"), None);
+        assert_eq!(parse_accent_hex(""), None);
     }
 }

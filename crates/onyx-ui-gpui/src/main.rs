@@ -26,6 +26,9 @@ const MIN_ASYNC_WORKERS: usize = 2;
 const MAX_ASYNC_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 32;
 
+const RECYCLE_BIN_CLSID: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+const THIS_PC_CLSID: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
 /// Parameters of a window launch, after single-instance forwarding was skipped.
 #[derive(Debug, Default)]
 struct WindowLaunch {
@@ -41,6 +44,7 @@ struct WindowLaunch {
 enum Launch {
     Version,
     Smoke,
+    ShellPassthrough(String),
     Window(WindowLaunch),
 }
 
@@ -73,7 +77,32 @@ fn launch_mode() -> AppResult<Launch> {
         }
         return Ok(mode);
     }
+
+    if let Some(raw_path) = launch.explicit_path.as_ref() {
+        let raw_str = raw_path.to_string_lossy();
+        let cleaned = normalize_shell_arg(&raw_str);
+        if cleaned.eq_ignore_ascii_case(RECYCLE_BIN_CLSID) {
+            launch.explicit_path = Some(PathBuf::from("shell:RecycleBinFolder"));
+        } else if cleaned.eq_ignore_ascii_case(THIS_PC_CLSID) {
+            launch.explicit_path = None;
+        } else if cleaned.starts_with("::") {
+            return Ok(Launch::ShellPassthrough(cleaned));
+        } else if cleaned != raw_str {
+            launch.explicit_path = Some(PathBuf::from(cleaned));
+        }
+    }
+
     Ok(Launch::Window(launch))
+}
+
+/// Cleans trailing quotes produced when Windows Shell passes `"C:\"` as `"\"C:\\\""` -> `C:\"`.
+fn normalize_shell_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn set_explicit_path(launch: &mut WindowLaunch, path: PathBuf) -> AppResult<()> {
@@ -84,10 +113,11 @@ fn set_explicit_path(launch: &mut WindowLaunch, path: PathBuf) -> AppResult<()> 
 }
 
 fn default_initial_path(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit
-        && path.is_dir()
-    {
-        return path;
+    if let Some(path) = explicit {
+        let raw = path.to_string_lossy();
+        if raw.eq_ignore_ascii_case("shell:RecycleBinFolder") || path.is_dir() {
+            return path;
+        }
     }
     dirs::home_dir()
         .or_else(|| std::env::current_dir().ok())
@@ -120,6 +150,12 @@ fn main() -> AppResult<()> {
             Ok(())
         }
         Launch::Smoke => build_runtime()?.block_on(smoke_test()),
+        Launch::ShellPassthrough(target) => {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(target)
+                .spawn();
+            Ok(())
+        }
         Launch::Window(launch) => {
             // Warm re-launch: a running Onyx takes the path and this process exits
             // before the Tokio runtime or the GPUI application exists, so a second

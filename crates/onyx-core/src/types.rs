@@ -95,6 +95,8 @@ pub enum DriveKind {
     Network,
     CdRom,
     RamDisk,
+    Cloud,
+    Wsl,
     #[default]
     Unknown,
 }

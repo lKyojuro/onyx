@@ -133,14 +133,6 @@ pub fn render_tab_bar(
                         .right(px(0.0))
                         .h(px(2.0))
                         .bg(theme.bg_chrome()),
-                )
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(theme.accent_bright()),
                 );
         } else {
             tab_card = tab_card

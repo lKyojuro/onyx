@@ -16,7 +16,7 @@ use gpui_kit::{
     component::input::{Input, InputState},
     div, img,
     prelude::FluentBuilder,
-    px, relative, uniform_list,
+    px, uniform_list,
 };
 use onyx_core::{
     FileEntry, GroupByMode, SortColumn, SortDirection, ViewMode, format_bytes, format_timestamp,
@@ -516,7 +516,7 @@ pub fn render_file_pane(
                     .then(|| view.inline_rename_input.clone())
                     .flatten();
                 let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
-                let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                 els.push(
                     render_details_row(
                         pane_id,
@@ -530,7 +530,6 @@ pub fn render_file_pane(
                         rename_input,
                         native_icon,
                         size_label,
-                        size_ratio,
                         show_date_col,
                         show_type_col,
                         size_col_w,
@@ -654,7 +653,7 @@ pub fn render_file_pane(
                             .then(|| view.inline_rename_input.clone())
                             .flatten();
                         let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
-                        let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                        let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                         els.push(
                             render_details_row(
                                 pane_id,
@@ -668,7 +667,6 @@ pub fn render_file_pane(
                                 rename_input,
                                 native_icon,
                                 size_label,
-                                size_ratio,
                                 show_date_col,
                                 show_type_col,
                                 size_col_w,
@@ -930,7 +928,6 @@ fn render_details_row(
     rename_input: Option<Entity<InputState>>,
     native_icon: Option<Arc<RenderImage>>,
     size_label: String,
-    size_ratio: f32,
     show_date_col: bool,
     show_type_col: bool,
     size_col_w: f32,
@@ -1148,38 +1145,23 @@ fn render_details_row(
         );
     }
 
-    // Size + proportional right-aligned fill bar (`file_pane.slint`)
-    let mut size_cell = div()
+    // Size column (clean right-aligned text without proportional background bars)
+    let size_cell = div()
         .relative()
         .flex()
         .items_center()
         .justify_end()
         .w(px(size_col_w))
         .h(px(28.0))
-        .flex_shrink_0();
-
-    if size_ratio > 0.0 {
-        let clamped = size_ratio.clamp(0.04, 1.0);
-        size_cell = size_cell.child(
+        .flex_shrink_0()
+        .child(
             div()
-                .absolute()
-                .right(px(0.0))
-                .top(px(4.0))
-                .bottom(px(4.0))
-                .w(relative(clamped))
-                .rounded(px(3.0))
-                .bg(theme.accent_subtle()),
+                .text_size(FONT_XS)
+                .text_color(theme.text_muted())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(size_label),
         );
-    }
-
-    size_cell = size_cell.child(
-        div()
-            .text_size(FONT_XS)
-            .text_color(theme.text_muted())
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(size_label),
-    );
 
     inner = inner.child(size_cell);
     if is_lead {

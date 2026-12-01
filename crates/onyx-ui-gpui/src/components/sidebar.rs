@@ -9,7 +9,7 @@ use gpui_kit::{
     ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img, px,
 };
 use onyx_config::{SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_QUICK_ACCESS};
-use onyx_core::{KnownFolderKind, format_bytes, normalize_display_path};
+use onyx_core::{DriveKind, KnownFolderKind, format_bytes, normalize_display_path};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -231,10 +231,29 @@ pub fn render_sidebar(
             let drive_drop_hover = view.drag_hover_is(&drive.root);
             let native_icon = view.icons.get(&path_icon_key(&drive.root)).map(Arc::clone);
             let root_display = normalize_display_path(&drive.root);
-            let title = if drive.label.trim().is_empty() {
-                format!("Local Disk ({root_display})")
-            } else {
-                format!("{} ({root_display})", drive.label)
+            let title = match drive.kind {
+                DriveKind::Cloud | DriveKind::Wsl => {
+                    if drive.label.trim().is_empty() {
+                        root_display.clone()
+                    } else {
+                        drive.label.clone()
+                    }
+                }
+                _ => {
+                    if drive.label.trim().is_empty() {
+                        let fallback = match drive.kind {
+                            DriveKind::Fixed => "Local Disk",
+                            DriveKind::Removable => "Removable Drive",
+                            DriveKind::Network => "Network Drive",
+                            DriveKind::CdRom => "CD/DVD Drive",
+                            DriveKind::RamDisk => "RAM Disk",
+                            DriveKind::Cloud | DriveKind::Wsl | DriveKind::Unknown => "Drive",
+                        };
+                        format!("{fallback} ({root_display})")
+                    } else {
+                        format!("{} ({root_display})", drive.label)
+                    }
+                }
             };
             let free_label = if drive.total_bytes == 0 {
                 String::new()
@@ -360,9 +379,10 @@ pub fn render_sidebar(
                         );
                     }),
                 )
-                .child(top_row)
-                // Usage progress bar
-                .child(
+                .child(top_row);
+
+            if drive.total_bytes > 0 {
+                card = card.child(
                     div()
                         .id(("sidebar-drive-usage", idx))
                         .role(Role::ProgressIndicator)
@@ -383,6 +403,7 @@ pub fn render_sidebar(
                                 .bg(bar_color),
                         ),
                 );
+            }
 
             if !free_label.is_empty() {
                 card = card.child(
@@ -424,14 +445,7 @@ pub fn render_sidebar(
                     .child(home_row)
                     .child(fav_col)
                     .child(qa_col)
-                    .child(recycle_row),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .pb(px(10.0))
-                    .pt(px(4.0))
+                    .child(recycle_row)
                     .child(drives_col),
             ),
     )

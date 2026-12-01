@@ -7,7 +7,9 @@ use crate::components::a11y;
 use crate::components::{ActionButtonProps, fluent_action_button, fluent_chip, vertical_divider};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_LG, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::theme::{
+    ACCENT_PRESETS, FONT_LG, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+};
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, px,
@@ -231,6 +233,74 @@ pub fn render_settings_overlay(
     })
     .collect();
 
+    let mut accent_controls: Vec<AnyElement> = Vec::with_capacity(ACCENT_PRESETS.len());
+    let sys_handle = ring.slot();
+    let is_system_accent = config.accent_hex.is_none();
+    accent_controls.push(
+        fluent_chip(
+            "settings-accent-system".into(),
+            "System",
+            is_system_accent,
+            true,
+            theme,
+            Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                explorer.set_accent_hex(None, cx);
+            }))),
+        )
+        .role(Role::RadioButton)
+        .aria_label("Accent color: System")
+        .aria_selected(is_system_accent)
+        .track_focus(&sys_handle)
+        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+        .into_any_element(),
+    );
+
+    for preset in ACCENT_PRESETS {
+        let Some(preset_hex) = preset.hex else {
+            continue;
+        };
+        let handle = ring.slot();
+        let is_active = config
+            .accent_hex
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(preset_hex));
+        let swatch_color = gpui_kit::rgb(preset.preview_rgb);
+        accent_controls.push(
+            div()
+                .id(format!("settings-accent-{}", preset.name))
+                .role(Role::RadioButton)
+                .aria_label(format!("Accent color: {}", preset.name))
+                .aria_selected(is_active)
+                .track_focus(&handle)
+                .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_full()
+                .border_2()
+                .border_color(if is_active {
+                    theme.text_primary()
+                } else {
+                    theme.border_subtle()
+                })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(theme.text_secondary()))
+                .on_click(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_accent_hex(Some(preset_hex.to_string()), cx);
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded_full()
+                        .bg(swatch_color),
+                )
+                .into_any_element(),
+        );
+    }
+
     let view_controls: Vec<AnyElement> = [ViewMode::Details, ViewMode::Grid]
         .into_iter()
         .map(|mode| {
@@ -430,15 +500,21 @@ pub fn render_settings_overlay(
         .w_full()
         .flex_1()
         .min_h(px(0.0))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .p(px(18.0))
         .gap(px(10.0))
         .child(section("APPEARANCE", theme))
         .child(settings_row(
             "Theme",
-            "Choose Dark, Light, or follow the Windows app theme.",
+            "Choose Dark, OLED, Light, or follow the Windows app theme.",
             theme,
             theme_controls,
+        ))
+        .child(settings_row(
+            "Accent color",
+            "Follow Windows accent or pick a highlight color.",
+            theme,
+            accent_controls,
         ))
         .child(settings_row(
             "Default view",
@@ -486,6 +562,18 @@ pub fn render_settings_overlay(
                 .into_iter()
                 .chain(terminal_cycle_controls)
                 .collect(),
+        ))
+        .child(section("SYSTEM", theme))
+        .child(settings_row(
+            "Default file manager",
+            "Open folders and drives in Onyx by default (reversible per-user).",
+            theme,
+            boolean_controls(
+                "settings-default-explorer",
+                "Default file manager",
+                view.is_default_file_manager,
+                OnyxExplorer::set_default_file_manager,
+            ),
         ))
         .child(section("SEARCH INDEXING", theme))
         .child(settings_row(
