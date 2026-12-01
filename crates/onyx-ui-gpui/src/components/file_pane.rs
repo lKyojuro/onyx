@@ -227,8 +227,8 @@ pub fn render_file_pane(
             .w_full()
             .h(px(30.0))
             .flex_shrink_0()
-            .pl(px(10.0))
-            .pr(px(18.0))
+            .pl(px(13.0))
+            .pr(px(15.0))
             .gap(px(4.0))
             .bg(theme.bg_column_header())
             .border_b_1()
@@ -797,7 +797,7 @@ fn column_header_btn(
         .flex_row()
         .items_center()
         .h(px(26.0))
-        .px(px(8.0))
+        .px(px(4.0))
         .gap(px(3.0))
         .rounded(RADIUS_SM)
         .cursor_pointer()
@@ -1123,6 +1123,7 @@ fn render_details_row(
         inner = inner.child(
             div()
                 .w(px(144.0))
+                .px(px(4.0))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1136,6 +1137,7 @@ fn render_details_row(
         inner = inner.child(
             div()
                 .w(px(120.0))
+                .px(px(4.0))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1153,6 +1155,7 @@ fn render_details_row(
         .justify_end()
         .w(px(size_col_w))
         .h(px(28.0))
+        .px(px(4.0))
         .flex_shrink_0()
         .child(
             div()

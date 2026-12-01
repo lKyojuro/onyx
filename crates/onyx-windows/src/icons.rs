@@ -2,10 +2,12 @@
 
 use crate::com::ComGuard;
 use crate::to_wide_null;
-use std::ffi::c_void;
+use onyx_core::{DriveKind, expand_env_vars, normalize_display_path};
+use std::ffi::{OsStr, c_void};
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, MAX_PATH};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
@@ -13,13 +15,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+    ExtractIconExW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
     SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON, SHGetFileInfoW, SHGetStockIconInfo,
-    SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL,
+    SHSTOCKICONID, SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED, SIID_DRIVENET, SIID_DRIVERAM,
+    SIID_DRIVEREMOVE, SIID_RECYCLER, SIID_RECYCLERFULL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 static SHELL_ICON_LOOKUP: Mutex<()> = Mutex::new(());
 
@@ -341,6 +348,299 @@ pub fn extract_path_icon_rgba_sized(path: &Path, is_dir: bool, size: IconSize) -
     decode_icon_rgba(&icon_guard)
 }
 
+struct IconRegGuard(HKEY);
+
+impl Drop for IconRegGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an open registry key handle owned by this guard.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+fn read_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let value_w = value_name.map(|v| to_wide_null(OsStr::new(v)));
+    let value_ptr = value_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+    let mut byte_len: u32 = 0;
+
+    // SAFETY: `subkey_w` and `value_ptr` are valid null-terminated UTF-16 strings (or null for default).
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            value_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&raw mut byte_len),
+        )
+    };
+    if status.is_err() || byte_len < 2 {
+        return None;
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    // SAFETY: `buf` is sized for at least `byte_len` bytes from `RegGetValueW`.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            value_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            Some(&raw mut byte_len),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let decoded = crate::wide_slice_to_string(&buf);
+    (!decoded.trim().is_empty()).then_some(decoded)
+}
+
+fn enum_hkcu_icon_subkeys(subkey: &str) -> Vec<String> {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let mut handle = HKEY::default();
+    // SAFETY: `subkey_w` is null-terminated UTF-16 and `handle` receives the opened key.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            KEY_READ,
+            &raw mut handle,
+        )
+    };
+    if status.is_err() {
+        return Vec::new();
+    }
+    let guard = IconRegGuard(handle);
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name_buf = vec![0u16; (MAX_PATH + 1) as usize];
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: `guard.0` is an open registry key and `name_buf` is a writable UTF-16 buffer.
+        let status = unsafe {
+            RegEnumKeyExW(
+                guard.0,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &raw mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS || status.is_err() {
+            break;
+        }
+        let len = (name_len as usize).min(name_buf.len());
+        names.push(String::from_utf16_lossy(&name_buf[..len]));
+        index = index.saturating_add(1);
+    }
+    names
+}
+
+fn stock_icon_rgba(id: SHSTOCKICONID) -> Option<RgbaIcon> {
+    let _com = ComGuard::init_sta().ok();
+    let mut info = SHSTOCKICONINFO {
+        cbSize: u32::try_from(size_of::<SHSTOCKICONINFO>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` matches `SHSTOCKICONINFO`; returned `HICON` is wrapped in `IconGuard`.
+    let status = unsafe { SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &raw mut info) };
+    if status.is_err() || info.hIcon.is_invalid() {
+        return None;
+    }
+    decode_icon_rgba(&IconGuard(info.hIcon))
+}
+
+/// Parses a Windows `DefaultIcon` string such as `"C:\App\app.exe",-134`,
+/// `C:\WINDOWS\system32\wsl.exe,-1`, or `%SystemRoot%\foo.ico` into `(path, index)`.
+#[must_use]
+pub fn parse_icon_location(location: &str) -> Option<(PathBuf, i32)> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (raw_path, index) = if let Some((left, right)) = trimmed.rsplit_once(',') {
+        let right_trimmed = right.trim().trim_matches('"');
+        if let Ok(parsed) = right_trimmed.parse::<i32>() {
+            (left.trim(), parsed)
+        } else {
+            (trimmed, 0)
+        }
+    } else {
+        (trimmed, 0)
+    };
+
+    let unquoted = raw_path.trim().trim_matches('"').trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_vars(unquoted);
+    Some((PathBuf::from(expanded), index))
+}
+
+/// Extracts an icon bitmap from a Windows icon location string (`"path.exe,-101"` or `.ico`).
+#[must_use]
+pub fn extract_icon_from_location_rgba(location: &str, size: IconSize) -> Option<RgbaIcon> {
+    let (path, index) = parse_icon_location(location)?;
+    if !path.exists() {
+        return None;
+    }
+    let _com = ComGuard::init_sta().ok();
+    let path_w = to_wide_null(path.as_os_str());
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+
+    // SAFETY: `path_w` is null-terminated UTF-16; both output `HICON`s are immediately wrapped in `IconGuard`.
+    let extracted = unsafe {
+        ExtractIconExW(
+            PCWSTR(path_w.as_ptr()),
+            index,
+            Some(&raw mut large),
+            Some(&raw mut small),
+            1,
+        )
+    };
+    let large_guard = (!large.is_invalid()).then_some(IconGuard(large));
+    let small_guard = (!small.is_invalid()).then_some(IconGuard(small));
+
+    if extracted > 0 {
+        let preferred = match size {
+            IconSize::Large => large_guard.as_ref().or(small_guard.as_ref()),
+            IconSize::Small => small_guard.as_ref().or(large_guard.as_ref()),
+        };
+        if let Some(guard) = preferred
+            && let Some(decoded) = decode_icon_rgba(guard)
+        {
+            return Some(decoded);
+        }
+    }
+
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+    {
+        return extract_existing_icon_rgba(&path);
+    }
+
+    None
+}
+
+fn normalize_cmp_path(path: &Path) -> String {
+    normalize_display_path(path)
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn resolve_cloud_namespace_icon(root: &Path) -> Option<RgbaIcon> {
+    let target_norm = normalize_cmp_path(root);
+    for clsid in enum_hkcu_icon_subkeys(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace",
+    ) {
+        let bag_key = format!(r"Software\Classes\CLSID\{clsid}\Instance\InitPropertyBag");
+        let Some(raw_folder) = read_reg_sz(HKEY_CURRENT_USER, &bag_key, Some("TargetFolderPath"))
+        else {
+            continue;
+        };
+        let expanded = expand_env_vars(raw_folder.trim());
+        if normalize_cmp_path(Path::new(&expanded)) != target_norm {
+            continue;
+        }
+        let hkcu_icon = read_reg_sz(
+            HKEY_CURRENT_USER,
+            &format!(r"Software\Classes\CLSID\{clsid}\DefaultIcon"),
+            None,
+        );
+        let hkcr_icon = read_reg_sz(
+            HKEY_CLASSES_ROOT,
+            &format!(r"CLSID\{clsid}\DefaultIcon"),
+            None,
+        );
+        if let Some(icon_loc) = hkcu_icon.or(hkcr_icon)
+            && let Some(icon) = extract_icon_from_location_rgba(&icon_loc, IconSize::Large)
+        {
+            return Some(icon);
+        }
+    }
+
+    let lower_root = target_norm;
+    if lower_root.contains("onedrive")
+        && let Some(icon_loc) = read_reg_sz(
+            HKEY_CLASSES_ROOT,
+            r"CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}\DefaultIcon",
+            None,
+        )
+        && let Some(icon) = extract_icon_from_location_rgba(&icon_loc, IconSize::Large)
+    {
+        return Some(icon);
+    }
+
+    extract_path_icon_rgba(root, true)
+}
+
+fn resolve_wsl_drive_icon() -> Option<RgbaIcon> {
+    if let Some(icon_loc) = read_reg_sz(
+        HKEY_CLASSES_ROOT,
+        r"CLSID\{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}\DefaultIcon",
+        None,
+    ) && let Some(icon) = extract_icon_from_location_rgba(&icon_loc, IconSize::Large)
+    {
+        return Some(icon);
+    }
+
+    for fallback_loc in [
+        r"C:\Windows\System32\wsl.exe,-1",
+        r"C:\Program Files\WSL\wsl.exe,0",
+        r"C:\Windows\System32\wsl.exe,0",
+    ] {
+        if let Some(icon) = extract_icon_from_location_rgba(fallback_loc, IconSize::Large) {
+            return Some(icon);
+        }
+    }
+
+    stock_icon_rgba(SIID_DRIVENET)
+}
+
+/// Extracts the authentic Windows icon for a sidebar drive entry (`Fixed`, `Removable`,
+/// `Network`, `Cloud`, `Wsl`, `CdRom`, `RamDisk`), resolving Cloud Namespace CLSIDs and
+/// WSL Tux artwork instead of generic folder fallbacks.
+#[must_use]
+pub fn extract_drive_icon_rgba(root: &Path, kind: DriveKind) -> Option<RgbaIcon> {
+    match kind {
+        DriveKind::Wsl => resolve_wsl_drive_icon(),
+        DriveKind::Cloud => resolve_cloud_namespace_icon(root),
+        DriveKind::Network => {
+            extract_existing_icon_rgba(root).or_else(|| stock_icon_rgba(SIID_DRIVENET))
+        }
+        DriveKind::Removable => {
+            extract_path_icon_rgba(root, true).or_else(|| stock_icon_rgba(SIID_DRIVEREMOVE))
+        }
+        DriveKind::CdRom => {
+            extract_path_icon_rgba(root, true).or_else(|| stock_icon_rgba(SIID_DRIVECD))
+        }
+        DriveKind::RamDisk => {
+            extract_path_icon_rgba(root, true).or_else(|| stock_icon_rgba(SIID_DRIVERAM))
+        }
+        DriveKind::Fixed | DriveKind::Unknown => {
+            extract_path_icon_rgba(root, true).or_else(|| stock_icon_rgba(SIID_DRIVEFIXED))
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -431,5 +731,37 @@ mod tests {
         )
         .expect("Missing path should fall back to SHGFI_USEFILEATTRIBUTES");
         assert_valid_rgba_icon(&missing_fallback, 32);
+    }
+
+    #[test]
+    fn parse_icon_location_handles_resource_ids_quotes_and_ico_paths() {
+        assert_eq!(
+            parse_icon_location(r"C:\WINDOWS\system32\wsl.exe,-1"),
+            Some((PathBuf::from(r"C:\WINDOWS\system32\wsl.exe"), -1))
+        );
+        assert_eq!(
+            parse_icon_location("\"C:\\Program Files\\WindowsApps\\Apple\\iCloudDrive.exe\",-134"),
+            Some((
+                PathBuf::from(r"C:\Program Files\WindowsApps\Apple\iCloudDrive.exe"),
+                -134
+            ))
+        );
+        assert_eq!(
+            parse_icon_location(r"C:\Icons\custom.ico"),
+            Some((PathBuf::from(r"C:\Icons\custom.ico"), 0))
+        );
+        assert_eq!(parse_icon_location("   "), None);
+    }
+
+    #[test]
+    fn extract_drive_icon_resolves_fixed_and_wsl_icons() {
+        let _shell = shell_icon_guard();
+        let fixed = extract_drive_icon_rgba(Path::new(r"C:\"), DriveKind::Fixed)
+            .expect("Windows should resolve fixed drive icon");
+        assert_valid_rgba_icon(&fixed, 32);
+
+        let wsl = extract_drive_icon_rgba(Path::new(r"\\wsl.localhost\Ubuntu"), DriveKind::Wsl)
+            .expect("Windows should resolve WSL Tux or network fallback icon");
+        assert_valid_rgba_icon(&wsl, 16);
     }
 }

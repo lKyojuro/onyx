@@ -4,15 +4,16 @@
 //! Binary/Document metadata with hex headers, Loading/Error states, and key-value details.
 
 use crate::components::a11y;
+use crate::components::syntax::{token_color, tokenize_line};
+use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph, rgba_pixels_to_render_image};
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
-    AnyElement, Context, ElementId, FocusHandle, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, RenderImage, Role,
-    StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, prelude::FluentBuilder,
-    px, relative,
+    AnyElement, Context, FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled,
+    StyledImage, deferred, div, img, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use onyx_core::{FileEntry, format_bytes, format_timestamp, normalize_display_path};
 use onyx_preview::PreviewContent;
@@ -26,6 +27,8 @@ pub enum PreviewKind {
     None,
     Loading,
     Image,
+    Video,
+    Audio,
     Text,
     Directory,
     Binary,
@@ -44,6 +47,16 @@ pub enum DecodedPreview {
         render_image: Option<Arc<RenderImage>>,
         format: String,
     },
+    /// Video or audio preview with optional poster/album art and native Shell metadata.
+    Media {
+        is_video: bool,
+        kind_label: String,
+        render_image: Option<Arc<RenderImage>>,
+        duration: Option<String>,
+        media_title: Option<String>,
+        summary: String,
+        metadata_fields: Vec<(String, String)>,
+    },
 }
 
 impl std::fmt::Debug for DecodedPreview {
@@ -61,6 +74,24 @@ impl std::fmt::Debug for DecodedPreview {
                 .field("original_height", original_height)
                 .field("has_render_image", &render_image.is_some())
                 .field("format", format)
+                .finish(),
+            Self::Media {
+                is_video,
+                kind_label,
+                render_image,
+                duration,
+                media_title,
+                summary,
+                metadata_fields,
+            } => f
+                .debug_struct("Media")
+                .field("is_video", is_video)
+                .field("kind_label", kind_label)
+                .field("has_render_image", &render_image.is_some())
+                .field("duration", duration)
+                .field("media_title", media_title)
+                .field("summary", summary)
+                .field("metadata_len", &metadata_fields.len())
                 .finish(),
         }
     }
@@ -103,6 +134,8 @@ pub struct PreviewState {
     pub summary: String,
     pub error: String,
     pub image: Option<Arc<RenderImage>>,
+    pub media_duration: Option<String>,
+    pub media_title: Option<String>,
     pub metadata: Vec<(String, String)>,
 }
 
@@ -127,6 +160,8 @@ impl PreviewState {
         self.summary.clear();
         self.error.clear();
         self.image = None;
+        self.media_duration = None;
+        self.media_title = None;
         self.metadata.clear();
 
         let Some(entry) = entry else {
@@ -180,6 +215,31 @@ impl PreviewState {
                     "Dimensions".to_string(),
                     format!("{original_width} × {original_height}"),
                 ));
+            }
+            DecodedPreview::Media {
+                is_video,
+                kind_label,
+                render_image,
+                duration,
+                media_title,
+                summary,
+                metadata_fields,
+            } => {
+                self.kind = if is_video {
+                    PreviewKind::Video
+                } else {
+                    PreviewKind::Audio
+                };
+                self.image = render_image;
+                self.language = kind_label;
+                self.media_duration = duration;
+                self.media_title = media_title;
+                self.summary = summary;
+                for (k, v) in metadata_fields {
+                    if !self.metadata.iter().any(|(ek, _)| ek == &k) {
+                        self.metadata.push((k, v));
+                    }
+                }
             }
             DecodedPreview::Content(content) => match content {
                 PreviewContent::Text {
@@ -318,6 +378,8 @@ pub fn render_quick_look_modal(
         return None;
     }
     let theme = view.theme;
+    let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
+    let settle_mt = px((1.0 - anim_p) * 10.0);
     // Tab order inside Quick Look: open the entry (only present when there is
     // something to open), then close the overlay.
     let ring = &view.modals.quick_look;
@@ -342,6 +404,8 @@ pub fn render_quick_look_modal(
         .max_w(relative(0.88))
         .h(px(580.0))
         .max_h(relative(0.84))
+        .mt(settle_mt)
+        .opacity(0.18 + 0.82 * anim_p)
         .rounded(RADIUS_LG)
         .border_1()
         .border_color(theme.border_strong())
@@ -465,7 +529,7 @@ fn render_preview_surface(
         .flex_row()
         .items_center()
         .w_full()
-        .h(px(48.0))
+        .h(px(44.0))
         .flex_shrink_0()
         .pl(px(14.0))
         .pr(px(10.0))
@@ -491,7 +555,7 @@ fn render_preview_surface(
     }
 
     if is_quick_look && preview.kind != PreviewKind::None {
-        header = header.child(
+        header = header.child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
                     id: "ql-open-btn".into(),
@@ -514,10 +578,13 @@ fn render_preview_surface(
                     .track_focus(focus)
                     .focus_visible(|style| a11y::focus_ring_style(theme, style))
             }),
-        );
+            "Open in default app",
+            Some("Enter"),
+            theme,
+        ));
     }
 
-    header = header.child(
+    header = header.child(with_tooltip(
         fluent_button(
             FluentButtonProps {
                 id: if is_quick_look {
@@ -551,7 +618,14 @@ fn render_preview_surface(
                 .track_focus(focus)
                 .focus_visible(|style| a11y::focus_ring_style(theme, style))
         }),
-    );
+        if is_quick_look {
+            "Close Quick Look"
+        } else {
+            "Close preview pane"
+        },
+        if is_quick_look { Some("Esc") } else { None },
+        theme,
+    ));
 
     let body: AnyElement = match preview.kind {
         PreviewKind::None => div()
@@ -726,6 +800,76 @@ fn render_preview_surface(
                 "preview-text-scroll"
             };
 
+            const MAX_HIGHLIGHTED_LINES: usize = 400;
+            let total_lines = preview.text.lines().count();
+            let mut code_lines = div().flex().flex_col().w_full().gap(px(1.0));
+
+            if preview.text.is_empty() {
+                code_lines = code_lines.child(
+                    div()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child("(Empty file)"),
+                );
+            } else {
+                for (idx, line) in preview.text.lines().take(MAX_HIGHLIGHTED_LINES).enumerate() {
+                    let tokens = tokenize_line(line, &preview.language);
+                    let mut spans = div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap();
+                    if tokens.is_empty() {
+                        spans = spans.child(" ");
+                    } else {
+                        for (kind, text) in tokens {
+                            spans = spans.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(token_color(kind, theme))
+                                    .child(text.to_string()),
+                            );
+                        }
+                    }
+
+                    code_lines = code_lines.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .flex_shrink_0()
+                            .w_full()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .text_color(theme.text_muted())
+                                    .opacity(0.55)
+                                    .child(format!("{}", idx + 1)),
+                            )
+                            .child(spans),
+                    );
+                }
+
+                if total_lines > MAX_HIGHLIGHTED_LINES {
+                    code_lines = code_lines.child(
+                        div()
+                            .pt(px(6.0))
+                            .text_size(FONT_XS)
+                            .text_color(theme.text_muted())
+                            .child(format!(
+                                "… {} more lines omitted from preview.",
+                                total_lines - MAX_HIGHLIGHTED_LINES
+                            )),
+                    );
+                }
+            }
+
             container
                 .child(
                     div()
@@ -744,12 +888,262 @@ fn render_preview_surface(
                         .font_family("Consolas")
                         .text_size(FONT_XS)
                         .text_color(theme.text_primary())
-                        .child(gpui_kit::Text::new(
-                            ElementId::Name(format!("{scroll_id}-text").into()),
-                            preview.text.clone().into(),
-                        )),
+                        .child(code_lines),
                 )
                 .into_any_element()
+        }
+
+        PreviewKind::Video => {
+            let play_id = if is_quick_look {
+                "ql-video-play-btn"
+            } else {
+                "preview-video-play-btn"
+            };
+            let poster_height = if is_quick_look { px(280.0) } else { px(196.0) };
+            let mut poster_box = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h(poster_height)
+                .rounded(RADIUS_MD)
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.bg_surface())
+                .overflow_hidden();
+
+            if let Some(poster) = &preview.image {
+                poster_box = poster_box.child(
+                    img(ImageSource::Render(poster.clone()))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else {
+                poster_box = poster_box.child(render_glyph(
+                    OnyxGlyph::Video,
+                    px(52.0),
+                    theme.accent_color(),
+                ));
+            }
+
+            let play_btn = with_tooltip(
+                div()
+                    .id(play_id)
+                    .role(Role::Button)
+                    .aria_label("Play video in default player")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(50.0))
+                    .h(px(50.0))
+                    .rounded(px(25.0))
+                    .bg(rgba(0x000000aa))
+                    .border_1()
+                    .border_color(rgba(0xffffff55))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme.accent_color())
+                            .border_color(theme.accent_bright())
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|explorer, _, _, cx| {
+                        explorer.open_preview_in_default_app(cx);
+                    }))
+                    .child(div().pl(px(2.0)).child(render_glyph(
+                        OnyxGlyph::Play,
+                        px(20.0),
+                        rgb(0xffffff).into(),
+                    ))),
+                "Play in default video player",
+                None,
+                theme,
+            );
+
+            poster_box = poster_box.child(div().absolute().child(play_btn));
+
+            if let Some(dur) = &preview.media_duration {
+                poster_box = poster_box.child(
+                    div()
+                        .absolute()
+                        .right(px(8.0))
+                        .bottom(px(8.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x000000cc))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(dur.clone()),
+                );
+            }
+
+            let display_title = preview
+                .media_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&preview.title)
+                .to_string();
+
+            let mut container = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .items_center()
+                .justify_center()
+                .p(px(14.0))
+                .gap(px(10.0))
+                .child(poster_box)
+                .child(
+                    div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_MD)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary())
+                        .child(display_title),
+                );
+
+            if !preview.summary.is_empty() {
+                container = container.child(
+                    div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(preview.summary.clone()),
+                );
+            }
+
+            container.into_any_element()
+        }
+
+        PreviewKind::Audio => {
+            let art_size = if is_quick_look { px(164.0) } else { px(136.0) };
+            let mut art_box = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(art_size)
+                .h(art_size)
+                .rounded(RADIUS_LG)
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.bg_surface())
+                .shadow_md()
+                .overflow_hidden();
+
+            if let Some(art) = &preview.image {
+                art_box = art_box.child(
+                    img(ImageSource::Render(art.clone()))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Cover),
+                );
+            } else {
+                art_box = art_box.child(render_glyph(
+                    OnyxGlyph::Music,
+                    px(54.0),
+                    theme.accent_color(),
+                ));
+            }
+
+            let display_title = preview
+                .media_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&preview.title)
+                .to_string();
+
+            let play_id = if is_quick_look {
+                "ql-audio-play-btn"
+            } else {
+                "preview-audio-play-btn"
+            };
+            let mut actions_row =
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(with_tooltip(
+                        fluent_button(
+                            FluentButtonProps {
+                                id: play_id.into(),
+                                glyph: Some(OnyxGlyph::Play),
+                                label: Some("Play"),
+                                active: true,
+                                enabled: true,
+                                compact: true,
+                                min_width: px(76.0),
+                            },
+                            theme,
+                            cx.listener(|explorer, _, _, cx| {
+                                explorer.open_preview_in_default_app(cx);
+                            }),
+                        )
+                        .aria_label("Play audio in default player"),
+                        "Open in default audio player",
+                        None,
+                        theme,
+                    ));
+
+            if let Some(dur) = &preview.media_duration {
+                actions_row = actions_row.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(RADIUS_SM)
+                        .bg(theme.bg_badge())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_secondary())
+                        .child(dur.clone()),
+                );
+            }
+
+            let mut container = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .items_center()
+                .justify_center()
+                .p(px(18.0))
+                .gap(px(10.0))
+                .child(art_box)
+                .child(
+                    div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_MD)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary())
+                        .child(display_title),
+                );
+
+            if !preview.summary.is_empty() {
+                container = container.child(
+                    div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(preview.summary.clone()),
+                );
+            }
+
+            container.child(actions_row).into_any_element()
         }
 
         PreviewKind::Directory | PreviewKind::Binary => {
@@ -865,6 +1259,7 @@ fn render_preview_surface(
             .overflow_y_scroll()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text_muted())
@@ -877,6 +1272,7 @@ fn render_preview_surface(
                     .flex()
                     .flex_row()
                     .items_center()
+                    .flex_shrink_0()
                     .w_full()
                     .gap(px(8.0))
                     .child(
@@ -983,8 +1379,29 @@ mod tests {
         assert_eq!(state.error, "Access denied");
         assert!(state.image.is_none());
 
+        state.apply_decoded(DecodedPreview::Media {
+            is_video: true,
+            kind_label: "Video (MP4)".to_string(),
+            render_image: None,
+            duration: Some("2:15".to_string()),
+            media_title: Some("Clip Title".to_string()),
+            summary: "1920 × 1080 • Video (MP4)".to_string(),
+            metadata_fields: vec![
+                ("Name".to_string(), "ignored-duplicate".to_string()),
+                ("Resolution".to_string(), "1920 × 1080".to_string()),
+            ],
+        });
+        assert_eq!(state.kind, PreviewKind::Video);
+        assert_eq!(state.media_duration.as_deref(), Some("2:15"));
+        assert_eq!(state.media_title.as_deref(), Some("Clip Title"));
+        assert_eq!(
+            state.metadata.iter().filter(|(k, _)| k == "Name").count(),
+            1
+        );
+
         state.reset_for_entry(None);
         assert_eq!(state.kind, PreviewKind::None);
         assert!(state.path.is_none());
+        assert!(state.media_duration.is_none());
     }
 }

@@ -1,0 +1,477 @@
+//! Safe batch renaming engine with live conflict detection, extension preservation,
+//! two-phase cycle-safe execution, and full undo support.
+
+use crate::path_guard::{path_exists_any, validate_item_name};
+use crate::types::OperationReport;
+use crate::undo::UndoAction;
+use onyx_core::{OnyxError, OnyxResult};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Case transformation applied during batch rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaseTransform {
+    #[default]
+    Keep,
+    Lowercase,
+    Uppercase,
+    TitleCase,
+}
+
+/// Configurable rules for [`preview_batch_rename`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchRenameRule {
+    pub find: String,
+    pub replace: String,
+    pub case_sensitive: bool,
+    pub prefix: String,
+    pub suffix: String,
+    pub numbering_start: Option<u32>,
+    pub numbering_pad: usize,
+    pub case_transform: CaseTransform,
+    pub include_extension: bool,
+}
+
+/// Preview entry for a single item in a batch rename operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRenamePreviewItem {
+    pub source: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub changed: bool,
+    pub error: Option<String>,
+}
+
+fn normalize_cmp_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.to_string()
+    }
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let hay_lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    if hay_lower.len() != haystack.len() || needle_lower.len() != needle.len() {
+        // Non-ASCII fallback: case-insensitive match via char indices.
+        let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        if needle_chars.is_empty() {
+            return haystack.to_string();
+        }
+        let hay_chars: Vec<char> = haystack.chars().collect();
+        let mut out = String::with_capacity(haystack.len());
+        let mut i = 0usize;
+        while i < hay_chars.len() {
+            let remaining = &hay_chars[i..];
+            let matched = remaining.len() >= needle_chars.len()
+                && remaining[..needle_chars.len()]
+                    .iter()
+                    .flat_map(|c| c.to_lowercase())
+                    .eq(needle_chars.iter().copied());
+            if matched {
+                out.push_str(replacement);
+                i += needle_chars.len();
+            } else {
+                out.push(hay_chars[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    while let Some(rel) = hay_lower[pos..].find(&needle_lower) {
+        let match_start = pos + rel;
+        out.push_str(&haystack[pos..match_start]);
+        out.push_str(replacement);
+        pos = match_start + needle.len();
+    }
+    out.push_str(&haystack[pos..]);
+    out
+}
+
+fn apply_case_transform(input: &str, transform: CaseTransform) -> String {
+    match transform {
+        CaseTransform::Keep => input.to_string(),
+        CaseTransform::Lowercase => input.to_lowercase(),
+        CaseTransform::Uppercase => input.to_uppercase(),
+        CaseTransform::TitleCase => {
+            let mut out = String::with_capacity(input.len());
+            let mut new_word = true;
+            for ch in input.chars() {
+                if ch.is_alphanumeric() {
+                    if new_word {
+                        for up in ch.to_uppercase() {
+                            out.push(up);
+                        }
+                        new_word = false;
+                    } else {
+                        for low in ch.to_lowercase() {
+                            out.push(low);
+                        }
+                    }
+                } else {
+                    new_word = true;
+                    out.push(ch);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn split_stem_and_ext(name: &str, is_dir: bool, include_extension: bool) -> (&str, Option<&str>) {
+    if is_dir || include_extension {
+        return (name, None);
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+/// Computes a live preview of renamed names for `sources` under `rule`, validating
+/// filenames, intra-batch duplicate collisions, and existing-file collisions.
+#[must_use]
+pub fn preview_batch_rename(
+    sources: &[PathBuf],
+    rule: &BatchRenameRule,
+) -> Vec<BatchRenamePreviewItem> {
+    let source_set: HashSet<String> = sources.iter().map(|p| normalize_cmp_path(p)).collect();
+    let pad = rule.numbering_pad.clamp(1, 8);
+
+    let mut items: Vec<BatchRenamePreviewItem> = sources
+        .iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            let old_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if old_name.is_empty() {
+                return BatchRenamePreviewItem {
+                    source: src.clone(),
+                    old_name,
+                    new_name: String::new(),
+                    changed: false,
+                    error: Some("Invalid source filename".to_string()),
+                };
+            }
+
+            let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+            let (base, ext) = split_stem_and_ext(&old_name, is_dir, rule.include_extension);
+
+            let replaced = if rule.find.is_empty() {
+                base.to_string()
+            } else if rule.case_sensitive {
+                base.replace(&rule.find, &rule.replace)
+            } else {
+                replace_case_insensitive(base, &rule.find, &rule.replace)
+            };
+
+            let transformed = apply_case_transform(&replaced, rule.case_transform);
+            let mut stem_out = format!("{}{}{}", rule.prefix, transformed, rule.suffix);
+            if let Some(start) = rule.numbering_start {
+                let num = start.saturating_add(u32::try_from(idx).unwrap_or(0));
+                if !stem_out.is_empty() && !stem_out.ends_with(['_', '-', ' ']) {
+                    stem_out.push('_');
+                }
+                stem_out.push_str(&format!("{num:0pad$}"));
+            }
+
+            let new_name = match ext {
+                Some(ext) => format!("{stem_out}.{ext}"),
+                None => stem_out,
+            };
+            let changed = new_name != old_name;
+            let error = validate_item_name(&new_name).err().map(|e| e.to_string());
+
+            BatchRenamePreviewItem {
+                source: src.clone(),
+                old_name,
+                new_name,
+                changed,
+                error,
+            }
+        })
+        .collect();
+
+    // Detect target collisions within the batch and against non-batch items on disk.
+    let mut target_counts: HashMap<String, usize> = HashMap::new();
+    for item in &items {
+        if item.error.is_some() {
+            continue;
+        }
+        if let Some(parent) = item.source.parent() {
+            let target = parent.join(&item.new_name);
+            *target_counts
+                .entry(normalize_cmp_path(&target))
+                .or_insert(0) += 1;
+        }
+    }
+
+    for item in &mut items {
+        if item.error.is_some() {
+            continue;
+        }
+        let Some(parent) = item.source.parent() else {
+            item.error = Some("Missing parent directory".to_string());
+            continue;
+        };
+        let target = parent.join(&item.new_name);
+        let key = normalize_cmp_path(&target);
+        if target_counts.get(&key).copied().unwrap_or(0) > 1 {
+            item.error = Some("Duplicate target name in batch".to_string());
+            continue;
+        }
+        if item.changed && !source_set.contains(&key) && path_exists_any(&target) {
+            item.error = Some("A file or folder with this name already exists".to_string());
+        }
+    }
+
+    items
+}
+
+/// Applies validated batch renames using two-phase temporary staging when any target
+/// overlaps another source in the batch (supporting swaps like `a <-> b` cleanly),
+/// and records [`UndoAction::ReverseMoves`] on `OperationReport`.
+pub fn apply_batch_rename_blocking(pairs: &[(PathBuf, String)]) -> OnyxResult<OperationReport> {
+    if pairs.is_empty() {
+        return Ok(OperationReport::default());
+    }
+
+    let mut report = OperationReport::default();
+    let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+
+    for (src, new_name) in pairs {
+        validate_item_name(new_name)?;
+        if !path_exists_any(src) {
+            return Err(OnyxError::NotFound { path: src.clone() });
+        }
+        let parent = src.parent().ok_or_else(|| OnyxError::InvalidPath {
+            message: format!("Cannot determine parent directory of '{}'", src.display()),
+        })?;
+        let target = parent.join(new_name);
+        if src
+            .file_name()
+            .is_some_and(|existing| existing.to_string_lossy() == *new_name)
+        {
+            report.skipped.push(src.clone());
+            continue;
+        }
+        let key = normalize_cmp_path(&target);
+        if !seen_targets.insert(key) {
+            return Err(OnyxError::AlreadyExists { path: target });
+        }
+        pending.push((src.clone(), target));
+    }
+
+    if pending.is_empty() {
+        return Ok(report);
+    }
+
+    let source_keys: HashSet<String> = pending
+        .iter()
+        .map(|(src, _)| normalize_cmp_path(src))
+        .collect();
+    let target_keys: HashSet<String> = pending
+        .iter()
+        .map(|(_, dst)| normalize_cmp_path(dst))
+        .collect();
+    let has_overlap = pending
+        .iter()
+        .any(|(_, dst)| source_keys.contains(&normalize_cmp_path(dst)));
+
+    // Verify no non-batch destination already exists on disk.
+    for (_, dst) in &pending {
+        if !source_keys.contains(&normalize_cmp_path(dst)) && path_exists_any(dst) {
+            return Err(OnyxError::AlreadyExists { path: dst.clone() });
+        }
+    }
+
+    let pid = std::process::id();
+    let mut reverse_moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending.len());
+
+    if !has_overlap {
+        for (src, dst) in pending {
+            match fs::rename(&src, &dst) {
+                Ok(()) => {
+                    reverse_moves.push((dst.clone(), src));
+                    report.succeeded.push(dst);
+                }
+                Err(err) => {
+                    report.failed.push((src, err.to_string()));
+                }
+            }
+        }
+    } else {
+        // Two-phase staging: move sources into collision-free temp names first, then final targets.
+        let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pending.len());
+        for (idx, (src, dst)) in pending.into_iter().enumerate() {
+            let parent = src.parent().ok_or_else(|| OnyxError::InvalidPath {
+                message: format!("Cannot determine parent directory of '{}'", src.display()),
+            })?;
+            let mut tmp_name = format!(".onyx_batch_tmp_{pid}_{idx}");
+            let mut attempt = 0u32;
+            while {
+                let candidate = parent.join(&tmp_name);
+                let key = normalize_cmp_path(&candidate);
+                path_exists_any(&candidate)
+                    || source_keys.contains(&key)
+                    || target_keys.contains(&key)
+            } {
+                attempt += 1;
+                tmp_name = format!(".onyx_batch_tmp_{pid}_{idx}_{attempt}");
+            }
+            let tmp_path = parent.join(tmp_name);
+            if let Err(err) = fs::rename(&src, &tmp_path) {
+                for (orig, tmp, _) in staged.into_iter().rev() {
+                    let _ = fs::rename(&tmp, &orig);
+                }
+                return Err(OnyxError::Io(err));
+            }
+            staged.push((src, tmp_path, dst));
+        }
+
+        for (idx, (orig, tmp, dst)) in staged.iter().enumerate() {
+            if let Err(err) = fs::rename(tmp, dst) {
+                // Roll back remaining staged and previously committed items.
+                for (rem_orig, rem_tmp, _) in staged[idx..].iter() {
+                    let _ = fs::rename(rem_tmp, rem_orig);
+                }
+                for (done_dst, done_orig) in reverse_moves.iter().rev() {
+                    let _ = fs::rename(done_dst, done_orig);
+                }
+                return Err(OnyxError::Io(err));
+            }
+            reverse_moves.push((dst.clone(), orig.clone()));
+            report.succeeded.push(dst.clone());
+        }
+    }
+
+    if !reverse_moves.is_empty() {
+        report.undo_action = Some(UndoAction::ReverseMoves(reverse_moves));
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn preview_supports_find_replace_case_numbering_and_preserves_extension() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("IMG_Holiday_One.JPG");
+        let b = tmp.path().join("IMG_Holiday_Two.JPG");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        let rule = BatchRenameRule {
+            find: "img_".to_string(),
+            replace: String::new(),
+            case_sensitive: false,
+            prefix: "2026_".to_string(),
+            suffix: String::new(),
+            numbering_start: Some(1),
+            numbering_pad: 2,
+            case_transform: CaseTransform::Lowercase,
+            include_extension: false,
+        };
+
+        let preview = preview_batch_rename(&[a, b], &rule);
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].new_name, "2026_holiday_one_01.JPG");
+        assert_eq!(preview[1].new_name, "2026_holiday_two_02.JPG");
+        assert!(preview.iter().all(|p| p.error.is_none() && p.changed));
+    }
+
+    #[test]
+    fn preview_detects_duplicate_and_existing_disk_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("alpha.txt");
+        let b = tmp.path().join("beta.txt");
+        let existing = tmp.path().join("taken.txt");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        fs::write(&existing, b"taken").unwrap();
+
+        // Duplicate within batch
+        let dup_rule = BatchRenameRule {
+            find: "alpha".to_string(),
+            replace: "beta".to_string(),
+            ..Default::default()
+        };
+        let dup_preview = preview_batch_rename(&[a.clone(), b], &dup_rule);
+        assert!(dup_preview.iter().all(|p| p.error.is_some()));
+
+        // Existing non-batch file on disk
+        let taken_rule = BatchRenameRule {
+            find: "alpha".to_string(),
+            replace: "taken".to_string(),
+            ..Default::default()
+        };
+        let taken_preview = preview_batch_rename(&[a], &taken_rule);
+        assert!(taken_preview[0].error.is_some());
+    }
+
+    #[test]
+    fn apply_batch_rename_handles_cyclic_swap_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"content-A").unwrap();
+        fs::write(&b, b"content-B").unwrap();
+
+        let report = apply_batch_rename_blocking(&[
+            (a.clone(), "b.txt".to_string()),
+            (b.clone(), "a.txt".to_string()),
+        ])
+        .unwrap();
+
+        assert_eq!(report.succeeded.len(), 2);
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "content-B");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "content-A");
+        assert!(matches!(
+            report.undo_action,
+            Some(UndoAction::ReverseMoves(_))
+        ));
+    }
+
+    #[test]
+    fn apply_batch_rename_executes_case_only_rename() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("alpha.txt");
+        fs::write(&src, b"hello").unwrap();
+
+        let report = apply_batch_rename_blocking(&[(src, "ALPHA.txt".to_string())]).unwrap();
+        assert_eq!(report.succeeded.len(), 1);
+        assert!(report.skipped.is_empty());
+
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["ALPHA.txt".to_string()]);
+        assert!(matches!(
+            report.undo_action,
+            Some(UndoAction::ReverseMoves(_))
+        ));
+    }
+}

@@ -1,5 +1,6 @@
 //! Sidebar with real Windows Shell icons, Favorites, Quick Access, and Drives with capacity bars.
 
+use crate::components::tooltip::with_tooltip;
 use crate::components::{ClickHandler, MouseMoveHandler};
 use crate::explorer::{OnyxExplorer, same_path};
 use crate::icons::{OnyxGlyph, RECYCLE_BIN_ICON_PREFIX, path_icon_key, render_glyph};
@@ -8,8 +9,11 @@ use gpui_kit::{
     Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
     ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img, px,
 };
-use onyx_config::{SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_QUICK_ACCESS};
-use onyx_core::{DriveKind, KnownFolderKind, format_bytes, normalize_display_path};
+use onyx_config::{
+    SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_LINUX,
+    SIDEBAR_GROUP_QUICK_ACCESS,
+};
+use onyx_core::{DriveInfo, DriveKind, KnownFolderKind, format_bytes, normalize_display_path};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -61,15 +65,20 @@ pub fn render_sidebar(
 
     // Favorites section
     let fav_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_FAVORITES);
-    let mut fav_col = div().flex().flex_col().gap(px(3.0)).child(section_header(
-        "hdr-favorites",
-        "FAVORITES",
-        fav_collapsed,
-        theme,
-        cx.listener(|explorer, _, _, cx| {
-            explorer.toggle_sidebar_group(SIDEBAR_GROUP_FAVORITES, cx);
-        }),
-    ));
+    let mut fav_col = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(3.0))
+        .child(section_header(
+            "hdr-favorites",
+            "FAVORITES",
+            fav_collapsed,
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_sidebar_group(SIDEBAR_GROUP_FAVORITES, cx);
+            }),
+        ));
 
     if !fav_collapsed {
         if view.favorites.is_empty() {
@@ -122,15 +131,20 @@ pub fn render_sidebar(
 
     // Quick Access (Known Folders) section
     let qa_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_QUICK_ACCESS);
-    let mut qa_col = div().flex().flex_col().gap(px(3.0)).child(section_header(
-        "hdr-quick-access",
-        "QUICK ACCESS",
-        qa_collapsed,
-        theme,
-        cx.listener(|explorer, _, _, cx| {
-            explorer.toggle_sidebar_group(SIDEBAR_GROUP_QUICK_ACCESS, cx);
-        }),
-    ));
+    let mut qa_col = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(3.0))
+        .child(section_header(
+            "hdr-quick-access",
+            "QUICK ACCESS",
+            qa_collapsed,
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_sidebar_group(SIDEBAR_GROUP_QUICK_ACCESS, cx);
+            }),
+        ));
 
     if !qa_collapsed {
         for (idx, folder) in view.known_folders.iter().enumerate() {
@@ -210,215 +224,125 @@ pub fn render_sidebar(
         cx,
     );
 
+    // Partition volumes into physical/network Drives, Cloud Storage, and Linux (WSL)
+    // so each group can be expanded or collapsed independently.
+    let drive_entries: Vec<(usize, &DriveInfo)> = view
+        .drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !matches!(d.kind, DriveKind::Cloud | DriveKind::Wsl))
+        .collect();
+    let cloud_entries: Vec<(usize, &DriveInfo)> = view
+        .drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.kind == DriveKind::Cloud)
+        .collect();
+    let wsl_entries: Vec<(usize, &DriveInfo)> = view
+        .drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.kind == DriveKind::Wsl)
+        .collect();
+
     // Drives section
     let drives_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_DRIVES);
-    let mut drives_col = div().flex().flex_col().gap(px(6.0)).child(section_header(
-        "hdr-drives",
-        "DRIVES",
-        drives_collapsed,
-        theme,
-        cx.listener(|explorer, _, _, cx| {
-            explorer.toggle_sidebar_group(SIDEBAR_GROUP_DRIVES, cx);
-        }),
-    ));
+    let mut drives_col =
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(6.0))
+            .child(section_header(
+                "hdr-drives",
+                "DRIVES",
+                drives_collapsed,
+                theme,
+                cx.listener(|explorer, _, _, cx| {
+                    explorer.toggle_sidebar_group(SIDEBAR_GROUP_DRIVES, cx);
+                }),
+            ));
 
     if !drives_collapsed {
-        for (idx, drive) in view.drives.iter().enumerate() {
-            let is_active = same_path(current, &drive.root);
-            let target: PathBuf = drive.root.clone();
-            let drive_hover_target: PathBuf = drive.root.clone();
-            let drive_external_drop: PathBuf = drive.root.clone();
-            let drive_drop_hover = view.drag_hover_is(&drive.root);
-            let native_icon = view.icons.get(&path_icon_key(&drive.root)).map(Arc::clone);
-            let root_display = normalize_display_path(&drive.root);
-            let title = match drive.kind {
-                DriveKind::Cloud | DriveKind::Wsl => {
-                    if drive.label.trim().is_empty() {
-                        root_display.clone()
-                    } else {
-                        drive.label.clone()
-                    }
-                }
-                _ => {
-                    if drive.label.trim().is_empty() {
-                        let fallback = match drive.kind {
-                            DriveKind::Fixed => "Local Disk",
-                            DriveKind::Removable => "Removable Drive",
-                            DriveKind::Network => "Network Drive",
-                            DriveKind::CdRom => "CD/DVD Drive",
-                            DriveKind::RamDisk => "RAM Disk",
-                            DriveKind::Cloud | DriveKind::Wsl | DriveKind::Unknown => "Drive",
-                        };
-                        format!("{fallback} ({root_display})")
-                    } else {
-                        format!("{} ({root_display})", drive.label)
-                    }
-                }
-            };
-            let free_label = if drive.total_bytes == 0 {
-                String::new()
-            } else {
-                format!(
-                    "{} free of {}",
-                    format_bytes(drive.free_bytes),
-                    format_bytes(drive.total_bytes)
-                )
-            };
-            let drive_label = if free_label.is_empty() {
-                title.clone()
-            } else {
-                format!("{title}, {free_label}")
-            };
-            let ratio = drive.usage_ratio().clamp(0.0, 1.0);
-            let bar_color = if ratio > 0.90 {
-                theme.danger()
-            } else {
-                theme.accent_bright()
-            };
-
-            let icon_el = if let Some(render_img) = native_icon {
-                img(ImageSource::Render(render_img))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .flex_shrink_0()
-                    .into_any_element()
-            } else {
-                render_glyph(OnyxGlyph::Drive, px(18.0), theme.accent_bright()).into_any_element()
-            };
-
-            let mut top_row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(icon_el)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(FONT_SM)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary())
-                        .child(title),
-                );
-
-            if !drive.filesystem.is_empty() {
-                top_row = top_row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(16.0))
-                        .px(px(4.0))
-                        .rounded(px(3.0))
-                        .bg(theme.bg_badge())
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted())
-                        .child(drive.filesystem.clone()),
-                );
-            }
-
-            let mut card = div()
-                .id(("sidebar-drive", idx))
-                .role(Role::Button)
-                .aria_label(drive_label)
-                .aria_selected(is_active)
-                .flex()
-                .flex_col()
-                .p(px(8.0))
-                .gap(px(5.0))
-                .rounded(RADIUS_MD)
-                .border_1()
-                .border_color(if drive_drop_hover {
-                    theme.accent_bright()
-                } else if is_active {
-                    theme.accent_border()
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .bg(if drive_drop_hover {
-                    theme.accent_subtle()
-                } else if is_active {
-                    theme.bg_selected()
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .cursor_pointer()
-                .hover(move |s| {
-                    if !is_active {
-                        s.bg(theme.bg_hover())
-                    } else {
-                        s
-                    }
-                })
-                .on_click(cx.listener(move |explorer, _, _, cx| {
-                    explorer.navigate_to(target.clone(), cx);
-                }))
-                .on_mouse_move(cx.listener(move |explorer, _, _, cx| {
-                    explorer.set_drop_hover(
-                        crate::components::drag_drop::DropTarget::Directory(
-                            drive_hover_target.clone(),
-                        ),
-                        cx,
-                    );
-                }))
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style
-                        .bg(theme.accent_subtle())
-                        .border_color(theme.accent_bright())
-                })
-                .on_drop(
-                    cx.listener(move |explorer, paths: &ExternalPaths, _window, cx| {
-                        cx.stop_propagation();
-                        explorer.handle_external_paths_drop_to(
-                            paths,
-                            drive_external_drop.clone(),
-                            cx,
-                        );
-                    }),
-                )
-                .child(top_row);
-
-            if drive.total_bytes > 0 {
-                card = card.child(
-                    div()
-                        .id(("sidebar-drive-usage", idx))
-                        .role(Role::ProgressIndicator)
-                        .aria_label("Drive usage")
-                        .aria_numeric_value(f64::from(ratio) * 100.0)
-                        .aria_min_numeric_value(0.0)
-                        .aria_max_numeric_value(100.0)
-                        .w_full()
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(theme.border_subtle())
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui_kit::relative(ratio))
-                                .rounded(px(2.0))
-                                .bg(bar_color),
-                        ),
-                );
-            }
-
-            if !free_label.is_empty() {
-                card = card.child(
-                    div()
-                        .text_size(FONT_XS)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_secondary())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(free_label),
-                );
-            }
-
-            drives_col = drives_col.child(card);
+        for (idx, drive) in drive_entries {
+            drives_col = drives_col.child(render_drive_card(idx, drive, current, view, theme, cx));
         }
+    }
+
+    // Cloud Storage section (OneDrive, iCloud, Dropbox, Google Drive, etc.)
+    let cloud_col = if cloud_entries.is_empty() {
+        None
+    } else {
+        let cloud_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_CLOUD);
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(6.0))
+            .child(section_header(
+                "hdr-cloud",
+                "CLOUD STORAGE",
+                cloud_collapsed,
+                theme,
+                cx.listener(|explorer, _, _, cx| {
+                    explorer.toggle_sidebar_group(SIDEBAR_GROUP_CLOUD, cx);
+                }),
+            ));
+        if !cloud_collapsed {
+            for (idx, drive) in cloud_entries {
+                col = col.child(render_drive_card(idx, drive, current, view, theme, cx));
+            }
+        }
+        Some(col)
+    };
+
+    // Linux (WSL) section
+    let wsl_col = if wsl_entries.is_empty() {
+        None
+    } else {
+        let wsl_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_LINUX);
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(6.0))
+            .child(section_header(
+                "hdr-linux",
+                "LINUX",
+                wsl_collapsed,
+                theme,
+                cx.listener(|explorer, _, _, cx| {
+                    explorer.toggle_sidebar_group(SIDEBAR_GROUP_LINUX, cx);
+                }),
+            ));
+        if !wsl_collapsed {
+            for (idx, drive) in wsl_entries {
+                col = col.child(render_drive_card(idx, drive, current, view, theme, cx));
+            }
+        }
+        Some(col)
+    };
+
+    let mut scroll_content = div()
+        .id("onyx-sidebar-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .p(px(10.0))
+        .gap(px(12.0))
+        .child(home_row)
+        .child(fav_col)
+        .child(qa_col)
+        .child(recycle_row)
+        .child(drives_col);
+
+    if let Some(cloud) = cloud_col {
+        scroll_content = scroll_content.child(cloud);
+    }
+    if let Some(wsl) = wsl_col {
+        scroll_content = scroll_content.child(wsl);
     }
 
     Some(
@@ -432,23 +356,216 @@ pub fn render_sidebar(
             .h_full()
             .flex_shrink_0()
             .bg(theme.bg_sidebar())
-            .child(
-                div()
-                    .id("onyx-sidebar-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .gap(px(12.0))
-                    .child(home_row)
-                    .child(fav_col)
-                    .child(qa_col)
-                    .child(recycle_row)
-                    .child(drives_col),
-            ),
+            .child(scroll_content),
     )
+}
+
+fn render_drive_card(
+    idx: usize,
+    drive: &DriveInfo,
+    current: &std::path::Path,
+    view: &OnyxExplorer,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    let is_active = same_path(current, &drive.root);
+    let target: PathBuf = drive.root.clone();
+    let drive_hover_target: PathBuf = drive.root.clone();
+    let drive_external_drop: PathBuf = drive.root.clone();
+    let drive_drop_hover = view.drag_hover_is(&drive.root);
+    let native_icon = view.icons.get(&path_icon_key(&drive.root)).map(Arc::clone);
+    let root_display = normalize_display_path(&drive.root);
+    let root_short = root_display.trim_end_matches(['\\', '/']);
+    let title = match drive.kind {
+        DriveKind::Cloud | DriveKind::Wsl => {
+            if drive.label.trim().is_empty() {
+                root_display.clone()
+            } else {
+                drive.label.clone()
+            }
+        }
+        _ => {
+            if drive.label.trim().is_empty() {
+                let fallback = match drive.kind {
+                    DriveKind::Fixed => "Local Disk",
+                    DriveKind::Removable => "Removable Drive",
+                    DriveKind::Network => "Network Drive",
+                    DriveKind::CdRom => "CD/DVD Drive",
+                    DriveKind::RamDisk => "RAM Disk",
+                    DriveKind::Cloud | DriveKind::Wsl | DriveKind::Unknown => "Drive",
+                };
+                format!("{fallback} ({root_short})")
+            } else {
+                format!("{} ({root_short})", drive.label)
+            }
+        }
+    };
+    let free_label = if drive.total_bytes == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} free of {}",
+            format_bytes(drive.free_bytes),
+            format_bytes(drive.total_bytes)
+        )
+    };
+    let drive_label = if free_label.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}, {free_label}")
+    };
+    let ratio = drive.usage_ratio().clamp(0.0, 1.0);
+    let bar_color = if ratio > 0.90 {
+        theme.danger()
+    } else {
+        theme.accent_bright()
+    };
+
+    let icon_el = if let Some(render_img) = native_icon {
+        img(ImageSource::Render(render_img))
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .into_any_element()
+    } else {
+        render_glyph(OnyxGlyph::Drive, px(18.0), theme.accent_bright()).into_any_element()
+    };
+
+    let mut top_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(icon_el)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(FONT_SM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary())
+                .child(title),
+        );
+
+    if !drive.filesystem.is_empty() {
+        top_row = top_row.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(15.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(theme.bg_badge())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_muted())
+                .child(drive.filesystem.clone()),
+        );
+    }
+
+    let mut card = div()
+        .id(("sidebar-drive", idx))
+        .role(Role::Button)
+        .aria_label(drive_label)
+        .aria_selected(is_active)
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .p(px(8.0))
+        .gap(px(5.0))
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(if drive_drop_hover {
+            theme.accent_bright()
+        } else if is_active {
+            theme.accent_border()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .bg(if drive_drop_hover {
+            theme.accent_subtle()
+        } else if is_active {
+            theme.bg_selected()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |s| {
+            if !is_active {
+                s.bg(theme.bg_hover())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |explorer, _, _, cx| {
+            explorer.navigate_to(target.clone(), cx);
+        }))
+        .on_mouse_move(cx.listener(move |explorer, _, _, cx| {
+            explorer.set_drop_hover(
+                crate::components::drag_drop::DropTarget::Directory(drive_hover_target.clone()),
+                cx,
+            );
+        }))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style
+                .bg(theme.accent_subtle())
+                .border_color(theme.accent_bright())
+        })
+        .on_drop(
+            cx.listener(move |explorer, paths: &ExternalPaths, _window, cx| {
+                cx.stop_propagation();
+                explorer.handle_external_paths_drop_to(paths, drive_external_drop.clone(), cx);
+            }),
+        )
+        .child(top_row);
+
+    if drive.total_bytes > 0 {
+        card = card.child(
+            div()
+                .id(("sidebar-drive-usage", idx))
+                .role(Role::ProgressIndicator)
+                .aria_label("Drive usage")
+                .aria_numeric_value(f64::from(ratio) * 100.0)
+                .aria_min_numeric_value(0.0)
+                .aria_max_numeric_value(100.0)
+                .w_full()
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(theme.border_subtle())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui_kit::relative(ratio))
+                        .rounded(px(2.0))
+                        .bg(bar_color),
+                ),
+        );
+    }
+
+    if !free_label.is_empty() {
+        card = card.child(
+            div()
+                .text_size(FONT_XS)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_secondary())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(free_label.clone()),
+        );
+    }
+
+    let drive_tooltip = if free_label.is_empty() {
+        root_display
+    } else {
+        format!("{root_display} • {free_label}")
+    };
+    with_tooltip(card, drive_tooltip, None, theme)
 }
 
 fn section_header(
@@ -466,6 +583,7 @@ fn section_header(
         .flex()
         .flex_row()
         .items_center()
+        .flex_shrink_0()
         .h(px(24.0))
         .px(px(6.0))
         .gap(px(5.0))
@@ -553,12 +671,14 @@ fn sidebar_nav_row<
         .flex()
         .flex_row()
         .items_center()
+        .flex_shrink_0()
         .h(px(32.0))
         .pl(px(10.0))
         .pr(px(6.0))
         .gap(px(9.0))
         .rounded(RADIUS_SM)
         .border_1()
+        .overflow_hidden()
         .border_color(if drop_hover {
             theme.accent_bright()
         } else if active {
@@ -601,8 +721,8 @@ fn sidebar_nav_row<
                 .absolute()
                 .left(px(2.0))
                 .top(px(7.0))
+                .bottom(px(7.0))
                 .w(px(3.0))
-                .h(px(16.0))
                 .rounded(px(1.5))
                 .bg(theme.accent_bright()),
         );
@@ -611,7 +731,7 @@ fn sidebar_nav_row<
     row = row.child(icon_el).child(label_el.child(label.to_string()));
 
     if removable && let Some(remove_cb) = on_remove {
-        row = row.child(
+        row = row.child(with_tooltip(
             div()
                 .id(format!("unpin-fav-{label}"))
                 .role(Role::Button)
@@ -633,7 +753,10 @@ fn sidebar_nav_row<
                     remove_cb(ev, window, cx);
                 })
                 .child(render_glyph(OnyxGlyph::Close, px(12.0), theme.text_muted())),
-        );
+            format!("Unpin {label}"),
+            None,
+            theme,
+        ));
     }
 
     row

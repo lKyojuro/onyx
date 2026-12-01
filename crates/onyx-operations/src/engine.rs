@@ -262,6 +262,20 @@ impl FileOperationsEngine {
         Ok(report)
     }
 
+    /// Renames multiple items in a batch (supporting overlapping/cyclic swaps) and records undo.
+    pub async fn batch_rename(&self, pairs: Vec<(PathBuf, String)>) -> OnyxResult<OperationReport> {
+        let report = tokio::task::spawn_blocking(move || {
+            crate::batch_rename::apply_batch_rename_blocking(&pairs)
+        })
+        .await
+        .map_err(|err| OnyxError::OperationFailed {
+            message: format!("Batch rename task join failed: {err}"),
+        })??;
+
+        self.record_undo(report.undo_action.clone()).await;
+        Ok(report)
+    }
+
     /// Creates a new directory named `name` inside `parent_dir`.
     pub async fn create_dir(&self, parent_dir: &Path, name: &str) -> OnyxResult<OperationReport> {
         validate_item_name(name)?;
@@ -1453,27 +1467,58 @@ fn execute_undo_blocking(
             report.succeeded.push(dir);
         }
         UndoAction::ReverseMoves(moves) => {
-            for (from, to) in moves.into_iter().rev() {
-                if !path_exists_any(&from) {
-                    report
-                        .failed
-                        .push((from.clone(), OnyxError::NotFound { path: from }.to_string()));
-                    continue;
-                }
-                let target = if path_exists_any(&to) && !is_same_normalized_path(&from, &to) {
-                    match generate_auto_rename_path(&to) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            report.failed.push((from, err.to_string()));
-                            continue;
-                        }
+            let source_set: HashSet<String> = moves
+                .iter()
+                .map(|(from, _)| {
+                    from.to_string_lossy()
+                        .replace('/', "\\")
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let has_overlap = moves.iter().any(|(_, to)| {
+                source_set.contains(&to.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+            });
+            let same_parent = moves.iter().all(|(from, to)| from.parent() == to.parent());
+
+            if has_overlap && same_parent {
+                let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(moves.len());
+                for (from, to) in moves.into_iter().rev() {
+                    if let Some(name) = to.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        pairs.push((from, name));
                     }
-                } else {
-                    to
-                };
-                match fs::rename(&from, &target) {
-                    Ok(()) => report.succeeded.push(target),
-                    Err(err) => report.failed.push((from, err.to_string())),
+                }
+                match crate::batch_rename::apply_batch_rename_blocking(&pairs) {
+                    Ok(batch_report) => {
+                        report.succeeded.extend(batch_report.succeeded);
+                        report.failed.extend(batch_report.failed);
+                    }
+                    Err(err) => {
+                        return Err(err);
+                    }
+                }
+            } else {
+                for (from, to) in moves.into_iter().rev() {
+                    if !path_exists_any(&from) {
+                        report
+                            .failed
+                            .push((from.clone(), OnyxError::NotFound { path: from }.to_string()));
+                        continue;
+                    }
+                    let target = if path_exists_any(&to) && !is_same_normalized_path(&from, &to) {
+                        match generate_auto_rename_path(&to) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                report.failed.push((from, err.to_string()));
+                                continue;
+                            }
+                        }
+                    } else {
+                        to
+                    };
+                    match fs::rename(&from, &target) {
+                        Ok(()) => report.succeeded.push(target),
+                        Err(err) => report.failed.push((from, err.to_string())),
+                    }
                 }
             }
         }

@@ -48,6 +48,7 @@ pub enum ContextMenuAction {
     Paste,
     CopyPath,
     Rename,
+    BatchRename,
     Duplicate,
     OpenInTerminal,
     Properties,
@@ -222,6 +223,14 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                 label: "Rename",
                 glyph: OnyxGlyph::Rename,
                 shortcut: Some("F2"),
+                enabled: true,
+                danger: false,
+            }));
+            entries.push(MenuEntry::Item(MenuItemSpec {
+                action: ContextMenuAction::BatchRename,
+                label: "Batch Rename...",
+                glyph: OnyxGlyph::Rename,
+                shortcut: Some("Ctrl+Shift+R"),
                 enabled: true,
                 danger: false,
             }));

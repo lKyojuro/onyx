@@ -11,10 +11,12 @@ pub mod default_explorer;
 pub mod dnd;
 pub mod drives;
 pub mod dwm;
+mod fast_recycle;
 pub mod fast_scan;
 pub mod hotplug;
 pub mod icons;
 pub mod known_folders;
+pub mod media;
 pub mod mouse_nav;
 pub mod recycle_bin;
 pub mod shell;
@@ -45,11 +47,12 @@ pub use hotplug::{
     start_volume_hotplug_watcher,
 };
 pub use icons::{
-    IconSize, RgbaIcon, extract_existing_icon_rgba, extract_file_icon_rgba,
-    extract_file_icon_rgba_sized, extract_path_icon_rgba, extract_path_icon_rgba_sized,
-    recycle_bin_icon_rgba,
+    IconSize, RgbaIcon, extract_drive_icon_rgba, extract_existing_icon_rgba,
+    extract_file_icon_rgba, extract_file_icon_rgba_sized, extract_icon_from_location_rgba,
+    extract_path_icon_rgba, extract_path_icon_rgba_sized, recycle_bin_icon_rgba,
 };
 pub use known_folders::enumerate_known_folders;
+pub use media::{MediaMetadata, extract_media_metadata};
 pub use mouse_nav::{
     MouseNavDirection, MouseNavHook, install_mouse_nav_hook, uninstall_mouse_nav_hook,
 };

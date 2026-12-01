@@ -1,5 +1,7 @@
 //! Custom Windows 11 titlebar + seamless tab strip matching `tab_bar.slint`.
 
+use crate::components::animations::{ClosingTabAnim, ease_out_cubic};
+use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, vertical_divider};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
@@ -8,7 +10,7 @@ use gpui_kit::{
     Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton, Orientation,
     ParentElement, Role, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
 };
-use onyx_core::ViewMode;
+use std::time::Instant;
 
 /// Renders the 40px Win11-style custom titlebar with tabs, quick toggles, and native window controls.
 pub fn render_tab_bar(
@@ -21,6 +23,7 @@ pub fn render_tab_bar(
     let active_idx = view.tabs.active_index();
     let tab_count = tabs.len();
     let is_maximized = window.is_maximized();
+    let anim_now = Instant::now();
 
     let mut tab_strip = div()
         .id("win11-tab-strip")
@@ -37,6 +40,11 @@ pub fn render_tab_bar(
         .gap(px(0.0));
 
     for (idx, tab) in tabs.iter().enumerate() {
+        for closing in &view.ui_anim.closing_tabs {
+            if closing.slot_index == idx && !closing.is_finished(anim_now) {
+                tab_strip = tab_strip.child(render_closing_tab_slot(closing, anim_now, theme));
+            }
+        }
         let is_active = idx == active_idx;
         let next_is_active = idx + 1 == active_idx;
         let tab_id = tab.id;
@@ -165,7 +173,7 @@ pub fn render_tab_bar(
         tab_card = tab_card.child(title_el.child(title.clone()));
 
         if tab_count > 1 && idx > 0 {
-            tab_card = tab_card.child(
+            tab_card = tab_card.child(with_tooltip(
                 div()
                     .id(("tab-left", tab_id))
                     .role(Role::Button)
@@ -190,11 +198,14 @@ pub fn render_tab_bar(
                         px(11.0),
                         theme.text_muted(),
                     )),
-            );
+                "Move tab left",
+                None,
+                theme,
+            ));
         }
 
         if tab_count > 1 && idx + 1 < tab_count {
-            tab_card = tab_card.child(
+            tab_card = tab_card.child(with_tooltip(
                 div()
                     .id(("tab-right", tab_id))
                     .role(Role::Button)
@@ -219,11 +230,14 @@ pub fn render_tab_bar(
                         px(11.0),
                         theme.text_muted(),
                     )),
-            );
+                "Move tab right",
+                None,
+                theme,
+            ));
         }
 
         if view.dual_pane {
-            tab_card = tab_card.child(
+            tab_card = tab_card.child(with_tooltip(
                 div()
                     .id(("tab-move-pane", tab_id))
                     .role(Role::Button)
@@ -248,11 +262,14 @@ pub fn render_tab_bar(
                         px(11.0),
                         theme.text_muted(),
                     )),
-            );
+                "Move tab to other pane",
+                None,
+                theme,
+            ));
         }
 
         // Close tab button
-        tab_card = tab_card.child(
+        tab_card = tab_card.child(with_tooltip(
             div()
                 .id(("tab-close", tab_id))
                 .role(Role::Button)
@@ -274,17 +291,26 @@ pub fn render_tab_bar(
                     explorer.close_tab(Some(tab_id), cx);
                 }))
                 .child(render_glyph(OnyxGlyph::Close, px(11.0), theme.text_muted())),
-        );
+            "Close tab",
+            Some("Ctrl+W"),
+            theme,
+        ));
 
         let mut tab_slot = div()
             .flex()
             .flex_row()
             .items_end()
-            .flex_1()
-            .min_w(px(110.0))
-            .max_w(px(238.0))
-            .h_full()
-            .child(tab_card);
+            .overflow_hidden()
+            .h_full();
+        if let Some(open_f) = view.ui_anim.opening_factor(tab_id, anim_now) {
+            tab_slot = tab_slot
+                .w(px(36.0 + 144.0 * open_f))
+                .max_w(px(238.0))
+                .opacity(0.25 + 0.75 * open_f);
+        } else {
+            tab_slot = tab_slot.flex_1().min_w(px(110.0)).max_w(px(238.0));
+        }
+        tab_slot = tab_slot.child(tab_card);
 
         if !is_active && !next_is_active && idx + 1 < tab_count {
             tab_slot = tab_slot.child(
@@ -299,6 +325,12 @@ pub fn render_tab_bar(
         tab_strip = tab_strip.child(tab_slot);
     }
 
+    for closing in &view.ui_anim.closing_tabs {
+        if closing.slot_index >= tab_count && !closing.is_finished(anim_now) {
+            tab_strip = tab_strip.child(render_closing_tab_slot(closing, anim_now, theme));
+        }
+    }
+
     // New tab '+' button sitting cleanly right next to the last tab
     tab_strip = tab_strip
         .child(
@@ -308,7 +340,7 @@ pub fn render_tab_bar(
                 .h(px(34.0))
                 .pl(px(4.0))
                 .pb(px(2.0))
-                .child(
+                .child(with_tooltip(
                     fluent_button(
                         FluentButtonProps {
                             id: "new-tab-btn".into(),
@@ -323,7 +355,10 @@ pub fn render_tab_bar(
                         cx.listener(|explorer, _, _, cx| explorer.new_tab(cx)),
                     )
                     .aria_label("New tab"),
-                ),
+                    "New tab",
+                    Some("Ctrl+T"),
+                    theme,
+                )),
         )
         // Native Windows 11 draggable caption area filling remaining titlebar width
         .child(
@@ -340,7 +375,7 @@ pub fn render_tab_bar(
                 }),
         );
 
-    // Quick view/layout/theme controls on right before native Win11 window buttons
+    // Settings button right before native Win11 window buttons (view/theme toggles live in Toolbar)
     let quick_controls = div()
         .flex()
         .flex_row()
@@ -348,111 +383,26 @@ pub fn render_tab_bar(
         .flex_shrink_0()
         .gap(px(4.0))
         .pr(px(6.0))
-        .child(
+        .child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
-                    id: "toggle-sidebar-btn".into(),
-                    glyph: Some(OnyxGlyph::PanelLeft),
+                    id: "open-settings-btn".into(),
+                    glyph: Some(OnyxGlyph::Settings),
                     label: None,
-                    active: view.sidebar_visible,
+                    active: view.settings_open,
                     enabled: true,
                     compact: true,
                     min_width: px(28.0),
                 },
                 theme,
-                cx.listener(|explorer, _, _, cx| explorer.toggle_sidebar(cx)),
+                cx.listener(|explorer, _, window, cx| explorer.open_settings(window, cx)),
             )
-            .aria_label(if view.sidebar_visible {
-                "Hide the sidebar"
-            } else {
-                "Show the sidebar"
-            }),
-        )
-        .child(
-            fluent_button(
-                FluentButtonProps {
-                    id: "toggle-view-btn".into(),
-                    glyph: Some(match view.view_mode {
-                        ViewMode::Grid => OnyxGlyph::Grid,
-                        ViewMode::Details | ViewMode::List => OnyxGlyph::List,
-                    }),
-                    label: Some(match view.view_mode {
-                        ViewMode::Grid => "Grid",
-                        ViewMode::Details | ViewMode::List => "Details",
-                    }),
-                    active: false,
-                    enabled: true,
-                    compact: true,
-                    min_width: px(28.0),
-                },
-                theme,
-                cx.listener(|explorer, _, _, cx| explorer.toggle_view_mode(cx)),
-            )
-            .aria_label(match view.view_mode {
-                ViewMode::Grid => "Switch to details view",
-                ViewMode::Details | ViewMode::List => "Switch to grid view",
-            }),
-        )
-        .child(
-            fluent_button(
-                FluentButtonProps {
-                    id: "toggle-hidden-btn".into(),
-                    glyph: Some(OnyxGlyph::Eye),
-                    label: None,
-                    active: view.show_hidden,
-                    enabled: true,
-                    compact: true,
-                    min_width: px(28.0),
-                },
-                theme,
-                cx.listener(|explorer, _, _, cx| explorer.toggle_hidden(cx)),
-            )
-            .aria_label(if view.show_hidden {
-                "Hide hidden files"
-            } else {
-                "Show hidden files"
-            }),
-        )
-        .child(
-            fluent_button(
-                FluentButtonProps {
-                    id: "toggle-preview-btn".into(),
-                    glyph: Some(OnyxGlyph::PanelRight),
-                    label: None,
-                    active: view.preview_visible,
-                    enabled: true,
-                    compact: true,
-                    min_width: px(28.0),
-                },
-                theme,
-                cx.listener(|explorer, _, _, cx| explorer.toggle_preview_pane(cx)),
-            )
-            .aria_label("Toggle the preview pane"),
-        )
-        .child(
-            fluent_button(
-                FluentButtonProps {
-                    id: "toggle-theme-btn".into(),
-                    glyph: Some(if theme.dark_mode {
-                        OnyxGlyph::Sun
-                    } else {
-                        OnyxGlyph::Moon
-                    }),
-                    label: None,
-                    active: false,
-                    enabled: true,
-                    compact: true,
-                    min_width: px(28.0),
-                },
-                theme,
-                cx.listener(|explorer, _, window, cx| explorer.toggle_theme(window, cx)),
-            )
-            .aria_label(if theme.dark_mode {
-                "Switch to the light theme"
-            } else {
-                "Switch to the dark theme"
-            }),
-        );
+            .aria_label("Open settings")
+            .aria_keyshortcuts("Ctrl+,"),
+            "Settings",
+            Some("Ctrl+,"),
+            theme,
+        ));
 
     // Native Windows 11 window control buttons (`WindowControlArea::Min/Max/Close`)
     let window_controls = div()
@@ -522,33 +472,88 @@ fn win_control_btn(
     is_close: bool,
     theme: OnyxTheme,
 ) -> impl IntoElement {
+    with_tooltip(
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(42.0))
+            .h_full()
+            .flex_shrink_0()
+            .window_control_area(area)
+            .text_color(theme.text_secondary())
+            .hover(move |s| {
+                if is_close {
+                    s.bg(gpui_kit::rgb(0xc42b1c))
+                        .text_color(gpui_kit::rgb(0xffffff))
+                } else {
+                    s.bg(theme.bg_hover()).text_color(theme.text_primary())
+                }
+            })
+            .active(move |s| {
+                if is_close {
+                    s.bg(gpui_kit::rgb(0xb22416))
+                        .text_color(gpui_kit::rgb(0xffffff))
+                } else {
+                    s.bg(theme.bg_pressed())
+                }
+            })
+            .child(render_glyph(glyph, px(13.0), theme.text_secondary())),
+        label,
+        None,
+        theme,
+    )
+}
+
+fn render_closing_tab_slot(
+    anim: &ClosingTabAnim,
+    now: Instant,
+    theme: OnyxTheme,
+) -> impl IntoElement {
+    let eased = ease_out_cubic(anim.progress(now));
+    let width = (180.0 * (1.0 - eased)).max(0.0);
+    let opacity = (1.0 - eased).max(0.0);
+    let card_bg = if anim.is_active {
+        theme.bg_chrome()
+    } else {
+        theme.bg_tab_strip()
+    };
+
     div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
+        .id(("win11-tab-closing", anim.tab_id))
         .flex()
-        .items_center()
-        .justify_center()
-        .w(px(42.0))
+        .flex_row()
+        .items_end()
+        .w(px(width))
         .h_full()
         .flex_shrink_0()
-        .window_control_area(area)
-        .text_color(theme.text_secondary())
-        .hover(move |s| {
-            if is_close {
-                s.bg(gpui_kit::rgb(0xc42b1c))
-                    .text_color(gpui_kit::rgb(0xffffff))
-            } else {
-                s.bg(theme.bg_hover()).text_color(theme.text_primary())
-            }
-        })
-        .active(move |s| {
-            if is_close {
-                s.bg(gpui_kit::rgb(0xb22416))
-                    .text_color(gpui_kit::rgb(0xffffff))
-            } else {
-                s.bg(theme.bg_pressed())
-            }
-        })
-        .child(render_glyph(glyph, px(13.0), theme.text_secondary()))
+        .overflow_hidden()
+        .opacity(opacity)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded_t(px(8.0))
+                .bg(card_bg)
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(if anim.is_active {
+                    theme.border_subtle()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(FONT_SM)
+                .text_color(theme.text_secondary())
+                .child(anim.title.clone()),
+        )
 }

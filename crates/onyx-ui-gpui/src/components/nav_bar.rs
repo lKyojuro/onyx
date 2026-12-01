@@ -1,6 +1,7 @@
 //! Navigation bar with Back/Forward/Up/Refresh, clickable Breadcrumbs,
 //! editable Address Bar (%ENV% expansion + async autocomplete), Favorite Star, and Search.
 
+use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, render_glyph};
@@ -38,7 +39,7 @@ pub fn render_nav_bar(
         .items_center()
         .flex_shrink_0()
         .gap(px(2.0))
-        .child(
+        .child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
                     id: "nav-back".into(),
@@ -54,8 +55,11 @@ pub fn render_nav_bar(
             )
             .aria_label("Back")
             .aria_keyshortcuts("Alt+Left"),
-        )
-        .child(
+            "Back",
+            Some("Alt+Left"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
                     id: "nav-forward".into(),
@@ -71,8 +75,11 @@ pub fn render_nav_bar(
             )
             .aria_label("Forward")
             .aria_keyshortcuts("Alt+Right"),
-        )
-        .child(
+            "Forward",
+            Some("Alt+Right"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
                     id: "nav-up".into(),
@@ -88,8 +95,11 @@ pub fn render_nav_bar(
             )
             .aria_label("Up one level")
             .aria_keyshortcuts("Alt+Up"),
-        )
-        .child(
+            "Up one level",
+            Some("Alt+Up"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_button(
                 FluentButtonProps {
                     id: "nav-refresh".into(),
@@ -105,7 +115,10 @@ pub fn render_nav_bar(
             )
             .aria_label("Refresh")
             .aria_keyshortcuts("F5"),
-        );
+            "Refresh",
+            Some("F5"),
+            theme,
+        ));
 
     // Breadcrumbs / Editable Address Bar
     let address_box = if view.address_editing {
@@ -232,7 +245,7 @@ pub fn render_nav_bar(
                     ),
             )
             // Pin / unpin favorite star inside address bar
-            .child(
+            .child(with_tooltip(
                 div()
                     .id("address-fav-btn")
                     .role(Role::Button)
@@ -265,7 +278,14 @@ pub fn render_nav_bar(
                             theme.text_muted()
                         },
                     )),
-            );
+                if is_fav {
+                    "Unpin folder from favorites"
+                } else {
+                    "Pin folder to favorites"
+                },
+                None,
+                theme,
+            ));
 
         crumb_row.into_any_element()
     };
@@ -320,7 +340,7 @@ pub fn render_nav_bar(
                         .accessibility_id("folder-search-input"),
                 ),
         )
-        .child(
+        .child(with_tooltip(
             fluent_chip(
                 "search-index-chip".into(),
                 "Index",
@@ -332,7 +352,14 @@ pub fn render_nav_bar(
                 }))),
             )
             .aria_label("Search the Windows search index instead of the folder"),
-        );
+            if view.indexed_search {
+                "Windows Search index mode active"
+            } else {
+                "Switch to Windows Search index mode"
+            },
+            None,
+            theme,
+        ));
 
     div()
         .id("onyx-nav-bar")

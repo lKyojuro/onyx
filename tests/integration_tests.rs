@@ -3,17 +3,22 @@
 
 use image::{ImageBuffer, Rgba};
 use onyx_cache::{DirMetadataRecord, DirectoryCache, MetadataStore};
-use onyx_config::{AppConfig, ConfigStore, SessionState};
+use onyx_config::{
+    AppConfig, ConfigStore, SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_LINUX,
+    SessionState,
+};
 use onyx_core::{
     FavoriteItem, FileKind, GenerationId, KnownFolderKind, NavHistory, OnyxError, OnyxResult,
     TabManager, ThemeMode, ViewMode, build_breadcrumbs,
 };
 use onyx_fs::{EnumerationOptions, FsEngine};
 use onyx_operations::{
-    ConflictPolicy, FileOperationsEngine, PermanentDeleteRequest, Recycler,
-    generate_auto_rename_path,
+    BatchRenameRule, ConflictPolicy, FileOperationsEngine, PermanentDeleteRequest, Recycler,
+    generate_auto_rename_path, preview_batch_rename,
 };
-use onyx_preview::{PreviewContent, PreviewEngine, PreviewLimits};
+use onyx_preview::{
+    PreviewContent, PreviewEngine, PreviewLimits, is_audio_extension, is_video_extension,
+};
 use onyx_search::{LiveSearchEngine, SearchIndex, SearchQuery, SearchSource, UnifiedSearchEngine};
 use onyx_windows::{
     UsnCapability, detect_system_theme, enumerate_drives, enumerate_known_folders,
@@ -772,4 +777,108 @@ fn e2e_readonly_windows_integration_checks() {
             | UsnCapability::UnsupportedFilesystem(_)
             | UsnCapability::Unavailable(_)
     ));
+}
+
+#[tokio::test]
+async fn e2e_batch_rename_case_change_swap_and_undo() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    let case_src = root.join("alpha.txt");
+    let swap_a = root.join("swap_a.txt");
+    let swap_b = root.join("swap_b.txt");
+    fs::write(&case_src, b"case-payload").unwrap();
+    fs::write(&swap_a, b"payload-A").unwrap();
+    fs::write(&swap_b, b"payload-B").unwrap();
+
+    let preview = preview_batch_rename(
+        std::slice::from_ref(&case_src),
+        &BatchRenameRule {
+            find: "alpha".to_string(),
+            replace: "ALPHA".to_string(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].new_name, "ALPHA.txt");
+    assert!(preview[0].changed);
+    assert!(preview[0].error.is_none());
+
+    let engine = FileOperationsEngine::new();
+    let report = engine
+        .batch_rename(vec![(case_src.clone(), "ALPHA.txt".to_string())])
+        .await
+        .unwrap();
+    assert_eq!(report.succeeded.len(), 1);
+    assert!(report.skipped.is_empty());
+
+    let names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"ALPHA.txt".to_string()));
+
+    let swap_report = engine
+        .batch_rename(vec![
+            (swap_a.clone(), "swap_b.txt".to_string()),
+            (swap_b.clone(), "swap_a.txt".to_string()),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(swap_report.succeeded.len(), 2);
+    assert_eq!(fs::read_to_string(&swap_a).unwrap(), "payload-B");
+    assert_eq!(fs::read_to_string(&swap_b).unwrap(), "payload-A");
+
+    let undo_report = engine.undo_last().await.unwrap().unwrap();
+    assert_eq!(undo_report.succeeded.len(), 2);
+    assert_eq!(fs::read_to_string(&swap_a).unwrap(), "payload-A");
+    assert_eq!(fs::read_to_string(&swap_b).unwrap(), "payload-B");
+}
+
+#[tokio::test]
+async fn e2e_media_preview_and_sidebar_groups_persistence() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    assert!(is_video_extension("mp4"));
+    assert!(is_video_extension(".avi"));
+    assert!(is_audio_extension("flac"));
+    assert!(is_audio_extension(".ogg"));
+    assert!(!is_video_extension("txt"));
+
+    let avi_path = root.join("clip.avi");
+    let ogg_path = root.join("track.ogg");
+    fs::write(&avi_path, b"RIFF0000AVI ").unwrap();
+    fs::write(&ogg_path, b"OggS0000").unwrap();
+
+    let engine = PreviewEngine::new();
+    let avi_preview = engine
+        .load_preview(avi_path, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        avi_preview,
+        PreviewContent::DocumentMetadata { kind, .. } if kind.contains("AVI")
+    ));
+
+    let ogg_preview = engine
+        .load_preview(ogg_path, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ogg_preview,
+        PreviewContent::DocumentMetadata { kind, .. } if kind.contains("OGG")
+    ));
+
+    let store = ConfigStore::with_dir(root.to_path_buf());
+    let mut session = SessionState::default();
+    assert!(session.toggle_sidebar_group(SIDEBAR_GROUP_CLOUD));
+    assert!(session.toggle_sidebar_group(SIDEBAR_GROUP_LINUX));
+    store.save_session(&session).unwrap();
+
+    let loaded = store.load_session();
+    assert!(loaded.is_sidebar_group_collapsed(SIDEBAR_GROUP_CLOUD));
+    assert!(loaded.is_sidebar_group_collapsed(SIDEBAR_GROUP_LINUX));
+    assert!(!loaded.is_sidebar_group_collapsed(SIDEBAR_GROUP_DRIVES));
 }

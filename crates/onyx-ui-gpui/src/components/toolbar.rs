@@ -1,5 +1,6 @@
 //! 40px action & view toolbar matching `crates/onyx-ui/ui/components/toolbar.slint`.
 
+use crate::components::tooltip::with_tooltip;
 use crate::components::{ActionButtonProps, fluent_action_button, vertical_divider};
 use crate::explorer::OnyxExplorer;
 use crate::icons::OnyxGlyph;
@@ -55,7 +56,7 @@ pub fn render_toolbar(
 
     if in_recycle_bin {
         left_group = left_group
-            .child(
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-restore".into(),
@@ -77,8 +78,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.restore_selected_recycle_item(cx)),
                 )
                 .aria_label("Restore selected item"),
-            )
-            .child(
+                "Restore selected item",
+                None,
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-empty-recycle-bin".into(),
@@ -102,11 +106,14 @@ pub fn render_toolbar(
                     }),
                 )
                 .aria_label("Empty Recycle Bin"),
-            )
+                "Empty Recycle Bin",
+                None,
+                theme,
+            ))
             .child(vertical_divider(theme, px(16.0)));
     } else {
         left_group = left_group
-            .child(
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-new-folder".into(),
@@ -124,9 +131,12 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, window, cx| explorer.prompt_new_folder(window, cx)),
                 )
                 .aria_label("New folder"),
-            )
+                "New folder",
+                Some("Ctrl+Shift+N"),
+                theme,
+            ))
             .child(vertical_divider(theme, px(16.0)))
-            .child(
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-cut".into(),
@@ -144,8 +154,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.cut_selection(cx)),
                 )
                 .aria_label("Cut"),
-            )
-            .child(
+                "Cut",
+                Some("Ctrl+X"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-copy".into(),
@@ -163,8 +176,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.copy_selection(cx)),
                 )
                 .aria_label("Copy"),
-            )
-            .child(
+                "Copy",
+                Some("Ctrl+C"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-paste".into(),
@@ -182,8 +198,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.paste(cx)),
                 )
                 .aria_label("Paste"),
-            )
-            .child(
+                "Paste",
+                Some("Ctrl+V"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-rename".into(),
@@ -201,8 +220,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, window, cx| explorer.prompt_rename(window, cx)),
                 )
                 .aria_label("Rename"),
-            )
-            .child(
+                "Rename",
+                Some("F2"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-duplicate".into(),
@@ -220,8 +242,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.duplicate_selection(cx)),
                 )
                 .aria_label("Duplicate"),
-            )
-            .child(
+                "Duplicate",
+                Some("Ctrl+D"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-recycle".into(),
@@ -239,8 +264,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.recycle_selection(cx)),
                 )
                 .aria_label("Move to Recycle Bin"),
-            )
-            .child(
+                "Delete to Recycle Bin",
+                Some("Del"),
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-undo".into(),
@@ -258,9 +286,12 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.undo(cx)),
                 )
                 .aria_label("Undo"),
-            )
+                "Undo last action",
+                Some("Ctrl+Z"),
+                theme,
+            ))
             .child(vertical_divider(theme, px(16.0)))
-            .child(
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-compress".into(),
@@ -278,8 +309,11 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.compress_selection_to_zip(cx)),
                 )
                 .aria_label("Compress to ZIP"),
-            )
-            .child(
+                "Compress to ZIP",
+                None,
+                theme,
+            ))
+            .child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {
                         id: "tb-extract".into(),
@@ -297,7 +331,10 @@ pub fn render_toolbar(
                     cx.listener(|explorer, _, _, cx| explorer.extract_selected_archive(cx)),
                 )
                 .aria_label("Extract archive here"),
-            )
+                "Extract archive here",
+                None,
+                theme,
+            ))
             .child(vertical_divider(theme, px(16.0)));
     }
 
@@ -417,7 +454,7 @@ pub fn render_toolbar(
         .flex_row()
         .items_center()
         .gap(px(3.0))
-        .child(
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-view-mode".into(),
@@ -445,8 +482,15 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.toggle_view_mode(cx)),
             )
             .aria_label("Toggle view mode"),
-        )
-        .child(
+            if is_grid {
+                "Switch to details view"
+            } else {
+                "Switch to grid view"
+            },
+            None,
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-hidden".into(),
@@ -464,8 +508,15 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.toggle_hidden(cx)),
             )
             .aria_label("Toggle hidden files"),
-        )
-        .child(
+            if view.show_hidden {
+                "Hide hidden files"
+            } else {
+                "Show hidden files"
+            },
+            Some("Ctrl+H"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-sidebar".into(),
@@ -487,8 +538,15 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.toggle_sidebar(cx)),
             )
             .aria_label("Show or hide the sidebar"),
-        )
-        .child(
+            if view.sidebar_visible {
+                "Hide sidebar"
+            } else {
+                "Show sidebar"
+            },
+            None,
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-preview".into(),
@@ -510,8 +568,15 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.toggle_preview_pane(cx)),
             )
             .aria_label("Toggle preview pane"),
-        )
-        .child(
+            if view.preview_visible {
+                "Hide preview pane"
+            } else {
+                "Show preview pane"
+            },
+            Some("Alt+P"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-dual-pane".into(),
@@ -529,10 +594,13 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.toggle_dual_pane(cx)),
             )
             .aria_label("Toggle dual-pane layout"),
-        );
+            "Toggle dual-pane layout",
+            Some("F3"),
+            theme,
+        ));
 
     if view.dual_pane {
-        right_group = right_group.child(
+        right_group = right_group.child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-swap-panes".into(),
@@ -550,12 +618,15 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.swap_panes(cx)),
             )
             .aria_label("Swap file panes"),
-        );
+            "Swap file panes",
+            None,
+            theme,
+        ));
     }
 
     let right_group = right_group
         .child(vertical_divider(theme, px(16.0)))
-        .child(
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-terminal".into(),
@@ -573,8 +644,11 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.open_terminal(cx)),
             )
             .aria_label("Open terminal here"),
-        )
-        .child(
+            "Open terminal here",
+            Some("Ctrl+Shift+T"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-properties".into(),
@@ -592,8 +666,11 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, _, cx| explorer.show_properties(cx)),
             )
             .aria_label("Properties"),
-        )
-        .child(
+            "Properties",
+            Some("Alt+Enter"),
+            theme,
+        ))
+        .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {
                     id: "tb-theme".into(),
@@ -615,7 +692,14 @@ pub fn render_toolbar(
                 cx.listener(|explorer, _, window, cx| explorer.toggle_theme(window, cx)),
             )
             .aria_label("Switch light or dark theme"),
-        );
+            if theme.dark_mode {
+                "Switch to light theme"
+            } else {
+                "Switch to dark theme"
+            },
+            None,
+            theme,
+        ));
 
     let bg = if theme.dark_mode {
         theme.bg_chrome()

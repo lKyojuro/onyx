@@ -10,6 +10,7 @@ pub mod image_preview;
 pub mod text;
 pub mod thumbnails;
 
+pub use document::{is_audio_extension, is_video_extension};
 pub use thumbnails::{
     ThumbnailConfig, ThumbnailEngine, ThumbnailImage, ThumbnailKey, is_raster_thumbnail_supported,
     is_shell_thumbnail_supported, is_thumbnail_supported,

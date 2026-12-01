@@ -205,6 +205,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Files",
     },
     PaletteCommand {
+        id: "batch-rename",
+        title: "Batch Rename Selected Items",
+        shortcut: "Ctrl+Shift+R",
+        category: "Files",
+    },
+    PaletteCommand {
         id: "duplicate",
         title: "Duplicate",
         shortcut: "",
@@ -770,6 +776,8 @@ pub fn render_command_palette(
         }
     };
 
+    let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
+
     let card = div()
         .id("palette-card")
         .role(Role::Dialog)
@@ -779,6 +787,8 @@ pub fn render_command_palette(
         .flex_col()
         .w(px(CARD_WIDTH))
         .h(px(CARD_HEIGHT))
+        .mt(px((1.0 - anim_p) * 10.0))
+        .opacity(0.18 + 0.82 * anim_p)
         .rounded(RADIUS_LG)
         .border_1()
         .border_color(theme.border_strong())

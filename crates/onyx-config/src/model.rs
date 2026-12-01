@@ -165,11 +165,17 @@ pub const SIDEBAR_GROUP_FAVORITES: &str = "favorites";
 pub const SIDEBAR_GROUP_QUICK_ACCESS: &str = "quick_access";
 /// Stable sidebar group identifier for Drives.
 pub const SIDEBAR_GROUP_DRIVES: &str = "drives";
+/// Stable sidebar group identifier for Cloud Storage providers (OneDrive, iCloud, Dropbox, ...).
+pub const SIDEBAR_GROUP_CLOUD: &str = "cloud";
+/// Stable sidebar group identifier for Linux / WSL distributions.
+pub const SIDEBAR_GROUP_LINUX: &str = "linux";
 /// All valid sidebar group identifiers.
 pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_FAVORITES,
     SIDEBAR_GROUP_QUICK_ACCESS,
     SIDEBAR_GROUP_DRIVES,
+    SIDEBAR_GROUP_CLOUD,
+    SIDEBAR_GROUP_LINUX,
 ];
 
 /// Dock side for the preview pane relative to the file panes.

@@ -1,7 +1,9 @@
 //! Modular GPUI UI components achieving 1:1 visual parity with `crates/onyx-ui/ui/`.
 
 pub mod a11y;
+pub mod animations;
 pub mod archive_overlay;
+pub mod batch_rename_overlay;
 pub mod command_palette;
 pub mod context_menu;
 pub mod drag_drop;
@@ -15,8 +17,10 @@ pub mod sidebar;
 pub mod smooth_scroll;
 pub mod splitter;
 pub mod status_bar;
+pub mod syntax;
 pub mod tab_bar;
 pub mod toolbar;
+pub mod tooltip;
 
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_SM};

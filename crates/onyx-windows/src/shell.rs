@@ -182,7 +182,7 @@ pub fn recycle_paths(paths: &[PathBuf]) -> OnyxResult<()> {
         return Ok(());
     }
 
-    let mut resolved_paths = Vec::with_capacity(paths.len());
+    let mut abs_paths = Vec::with_capacity(paths.len());
     for path in paths {
         if std::fs::symlink_metadata(path).is_err() {
             return Err(OnyxError::NotFound { path: path.clone() });
@@ -192,13 +192,20 @@ pub fn recycle_paths(paths: &[PathBuf]) -> OnyxResult<()> {
         } else {
             std::env::current_dir()?.join(path)
         };
-        resolved_paths.push(normalize_display_path(&abs));
+        abs_paths.push(abs);
     }
+
+    let fallback = crate::fast_recycle::try_fast_recycle_paths(&abs_paths);
+    if fallback.is_empty() {
+        return Ok(());
+    }
+    let fallback_strings: Vec<String> =
+        fallback.iter().map(|p| normalize_display_path(p)).collect();
 
     // Run on a dedicated OS thread to guarantee a clean STA apartment (`IFileOperation` requires STA).
     let handle = std::thread::Builder::new()
         .name("onyx-recycle-sta".to_string())
-        .spawn(move || recycle_paths_sta(&resolved_paths))
+        .spawn(move || recycle_paths_sta(&fallback_strings))
         .map_err(|err| OnyxError::Platform {
             message: format!("Failed to spawn STA thread for Recycle Bin operation: {err}"),
         })?;

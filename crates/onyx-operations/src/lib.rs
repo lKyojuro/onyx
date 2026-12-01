@@ -6,6 +6,7 @@
 //! and maintains a bounded undo journal.
 
 pub mod archive;
+pub mod batch_rename;
 pub mod engine;
 pub mod path_guard;
 pub mod recycler;
@@ -17,6 +18,10 @@ pub use archive::{
     DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES, DEFAULT_MAX_COMPRESSION_RATIO, create_archive,
     extract_archive, extract_archive_with_limits, is_supported_archive_path, list_archive_entries,
     list_archive_entries_with_limits,
+};
+pub use batch_rename::{
+    BatchRenamePreviewItem, BatchRenameRule, CaseTransform, apply_batch_rename_blocking,
+    preview_batch_rename,
 };
 pub use engine::FileOperationsEngine;
 pub use path_guard::{

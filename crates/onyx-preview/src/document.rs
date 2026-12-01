@@ -12,6 +12,35 @@ const MAX_HEADER_SCAN_BYTES: u64 = 64 * 1024;
 /// Maximum tail window scanned for a ZIP End-of-Central-Directory record.
 const MAX_ZIP_EOCD_WINDOW: u64 = 65_557;
 
+/// Returns `true` if the extension (with or without leading `.`) is a recognized video format.
+pub fn is_video_extension(ext: &str) -> bool {
+    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "wmv"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "ts"
+            | "3gp"
+    )
+}
+
+/// Returns `true` if the extension (with or without leading `.`) is a recognized audio format.
+pub fn is_audio_extension(ext: &str) -> bool {
+    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "wma" | "opus" | "aiff" | "alac"
+    )
+}
+
 /// Attempts safe, bounded header-only metadata extraction for known document, media, and archive containers.
 ///
 /// Returns `Ok(Some(PreviewContent::DocumentMetadata { .. }))` if the file matches a supported
@@ -75,6 +104,23 @@ pub(crate) fn try_load_document_metadata(
         )
     {
         return Ok(Some(inspect_zip(path, &ext, file_size, cancel)?));
+    }
+
+    // Remaining recognized video / audio containers so they never fall back to a binary hex dump.
+    if is_video_extension(&ext) || is_audio_extension(&ext) {
+        let upper = ext.to_ascii_uppercase();
+        let kind = if is_video_extension(&ext) {
+            format!("Video ({upper})")
+        } else {
+            format!("Audio ({upper})")
+        };
+        return Ok(Some(PreviewContent::DocumentMetadata {
+            kind,
+            summary_fields: vec![
+                ("Container".to_string(), upper),
+                ("Size".to_string(), format_bytes(file_size)),
+            ],
+        }));
     }
 
     Ok(None)

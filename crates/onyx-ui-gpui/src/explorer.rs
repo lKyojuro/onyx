@@ -3,6 +3,7 @@
 
 use crate::components::a11y::{self, ModalSurface, Modals};
 use crate::components::archive_overlay::{self, ArchiveViewState};
+use crate::components::batch_rename_overlay::{self, BatchRenameState};
 use crate::components::command_palette::{
     self, CommandPaletteState, PaletteMode, file_search_query, palette_mode,
 };
@@ -58,17 +59,21 @@ use onyx_fs::{
     FolderSizeScanOutput, FsEngine, WatchEvent, compute_folder_size_with_subtrees,
 };
 use onyx_operations::{
-    ConflictDecision, ConflictInfo, ConflictPolicy, ConflictResolution, FileOperationsEngine,
-    OperationKind, OperationProgress, OperationReport, PermanentDeleteRequest, UndoAction,
-    create_archive, extract_archive, is_supported_archive_path, list_archive_entries,
+    BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
+    ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress, OperationReport,
+    PermanentDeleteRequest, UndoAction, create_archive, extract_archive, is_supported_archive_path,
+    list_archive_entries, preview_batch_rename,
 };
-use onyx_preview::{PreviewEngine, ThumbnailEngine, is_thumbnail_supported};
+use onyx_preview::{
+    PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
+};
 use onyx_search::{SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
     DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind, IpcCommand, RecycleBinItem,
     RgbaIcon, SingleInstanceServer, TerminalProfile, VolumeHotplugWatcher, empty_recycle_bin,
-    enumerate_drives, enumerate_known_folders, enumerate_recycle_bin, extract_file_icon_rgba,
-    extract_path_icon_rgba, focus_window, get_clipboard_files, launch_terminal_with_profile,
+    enumerate_drives, enumerate_known_folders, enumerate_recycle_bin, extract_drive_icon_rgba,
+    extract_file_icon_rgba, extract_media_metadata, extract_path_icon_rgba,
+    extract_shell_thumbnail_rgba, focus_window, get_clipboard_files, launch_terminal_with_profile,
     open_file, open_with_dialog, recycle_bin_icon_rgba, restore_recycle_bin_items,
     set_clipboard_files, show_context_menu, show_properties_dialog, start_external_file_drag,
     start_single_instance_server, start_volume_hotplug_watcher,
@@ -219,6 +224,7 @@ enum FileOperation {
         source: PathBuf,
         name: String,
     },
+    BatchRename(Vec<(PathBuf, String)>),
     Duplicate(PathBuf),
     Recycle(Vec<PathBuf>),
     PermanentDelete(PermanentDeleteRequest),
@@ -253,6 +259,7 @@ impl FileOperation {
         match self {
             Self::Create { .. } => "New folder",
             Self::Rename { .. } => "Rename",
+            Self::BatchRename(_) => "Batch rename",
             Self::Duplicate(_) => "Duplicate",
             Self::Recycle(_) => "Move to Recycle Bin",
             Self::PermanentDelete(_) => "Permanent delete",
@@ -270,6 +277,7 @@ impl FileOperation {
         match self {
             Self::Create { .. } => "Creating folder",
             Self::Rename { .. } => "Renaming",
+            Self::BatchRename(_) => "Batch renaming",
             Self::Duplicate(_) => "Duplicating",
             Self::Recycle(_) => "Recycling",
             Self::PermanentDelete(_) => "Deleting",
@@ -286,7 +294,7 @@ impl FileOperation {
     const fn operation_kind(&self) -> Option<OperationKind> {
         match self {
             Self::Create { .. } => Some(OperationKind::CreateDir),
-            Self::Rename { .. } => Some(OperationKind::Rename),
+            Self::Rename { .. } | Self::BatchRename(_) => Some(OperationKind::Rename),
             Self::Duplicate(_) => Some(OperationKind::Duplicate),
             Self::Recycle(_) => Some(OperationKind::Recycle),
             Self::PermanentDelete(_) => Some(OperationKind::PermanentDelete),
@@ -323,6 +331,12 @@ impl FileOperation {
                 engine
                     .rename_item(&source, &name, ConflictPolicy::Fail)
                     .await
+            }
+            Self::BatchRename(pairs) => {
+                for (source, _) in &pairs {
+                    add_parent(affected, source);
+                }
+                engine.batch_rename(pairs).await
             }
             Self::Duplicate(source) => {
                 add_parent(affected, &source);
@@ -784,6 +798,7 @@ pub struct OnyxExplorer {
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
     pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) settings_open: bool,
+    pub(crate) batch_rename: Option<BatchRenameState>,
     pub(crate) archive: Option<ArchiveViewState>,
     archive_generation: GenerationId,
     archive_cancel: CancellationToken,
@@ -814,6 +829,8 @@ pub struct OnyxExplorer {
     /// Listener of `WM_DEVICECHANGE` volume hotplug broadcasts; stops with the explorer.
     _hotplug_watcher: Option<VolumeHotplugWatcher>,
     pub(crate) is_default_file_manager: bool,
+    pub(crate) ui_anim: crate::components::animations::UiAnimations,
+    ui_anim_frame_armed: bool,
     session_write_gate: Arc<Mutex<()>>,
     layout_touched: bool,
     config_store: ConfigStore,
@@ -986,6 +1003,8 @@ impl OnyxExplorer {
             list_scroll_handle: ScrollHandle::new(),
             list_scroll: SmoothScroll::new(),
             scroll_frame_armed: false,
+            ui_anim: crate::components::animations::UiAnimations::default(),
+            ui_anim_frame_armed: false,
             external_drop: None,
             grid_scroll_handle: UniformListScrollHandle::new(),
             operations: Arc::new(FileOperationsEngine::new()),
@@ -1012,6 +1031,7 @@ impl OnyxExplorer {
             splitter_drag: None,
             command_palette: None,
             settings_open: false,
+            batch_rename: None,
             archive: None,
             archive_generation: GenerationId::new(0),
             archive_cancel: CancellationToken::new(),
@@ -1228,7 +1248,7 @@ impl OnyxExplorer {
                     let mut icons = Vec::with_capacity(drives.len());
                     for drive in &drives {
                         let key = path_icon_key(&drive.root);
-                        let icon = extract_path_icon_rgba(&drive.root, true);
+                        let icon = extract_drive_icon_rgba(&drive.root, drive.kind);
                         icons.push((key, icon));
                     }
                     let _ = drives_tx.send((drives, icons));
@@ -1551,7 +1571,7 @@ impl OnyxExplorer {
         } else if self.active_pane_error().is_some() {
             "Error".to_string()
         } else {
-            format!("{} items", self.pane_entries(self.active_pane).len())
+            "Ready".to_string()
         }
     }
 
@@ -1804,6 +1824,26 @@ impl OnyxExplorer {
         });
     }
 
+    /// Arms one display frame to step active tab/modal UI animations (0% idle overhead).
+    fn arm_ui_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_anim_frame_armed {
+            return;
+        }
+        self.ui_anim_frame_armed = true;
+        let this = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            this.update(cx, |explorer, cx| {
+                explorer.ui_anim_frame_armed = false;
+                let now = Instant::now();
+                explorer.ui_anim.prune_finished(now);
+                cx.notify();
+                if explorer.ui_anim.is_active(now) {
+                    explorer.arm_ui_anim_frame(window, cx);
+                }
+            });
+        });
+    }
+
     /// Advances the scroll easing to `now`; returns `true` while it animates.
     fn step_list_scroll(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
         let mut running = false;
@@ -1993,21 +2033,21 @@ impl OnyxExplorer {
             let known_folders = enumerate_known_folders();
             let drives = enumerate_drives();
 
-            let mut icon_paths: Vec<(PathBuf, bool)> = Vec::new();
+            let mut sidebar_icons =
+                Vec::with_capacity(config.favorites.len() + known_folders.len() + drives.len());
             for fav in &config.favorites {
-                icon_paths.push((fav.path.clone(), true));
+                let key = path_icon_key(&fav.path);
+                let icon = extract_path_icon_rgba(&fav.path, true);
+                sidebar_icons.push((key, icon));
             }
             for folder in &known_folders {
-                icon_paths.push((folder.path.clone(), true));
+                let key = path_icon_key(&folder.path);
+                let icon = extract_path_icon_rgba(&folder.path, true);
+                sidebar_icons.push((key, icon));
             }
             for drive in &drives {
-                icon_paths.push((drive.root.clone(), true));
-            }
-
-            let mut sidebar_icons = Vec::with_capacity(icon_paths.len());
-            for (path, is_dir) in icon_paths {
-                let key = path_icon_key(&path);
-                let icon = extract_path_icon_rgba(&path, is_dir);
+                let key = path_icon_key(&drive.root);
+                let icon = extract_drive_icon_rgba(&drive.root, drive.kind);
                 sidebar_icons.push((key, icon));
             }
 
@@ -2091,6 +2131,9 @@ impl OnyxExplorer {
     pub fn new_tab(&mut self, cx: &mut Context<Self>) {
         let path = self.current_path().to_path_buf();
         self.tabs.new_tab(path.clone());
+        if let Some(tab) = self.tabs.active_tab() {
+            self.ui_anim.start_tab_open(tab.id);
+        }
         self.sort_spec = self
             .tabs
             .active_tab()
@@ -2122,9 +2165,20 @@ impl OnyxExplorer {
         let Some(index) = index else {
             return;
         };
+        let closing_info = self.tabs.tabs().get(index).map(|t| (t.id, t.title.clone()));
+        let closing_active = index == self.tabs.active_index();
         let prev_active = self.tabs.active_tab().map(|t| t.id);
         if !self.tabs.close_tab(index) {
             return;
+        }
+        if let Some((closing_id, title)) = closing_info {
+            let label = if title.is_empty() {
+                "Tab".to_string()
+            } else {
+                title
+            };
+            self.ui_anim
+                .start_tab_close(closing_id, index, label, closing_active);
         }
         if prev_active != self.tabs.active_tab().map(|t| t.id)
             && let Some(tab) = self.tabs.active_tab().cloned()
@@ -3440,6 +3494,7 @@ impl OnyxExplorer {
             return;
         }
         self.quick_look_open = true;
+        self.ui_anim.trigger_modal_open();
         a11y::open_modal(self, ModalSurface::QuickLook, 0, window, cx);
         self.update_preview(cx);
         cx.notify();
@@ -3460,6 +3515,17 @@ impl OnyxExplorer {
         self.close_quick_look(window, cx);
         if let Some(idx) = idx {
             self.activate_entry_in(pane, idx, window, cx);
+        }
+    }
+
+    /// Launches the currently previewed file in Windows' registered default player/viewer.
+    pub fn open_preview_in_default_app(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.preview.path.clone() else {
+            return;
+        };
+        if let Err(err) = open_file(&path) {
+            self.status_message = Some(format!("Could not open media: {err}"));
+            cx.notify();
         }
     }
 
@@ -3502,11 +3568,105 @@ impl OnyxExplorer {
         let path = entry.path;
         let (tx, rx) = oneshot::channel::<Result<DecodedPreview, OnyxError>>();
         runtime.spawn(async move {
-            let result = PreviewEngine::new()
-                .load_preview(path, cancel.clone())
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let is_video = is_video_extension(&ext);
+            let is_audio = !is_video && is_audio_extension(&ext);
+
+            let content = match PreviewEngine::new()
+                .load_preview(path.clone(), cancel.clone())
                 .await
-                .map(DecodedPreview::from_content);
-            let _ = tx.send(result);
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+
+            if !(is_video || is_audio) || cancel.is_cancelled() {
+                let _ = tx.send(Ok(DecodedPreview::from_content(content)));
+                return;
+            }
+
+            let media_path = path;
+            let (render_image, media_meta) = tokio::task::spawn_blocking(move || {
+                let thumb = extract_shell_thumbnail_rgba(&media_path, 512)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| {
+                        crate::icons::rgba_pixels_to_render_image(t.width, t.height, &t.rgba)
+                    });
+                let meta = extract_media_metadata(&media_path).ok().flatten();
+                (thumb, meta)
+            })
+            .await
+            .unwrap_or((None, None));
+
+            if cancel.is_cancelled() {
+                let _ = tx.send(Err(OnyxError::Cancelled));
+                return;
+            }
+
+            let duration = media_meta
+                .as_ref()
+                .and_then(|m| m.duration_formatted.clone());
+            let media_title = media_meta.as_ref().and_then(|m| m.title.clone());
+            let mut metadata_fields = media_meta
+                .as_ref()
+                .map(|m| m.to_preview_rows())
+                .unwrap_or_default();
+
+            let mut kind_label = ext.to_ascii_uppercase();
+            if let onyx_preview::PreviewContent::DocumentMetadata {
+                kind,
+                summary_fields,
+            } = content
+            {
+                if !kind.is_empty() {
+                    kind_label = kind;
+                }
+                for (k, v) in summary_fields {
+                    if !metadata_fields.iter().any(|(ek, _)| ek == &k) {
+                        metadata_fields.push((k, v));
+                    }
+                }
+            }
+
+            let summary = if is_video {
+                let res = media_meta.as_ref().and_then(|m| {
+                    m.width
+                        .zip(m.height)
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .map(|(w, h)| format!("{w} × {h}"))
+                });
+                match res {
+                    Some(r) => format!("{r} • {kind_label}"),
+                    None => kind_label.clone(),
+                }
+            } else {
+                let artist = media_meta.as_ref().and_then(|m| m.artist.clone());
+                let album = media_meta.as_ref().and_then(|m| m.album.clone());
+                match (artist, album) {
+                    (Some(a), Some(b)) => format!("{a} • {b}"),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => kind_label.clone(),
+                }
+            };
+
+            let _ = tx.send(Ok(DecodedPreview::Media {
+                is_video,
+                kind_label,
+                render_image,
+                duration,
+                media_title,
+                summary,
+                metadata_fields,
+            }));
         });
 
         cx.spawn(async move |this, cx| {
@@ -4736,6 +4896,10 @@ impl OnyxExplorer {
             cx.notify();
             return;
         }
+        if self.selected_paths().len() > 1 {
+            self.open_batch_rename(window, cx);
+            return;
+        }
         let pane = self.active_pane;
         let Some(idx) = self.pane_selected_index(pane) else {
             return;
@@ -5586,6 +5750,9 @@ impl OnyxExplorer {
             (ContextMenuAction::Rename, ContextMenuTarget::Item { .. }) => {
                 self.prompt_rename(window, cx);
             }
+            (ContextMenuAction::BatchRename, ContextMenuTarget::Item { .. }) => {
+                self.open_batch_rename(window, cx);
+            }
             (ContextMenuAction::Duplicate, ContextMenuTarget::Item { path, .. }) => {
                 self.start_operation(FileOperation::Duplicate(path), cx);
             }
@@ -6370,6 +6537,7 @@ impl OnyxExplorer {
     pub fn overlay_open(&self) -> bool {
         self.command_palette.is_some()
             || self.settings_open
+            || self.batch_rename.is_some()
             || self.archive_is_open()
             || self.conflict_dialog.is_some()
     }
@@ -6378,6 +6546,7 @@ impl OnyxExplorer {
         self.context_menu = None;
         self.prompt_state = None;
         self.settings_open = false;
+        self.batch_rename = None;
         self.quick_look_open = false;
         a11y::remember_modal_focus(self, ModalSurface::Palette, window, cx);
         let palette_input = self.ensure_palette_input(window, cx);
@@ -6386,6 +6555,7 @@ impl OnyxExplorer {
             input.focus(window, cx);
         });
         self.command_palette = Some(CommandPaletteState::new(palette_input));
+        self.ui_anim.trigger_modal_open();
         cx.notify();
     }
 
@@ -6607,6 +6777,7 @@ impl OnyxExplorer {
             "folder-sizes" => self.set_calculate_folder_sizes(!self.calculate_folder_sizes, cx),
             "new-folder" => self.prompt_new_folder(window, cx),
             "rename" => self.prompt_rename(window, cx),
+            "batch-rename" => self.open_batch_rename(window, cx),
             "duplicate" => self.duplicate_selection(cx),
             "copy" => self.copy_selection(cx),
             "cut" => self.cut_selection(cx),
@@ -6640,8 +6811,10 @@ impl OnyxExplorer {
         self.close_command_palette(window, cx);
         self.context_menu = None;
         self.prompt_state = None;
+        self.batch_rename = None;
         self.quick_look_open = false;
         self.settings_open = true;
+        self.ui_anim.trigger_modal_open();
         // Start on the first settings control; the header close affordances are
         // reachable with Shift+Tab.
         a11y::open_modal(self, ModalSurface::Settings, 2, window, cx);
@@ -6670,6 +6843,156 @@ impl OnyxExplorer {
             a11y::close_modal(self, ModalSurface::Settings, window, cx);
             cx.notify();
         }
+    }
+
+    pub fn open_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_recycle_bin("Renaming recycled items", cx) {
+            return;
+        }
+        if self.active_operation.is_some() {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let sources = self.selected_paths();
+        if sources.is_empty() {
+            self.status_message = Some("Select one or more items to batch rename.".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.close_command_palette(window, cx);
+        self.context_menu = None;
+        self.prompt_state = None;
+        self.settings_open = false;
+        self.quick_look_open = false;
+
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Text to find..."));
+        let replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Replacement text..."));
+        let prefix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix..."));
+        let suffix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Suffix..."));
+
+        let wire =
+            |entity: &Entity<InputState>, field: usize, cx: &mut Context<Self>| -> Subscription {
+                cx.subscribe_in(
+                    entity,
+                    window,
+                    move |explorer, state, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::Change => {
+                            let value = state.read(cx).value().to_string();
+                            explorer.update_batch_rename_text(field, value, cx);
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            explorer.submit_batch_rename(window, cx);
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    },
+                )
+            };
+
+        let subs = vec![
+            wire(&find_input, 0, cx),
+            wire(&replace_input, 1, cx),
+            wire(&prefix_input, 2, cx),
+            wire(&suffix_input, 3, cx),
+        ];
+
+        let rule = BatchRenameRule::default();
+        let preview = preview_batch_rename(&sources, &rule);
+        find_input.update(cx, |input, cx| input.focus(window, cx));
+        self.batch_rename = Some(BatchRenameState {
+            sources,
+            rule,
+            preview,
+            find_input,
+            replace_input,
+            prefix_input,
+            suffix_input,
+            _subs: subs,
+        });
+        self.ui_anim.trigger_modal_open();
+        cx.notify();
+    }
+
+    pub fn close_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_rename.take().is_some() {
+            self.focus_active_pane(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn update_batch_rename_text(&mut self, field: usize, value: String, cx: &mut Context<Self>) {
+        let Some(state) = self.batch_rename.as_mut() else {
+            return;
+        };
+        match field {
+            0 => state.rule.find = value,
+            1 => state.rule.replace = value,
+            2 => state.rule.prefix = value,
+            3 => state.rule.suffix = value,
+            _ => return,
+        }
+        state.preview = preview_batch_rename(&state.sources, &state.rule);
+        cx.notify();
+    }
+
+    pub fn set_batch_rename_case(&mut self, case: CaseTransform, cx: &mut Context<Self>) {
+        if let Some(state) = self.batch_rename.as_mut() {
+            state.rule.case_transform = case;
+            state.preview = preview_batch_rename(&state.sources, &state.rule);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_batch_rename_numbering(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.batch_rename.as_mut() {
+            state.rule.numbering_start = if state.rule.numbering_start.is_some() {
+                None
+            } else {
+                Some(1)
+            };
+            state.rule.numbering_pad = 2;
+            state.preview = preview_batch_rename(&state.sources, &state.rule);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_batch_rename_include_ext(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.batch_rename.as_mut() {
+            state.rule.include_extension = !state.rule.include_extension;
+            state.preview = preview_batch_rename(&state.sources, &state.rule);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_batch_rename_case_sensitive(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.batch_rename.as_mut() {
+            state.rule.case_sensitive = !state.rule.case_sensitive;
+            state.preview = preview_batch_rename(&state.sources, &state.rule);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.batch_rename.as_ref() else {
+            return;
+        };
+        if state.preview.iter().any(|item| item.error.is_some()) {
+            return;
+        }
+        let pairs: Vec<(PathBuf, String)> = state
+            .preview
+            .iter()
+            .filter(|item| item.changed)
+            .map(|item| (item.source.clone(), item.new_name.clone()))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        self.batch_rename = None;
+        self.focus_active_pane(window, cx);
+        self.start_operation(FileOperation::BatchRename(pairs), cx);
     }
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7044,6 +7367,14 @@ impl OnyxExplorer {
             return;
         }
 
+        if self.batch_rename.is_some() {
+            if key == "escape" {
+                self.close_batch_rename(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if mods.control && key == "k" {
             self.toggle_command_palette(window, cx);
             cx.stop_propagation();
@@ -7200,6 +7531,11 @@ impl OnyxExplorer {
             cx.stop_propagation();
             return;
         }
+        if mods.control && mods.shift && key == "r" {
+            self.open_batch_rename(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if mods.shift && key == "delete" {
             self.prompt_permanent_delete(window, cx);
             cx.stop_propagation();
@@ -7315,6 +7651,12 @@ impl Render for OnyxExplorer {
         let theme = self.theme;
         let viewport = window.viewport_size();
         self.viewport_size = (f32::from(viewport.width), f32::from(viewport.height));
+
+        let now = Instant::now();
+        self.ui_anim.prune_finished(now);
+        if self.ui_anim.is_active(now) {
+            self.arm_ui_anim_frame(window, cx);
+        }
 
         if self.list_scroll_animating() {
             self.arm_scroll_frame(window, cx);
@@ -7515,6 +7857,11 @@ impl Render for OnyxExplorer {
         if let Some(settings_element) = settings_overlay::render_settings_overlay(self, window, cx)
         {
             root = root.child(settings_element);
+        }
+        if let Some(batch_rename_element) =
+            batch_rename_overlay::render_batch_rename_overlay(self, window, cx)
+        {
+            root = root.child(batch_rename_element);
         }
         if let Some(marquee_box) = selection::render_marquee_overlay(self) {
             root = root.child(marquee_box);

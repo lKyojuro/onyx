@@ -467,4 +467,23 @@ excluded_index_dirs = ['C:\Windows']
         assert!(!cfg.remove_excluded_index_dir(Path::new(r"C:\Temp")));
         assert!(cfg.excluded_index_dirs.is_empty());
     }
+
+    #[test]
+    fn cloud_and_linux_sidebar_groups_toggle_and_persist_independently() {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(dir.path().to_path_buf());
+        let mut session = SessionState::default();
+
+        assert!(session.toggle_sidebar_group(crate::model::SIDEBAR_GROUP_CLOUD));
+        assert!(!session.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_DRIVES));
+        assert!(!session.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_LINUX));
+
+        assert!(session.toggle_sidebar_group(crate::model::SIDEBAR_GROUP_LINUX));
+        store.save_session(&session).unwrap();
+
+        let reloaded = store.load_session();
+        assert!(reloaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_CLOUD));
+        assert!(reloaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_LINUX));
+        assert!(!reloaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_DRIVES));
+    }
 }

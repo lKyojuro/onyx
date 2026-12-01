@@ -205,6 +205,24 @@ fn append_cloud_drives(drives: &mut Vec<DriveInfo>, seen: &mut HashSet<String>) 
         }
     }
 
+    for clsid in
+        enum_hkcu_subkeys(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace")
+    {
+        let bag_key = format!(r"Software\Classes\CLSID\{clsid}\Instance\InitPropertyBag");
+        let Some(raw_folder) = read_hkcu_sz(&bag_key, "TargetFolderPath") else {
+            continue;
+        };
+        let path = PathBuf::from(onyx_core::expand_env_vars(raw_folder.trim()));
+        let label = read_hkcu_sz(&format!(r"Software\Classes\CLSID\{clsid}"), "")
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "Cloud Drive".to_string());
+        candidates.push((path, label));
+    }
+
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let home = PathBuf::from(profile);
         for (dir_name, label) in [

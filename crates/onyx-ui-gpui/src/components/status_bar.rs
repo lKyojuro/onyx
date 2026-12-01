@@ -1,7 +1,7 @@
 //! Status bar matching `status_bar.slint` + animated 7x7 Amber LED Dot-Matrix Pill.
 
 use crate::components::a11y;
-use crate::components::{fluent_chip, vertical_divider};
+use crate::components::vertical_divider;
 use crate::explorer::OnyxExplorer;
 use crate::led_pill::render_led_status_pill;
 use crate::theme::FONT_XS;
@@ -9,10 +9,10 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, px,
 };
-use onyx_core::{ViewMode, format_bytes, normalize_display_path};
+use onyx_core::{format_bytes, normalize_display_path};
 
 /// Renders the 30px bottom status bar with counts, selection info, path, mode badges, and LED pill.
-pub fn render_status_bar(view: &OnyxExplorer, cx: &mut Context<OnyxExplorer>) -> impl IntoElement {
+pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -> impl IntoElement {
     let theme = view.theme;
     let active = view.active_pane_state();
     let count = active.entries.len();
@@ -161,57 +161,12 @@ pub fn render_status_bar(view: &OnyxExplorer, cx: &mut Context<OnyxExplorer>) ->
         );
     }
 
-    right_group = right_group
-        .child(fluent_chip(
-            "status-index-chip".into(),
-            "Indexed",
-            view.indexed_search,
-            true,
-            theme,
-            Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                explorer.toggle_indexed_search(cx);
-            }))),
-        ))
-        .child(fluent_chip(
-            "status-dual-chip".into(),
-            "Dual",
-            view.dual_pane,
-            true,
-            theme,
-            Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                explorer.toggle_dual_pane(cx);
-            }))),
-        ))
-        .child(
-            fluent_chip(
-                "status-dual-chip".into(),
-                "Dual",
-                view.dual_pane,
-                true,
-                theme,
-                Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                    explorer.toggle_dual_pane(cx);
-                }))),
-            )
-            .aria_label("Dual-pane layout"),
-        )
-        .child(fluent_chip(
-            "status-view-chip".into(),
-            match view.view_mode {
-                ViewMode::Grid => "Grid",
-                ViewMode::Details | ViewMode::List => "Details",
-            },
-            false,
-            false,
-            theme,
-            None,
-        ))
-        .child(render_led_status_pill(
-            &view.led_label(),
-            view.anim_frame,
-            view.is_activity_active(),
-            theme,
-        ));
+    right_group = right_group.child(render_led_status_pill(
+        &view.led_label(),
+        view.anim_frame,
+        view.is_activity_active(),
+        theme,
+    ));
 
     div()
         .id("onyx-status-bar")

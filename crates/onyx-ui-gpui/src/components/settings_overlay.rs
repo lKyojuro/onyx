@@ -108,6 +108,7 @@ pub const fn view_label(mode: ViewMode) -> &'static str {
 fn section(title: &str, theme: OnyxTheme) -> impl IntoElement {
     div()
         .w_full()
+        .flex_shrink_0()
         .pt(px(6.0))
         .text_size(FONT_XS)
         .font_weight(FontWeight::SEMIBOLD)
@@ -135,6 +136,7 @@ fn settings_row(
         .flex()
         .flex_row()
         .items_center()
+        .flex_shrink_0()
         .gap(px(12.0))
         .w_full()
         .min_h(px(44.0))
@@ -595,6 +597,7 @@ pub fn render_settings_overlay(
         ))
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(FONT_XS)
                 .text_color(theme.text_muted())
                 .child(view.index_status.label()),
@@ -607,6 +610,7 @@ pub fn render_settings_overlay(
             .aria_label("Excluded index folders")
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .w_full()
             .gap(px(4.0))
             .pl(px(4.0));
@@ -620,6 +624,7 @@ pub fn render_settings_overlay(
                     .flex()
                     .flex_row()
                     .items_center()
+                    .flex_shrink_0()
                     .gap(px(6.0))
                     .w_full()
                     .h(px(22.0))
@@ -761,6 +766,7 @@ pub fn render_settings_overlay(
     let height = f32::from(viewport.height);
     let card_w = CARD_WIDTH.min((width - 48.0).max(320.0));
     let card_h = CARD_HEIGHT.min((height - 64.0).max(260.0));
+    let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
 
     let card = div()
         .id("settings-card")
@@ -773,6 +779,8 @@ pub fn render_settings_overlay(
         .flex_col()
         .w(px(card_w))
         .h(px(card_h))
+        .mt(px((1.0 - anim_p) * 10.0))
+        .opacity(0.18 + 0.82 * anim_p)
         .rounded(RADIUS_LG)
         .border_1()
         .border_color(theme.border_strong())
