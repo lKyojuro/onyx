@@ -20,10 +20,15 @@ pub fn render_nav_bar(
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement {
     let theme = view.theme;
+    let active_pane = if view.dual_pane {
+        view.active_pane
+    } else {
+        PaneId::Primary
+    };
+    let active_path = view.pane_path(active_pane);
     let can_back = view.active_history().is_some_and(|h| h.can_go_back());
     let can_forward = view.active_history().is_some_and(|h| h.can_go_forward());
-    let can_up = view
-        .current_path()
+    let can_up = active_path
         .parent()
         .is_some_and(|p| !p.as_os_str().is_empty());
     let is_fav = view.is_current_favorite();
@@ -157,19 +162,16 @@ pub fn render_nav_bar(
     } else {
         // The Recycle Bin has no filesystem path to split into segments, so it shows
         // one crumb with its name instead of the `::{...}` namespace identifier.
-        let breadcrumbs = if view.is_recycle_bin_mode() {
+        let breadcrumbs = if view.pane_shows_recycle_bin(active_pane) {
             vec![BreadcrumbSegment {
                 label: "Recycle Bin".to_string(),
-                path: view.current_path().to_path_buf(),
+                path: active_path.to_path_buf(),
             }]
         } else {
-            build_breadcrumbs(view.current_path())
+            build_breadcrumbs(active_path)
         };
         let crumb_len = breadcrumbs.len();
-        let crumb_row_label = format!(
-            "Current path, {}",
-            view.pane_location_label(PaneId::Primary)
-        );
+        let crumb_row_label = format!("Current path, {}", view.pane_location_label(active_pane));
         let mut crumb_row = div()
             .id("address-breadcrumbs")
             .role(Role::Group)

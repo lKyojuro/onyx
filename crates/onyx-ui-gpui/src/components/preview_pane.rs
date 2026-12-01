@@ -346,27 +346,33 @@ pub fn render_preview_pane(
     }
     let theme = view.theme;
 
-    Some(
-        div()
-            .id("onyx-preview-pane")
-            .role(Role::Complementary)
-            .aria_label("Preview pane")
-            .flex()
-            .flex_col()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .bg(theme.bg_sidebar_fill())
-            .overflow_hidden()
-            .child(render_preview_surface(
-                &view.preview,
-                false,
-                theme,
-                None,
-                None,
-                cx,
-            )),
-    )
+    let mut outer = div()
+        .id("onyx-preview-pane")
+        .role(Role::Complementary)
+        .aria_label("Preview pane")
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .bg(theme.bg_sidebar_fill())
+        .overflow_hidden();
+
+    if theme.is_celestial() {
+        outer = outer
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border_subtle());
+    }
+
+    Some(outer.child(render_preview_surface(
+        &view.preview,
+        false,
+        theme,
+        None,
+        None,
+        cx,
+    )))
 }
 
 /// Renders the centered Quick Look modal overlay (`Space` shortcut) when open.

@@ -216,6 +216,8 @@ pub fn render_splitter(
     let hairline_w = if is_dragging { px(2.0) } else { px(1.0) };
     let hairline_bg = if is_dragging {
         theme.accent_bright()
+    } else if theme.is_celestial() {
+        gpui_kit::transparent_black()
     } else {
         theme.border_subtle()
     };

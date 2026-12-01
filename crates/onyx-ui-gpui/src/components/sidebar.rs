@@ -431,7 +431,7 @@ fn render_drive_card(
         render_glyph(OnyxGlyph::Drive, px(18.0), theme.accent_bright()).into_any_element()
     };
 
-    let mut top_row = div()
+    let top_row = div()
         .flex()
         .flex_row()
         .items_center()
@@ -448,23 +448,6 @@ fn render_drive_card(
                 .text_color(theme.text_primary())
                 .child(title),
         );
-
-    if !drive.filesystem.is_empty() {
-        top_row = top_row.child(
-            div()
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .h(px(15.0))
-                .px(px(4.0))
-                .rounded(px(3.0))
-                .bg(theme.bg_badge())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted())
-                .child(drive.filesystem.clone()),
-        );
-    }
 
     let mut card = div()
         .id(("sidebar-drive", idx))
@@ -554,16 +537,45 @@ fn render_drive_card(
         );
     }
 
-    if !free_label.is_empty() {
-        card = card.child(
-            div()
-                .text_size(FONT_XS)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_secondary())
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(free_label.clone()),
-        );
+    if !free_label.is_empty() || !drive.filesystem.is_empty() {
+        let mut meta_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0));
+        if !free_label.is_empty() {
+            meta_row = meta_row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(FONT_XS)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_secondary())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(free_label.clone()),
+            );
+        } else {
+            meta_row = meta_row.child(div().flex_1());
+        }
+        if !drive.filesystem.is_empty() {
+            meta_row = meta_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(15.0))
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(theme.bg_badge())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted())
+                    .child(drive.filesystem.clone()),
+            );
+        }
+        card = card.child(meta_row);
     }
 
     let drive_tooltip = if free_label.is_empty() {

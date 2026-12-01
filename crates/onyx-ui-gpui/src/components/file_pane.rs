@@ -6,6 +6,8 @@ use crate::components::drag_drop::DropTarget;
 use crate::components::smooth_scroll::{
     DETAILS_ROW_HEIGHT, VIEWPORT_FALLBACK_PX, content_height, visible_rows,
 };
+use crate::components::tooltip::with_tooltip;
+use crate::components::{FluentButtonProps, fluent_button};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, entry_icon_key, render_glyph};
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
@@ -19,8 +21,8 @@ use gpui_kit::{
     px, uniform_list,
 };
 use onyx_core::{
-    FileEntry, GroupByMode, SortColumn, SortDirection, ViewMode, format_bytes, format_timestamp,
-    group_entries,
+    BreadcrumbSegment, FileEntry, GroupByMode, SortColumn, SortDirection, ViewMode,
+    build_breadcrumbs, format_bytes, format_timestamp, group_entries,
 };
 use std::sync::Arc;
 
@@ -75,6 +77,11 @@ pub fn render_file_pane(
         PaneId::Secondary => 1usize,
     };
 
+    let is_drag_drop_target = is_dual
+        && view.tab_drag.as_ref().is_some_and(|d| {
+            d.active && d.source_pane != pane_id && d.hover_drop_pane == Some(pane_id)
+        });
+
     let mut pane = div()
         .id(pane_container_id)
         .flex()
@@ -89,18 +96,34 @@ pub fn render_file_pane(
             }),
         );
 
+    if is_drag_drop_target {
+        pane = pane.border_2().border_color(theme.accent_bright());
+        if theme.is_celestial() {
+            pane = pane.rounded(px(10.0));
+        }
+    } else if theme.is_celestial() {
+        pane = pane
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if is_dual && is_active_pane {
+                theme.accent_border()
+            } else {
+                theme.border_subtle()
+            });
+    }
+
     if is_dual {
         pane = pane.w(px(pane_w)).flex_shrink_0();
     } else {
         pane = pane.flex_1().min_w(px(0.0));
     }
 
-    // Dual-pane active focus indicator + compact pane path header
+    // Symmetrical Dual-Pane header: inline pane tabs + inline mini-nav & clickable breadcrumbs
     if is_dual {
         let display_path = view.pane_location_label(pane_id);
         let pane_label = match pane_id {
-            PaneId::Primary => "Primary",
-            PaneId::Secondary => "Secondary",
+            PaneId::Primary => "Left",
+            PaneId::Secondary => "Right",
         };
         let count_label = if entries.len() == 1 {
             "1 item".to_string()
@@ -111,97 +134,474 @@ pub fn render_file_pane(
             PaneId::Primary => "pane-hdr-primary",
             PaneId::Secondary => "pane-hdr-secondary",
         };
+        let pane_tabs = view.pane_tabs(pane_id);
+        let active_tab_idx = view.pane_active_tab_index(pane_id);
+        let tab_len = pane_tabs.len();
 
-        pane = pane
-            .child(
-                div()
-                    .w_full()
-                    .h(px(2.0))
-                    .flex_shrink_0()
-                    .bg(if is_active_pane {
-                        theme.accent_bright()
-                    } else {
-                        gpui_kit::transparent_black()
+        let mut pane_tab_strip = div()
+            .id(("pane-tab-strip", pane_index))
+            .role(Role::TabList)
+            .aria_label(format!("{pane_label} pane tabs"))
+            .flex()
+            .flex_row()
+            .items_end()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .gap(px(3.0))
+            .overflow_hidden();
+
+        for (tab_idx, tab) in pane_tabs.iter().enumerate() {
+            let tab_id = tab.id;
+            let is_tab_active = tab_idx == active_tab_idx;
+            let is_tab_dragging = view
+                .tab_drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.source_pane == pane_id && d.tab_id == tab_id);
+            let tab_title = if tab.title.is_empty() {
+                "Tab".to_string()
+            } else {
+                tab.title.clone()
+            };
+            let drag_title = tab_title.clone();
+            let show_close = tab_len > 1 || pane_id == PaneId::Secondary;
+
+            let pane_tab_id = if pane_index == 0 {
+                ("pane-tab-p", tab_id)
+            } else {
+                ("pane-tab-s", tab_id)
+            };
+            let mut tab_pill = div()
+                .id(pane_tab_id)
+                .role(Role::Tab)
+                .aria_label(tab_title.clone())
+                .aria_selected(is_tab_active)
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(64.0))
+                .max_w(px(168.0))
+                .h(if is_tab_active { px(26.0) } else { px(23.0) })
+                .mb(if is_tab_active { px(0.0) } else { px(3.0) })
+                .px(px(8.0))
+                .gap(px(4.0))
+                .cursor_pointer()
+                .bg(if is_tab_active {
+                    theme.bg_surface()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |explorer, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        explorer.switch_pane_tab(pane_id, tab_id, cx);
+                        explorer.begin_tab_drag(
+                            pane_id,
+                            tab_id,
+                            drag_title.clone(),
+                            (f32::from(ev.position.x), f32::from(ev.position.y)),
+                            cx,
+                        );
                     }),
-            )
-            .child(
-                div()
-                    .id(header_id)
-                    .role(Role::Group)
-                    .aria_label(format!(
-                        "{} pane, {display_path}, {count_label}",
-                        pane_label
-                    ))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .h(px(28.0))
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .gap(px(6.0))
-                    .bg(if is_active_pane {
-                        theme.bg_chrome()
-                    } else {
-                        theme.bg_surface_alt()
-                    })
-                    .border_b_1()
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |explorer, _, _, cx| {
+                        cx.stop_propagation();
+                        explorer.close_pane_tab(pane_id, tab_id, cx);
+                    }),
+                );
+
+            if is_tab_dragging {
+                tab_pill = tab_pill.opacity(0.45);
+            }
+
+            if is_tab_active {
+                tab_pill = tab_pill
+                    .rounded_tl(px(6.0))
+                    .rounded_tr(px(6.0))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
                     .border_color(if is_active_pane {
                         theme.accent_border()
                     } else {
                         theme.border_subtle()
                     })
-                    .cursor_pointer()
                     .child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(if is_active_pane {
-                                theme.accent_bright()
-                            } else {
-                                theme.border_strong()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(FONT_XS)
-                            .font_weight(if is_active_pane {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_active_pane {
-                                theme.accent_bright()
-                            } else {
-                                theme.text_muted()
-                            })
-                            .child(pane_label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(FONT_XS)
-                            .text_color(if is_active_pane {
-                                theme.text_primary()
-                            } else {
-                                theme.text_secondary()
-                            })
-                            .child(display_path),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(FONT_XS)
-                            .text_color(theme.text_muted())
-                            .child(count_label),
-                    ),
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(5.0))
+                            .right(px(5.0))
+                            .h(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(theme.accent_bar_horizontal()),
+                    );
+            } else {
+                tab_pill = tab_pill
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(theme.bg_hover()));
+            }
+
+            tab_pill = tab_pill.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(FONT_XS)
+                    .font_weight(if is_tab_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_tab_active {
+                        theme.text_primary()
+                    } else {
+                        theme.text_secondary()
+                    })
+                    .child(tab_title.clone()),
             );
+
+            if show_close {
+                let pane_tab_close_id = if pane_index == 0 {
+                    ("pane-tab-close-p", tab_id)
+                } else {
+                    ("pane-tab-close-s", tab_id)
+                };
+                tab_pill = tab_pill.child(with_tooltip(
+                    div()
+                        .id(pane_tab_close_id)
+                        .role(Role::Button)
+                        .aria_label(format!("Close tab {tab_title}"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(RADIUS_SM)
+                        .opacity(if is_tab_active { 0.9 } else { 0.55 })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_pressed()).opacity(1.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |explorer, _, _, cx| {
+                            cx.stop_propagation();
+                            explorer.close_pane_tab(pane_id, tab_id, cx);
+                        }))
+                        .child(render_glyph(OnyxGlyph::Close, px(10.0), theme.text_muted())),
+                    "Close tab",
+                    None,
+                    theme,
+                ));
+            }
+
+            pane_tab_strip = pane_tab_strip.child(tab_pill);
+        }
+
+        pane_tab_strip = pane_tab_strip.child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(26.0))
+                .pb(px(1.0))
+                .child(with_tooltip(
+                    fluent_button(
+                        FluentButtonProps {
+                            id: ("pane-new-tab", pane_index).into(),
+                            glyph: Some(OnyxGlyph::Plus),
+                            label: None,
+                            active: false,
+                            enabled: true,
+                            compact: true,
+                            min_width: px(22.0),
+                        },
+                        theme,
+                        cx.listener(move |explorer, _, _, cx| {
+                            cx.stop_propagation();
+                            explorer.new_pane_tab(pane_id, cx);
+                        }),
+                    )
+                    .aria_label(format!("New tab in {pane_label} pane")),
+                    "New tab in this pane",
+                    None,
+                    theme,
+                )),
+        );
+
+        let mut tab_row = div()
+            .id(("pane-tab-row", pane_index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .px(px(6.0))
+            .gap(px(4.0))
+            .bg(if is_active_pane {
+                theme.bg_chrome()
+            } else {
+                theme.bg_surface_alt()
+            })
+            .border_b_1()
+            .border_color(theme.border_subtle())
+            .child(pane_tab_strip);
+
+        if is_drag_drop_target {
+            tab_row = tab_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(RADIUS_SM)
+                    .bg(theme.accent_subtle())
+                    .border_1()
+                    .border_color(theme.accent_bright())
+                    .text_size(FONT_XS)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_bright())
+                    .child("Drop tab here"),
+            );
+        } else if pane_id == PaneId::Secondary {
+            tab_row = tab_row.child(with_tooltip(
+                fluent_button(
+                    FluentButtonProps {
+                        id: "pane-close-split".into(),
+                        glyph: Some(OnyxGlyph::Close),
+                        label: None,
+                        active: false,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(22.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| {
+                        cx.stop_propagation();
+                        explorer.toggle_dual_pane(cx);
+                    }),
+                )
+                .aria_label("Close split pane"),
+                "Close split view",
+                Some("F3"),
+                theme,
+            ));
+        }
+
+        // Row 2: Per-pane mini Back / Forward / Up + clickable compact breadcrumbs
+        let can_back = view.pane_can_go_back(pane_id);
+        let can_forward = view.pane_can_go_forward(pane_id);
+        let can_up = view.pane_can_go_up(pane_id);
+
+        let mut crumbs = if view.pane_shows_recycle_bin(pane_id) {
+            vec![BreadcrumbSegment {
+                label: "Recycle Bin".to_string(),
+                path: view.pane_path(pane_id).to_path_buf(),
+            }]
+        } else {
+            build_breadcrumbs(view.pane_path(pane_id))
+        };
+        let truncated = crumbs.len() > 4;
+        if truncated {
+            crumbs = crumbs.split_off(crumbs.len() - 4);
+        }
+
+        let mut crumb_strip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(2.0))
+            .overflow_hidden();
+
+        if truncated {
+            crumb_strip = crumb_strip
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child("..."),
+                )
+                .child(render_glyph(
+                    OnyxGlyph::ChevronRight,
+                    px(10.0),
+                    theme.text_muted(),
+                ));
+        }
+
+        let shown_len = crumbs.len();
+        for (c_idx, seg) in crumbs.into_iter().enumerate() {
+            if c_idx > 0 {
+                crumb_strip = crumb_strip.child(render_glyph(
+                    OnyxGlyph::ChevronRight,
+                    px(10.0),
+                    theme.text_muted(),
+                ));
+            }
+            let is_last = c_idx + 1 == shown_len;
+            let seg_path = seg.path;
+            let pane_crumb_id = if pane_index == 0 {
+                ("pane-crumb-p", c_idx)
+            } else {
+                ("pane-crumb-s", c_idx)
+            };
+            let mut seg_btn = div()
+                .id(pane_crumb_id)
+                .role(Role::Button)
+                .aria_label(format!("Navigate {pane_label} pane to {}", seg.label))
+                .flex_shrink_0()
+                .px(px(4.0))
+                .py(px(2.0))
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .text_size(FONT_XS)
+                .text_color(if is_last {
+                    theme.text_primary()
+                } else {
+                    theme.text_secondary()
+                })
+                .hover(move |s| s.bg(theme.bg_hover()).text_color(theme.text_primary()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |explorer, _, _, cx| {
+                    cx.stop_propagation();
+                    explorer.navigate_pane(pane_id, seg_path.clone(), cx);
+                }));
+            if is_last {
+                seg_btn = seg_btn.font_weight(FontWeight::SEMIBOLD);
+            }
+            crumb_strip = crumb_strip.child(seg_btn.child(seg.label));
+        }
+
+        let mut nav_row = div()
+            .id(header_id)
+            .role(Role::Group)
+            .aria_label(format!("{pane_label} pane, {display_path}, {count_label}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .px(px(6.0))
+            .gap(px(3.0))
+            .bg(if is_active_pane {
+                theme.bg_surface()
+            } else {
+                theme.bg_surface_alt()
+            })
+            .border_b_1()
+            .border_color(if is_active_pane {
+                theme.accent_border()
+            } else {
+                theme.border_subtle()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(1.0))
+                    .child(with_tooltip(
+                        fluent_button(
+                            FluentButtonProps {
+                                id: ("pane-back", pane_index).into(),
+                                glyph: Some(OnyxGlyph::Back),
+                                label: None,
+                                active: false,
+                                enabled: can_back,
+                                compact: true,
+                                min_width: px(22.0),
+                            },
+                            theme,
+                            cx.listener(move |explorer, _, _, cx| {
+                                cx.stop_propagation();
+                                explorer.go_back_pane(pane_id, cx);
+                            }),
+                        )
+                        .aria_label(format!("{pane_label} pane back")),
+                        "Back",
+                        None,
+                        theme,
+                    ))
+                    .child(with_tooltip(
+                        fluent_button(
+                            FluentButtonProps {
+                                id: ("pane-forward", pane_index).into(),
+                                glyph: Some(OnyxGlyph::Forward),
+                                label: None,
+                                active: false,
+                                enabled: can_forward,
+                                compact: true,
+                                min_width: px(22.0),
+                            },
+                            theme,
+                            cx.listener(move |explorer, _, _, cx| {
+                                cx.stop_propagation();
+                                explorer.go_forward_pane(pane_id, cx);
+                            }),
+                        )
+                        .aria_label(format!("{pane_label} pane forward")),
+                        "Forward",
+                        None,
+                        theme,
+                    ))
+                    .child(with_tooltip(
+                        fluent_button(
+                            FluentButtonProps {
+                                id: ("pane-up", pane_index).into(),
+                                glyph: Some(OnyxGlyph::Up),
+                                label: None,
+                                active: false,
+                                enabled: can_up,
+                                compact: true,
+                                min_width: px(22.0),
+                            },
+                            theme,
+                            cx.listener(move |explorer, _, _, cx| {
+                                cx.stop_propagation();
+                                explorer.go_up_pane(pane_id, cx);
+                            }),
+                        )
+                        .aria_label(format!("{pane_label} pane up one level")),
+                        "Up one level",
+                        None,
+                        theme,
+                    )),
+            )
+            .child(crumb_strip);
+
+        if pane_w >= 420.0 {
+            nav_row = nav_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .text_size(FONT_XS)
+                    .text_color(theme.text_muted())
+                    .child(count_label),
+            );
+        }
+
+        let focus_strip = div()
+            .w_full()
+            .h(px(2.0))
+            .flex_shrink_0()
+            .bg(if is_active_pane {
+                theme.accent_bar_horizontal()
+            } else {
+                gpui_kit::solid_background(gpui_kit::transparent_black())
+            });
+
+        pane = pane.child(focus_strip).child(tab_row).child(nav_row);
     }
 
     // Non-blocking top 2px loading bar when refreshing a populated folder

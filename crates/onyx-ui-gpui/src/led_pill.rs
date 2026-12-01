@@ -75,7 +75,7 @@ pub fn render_led_status_pill(
                     .w(px(2.0))
                     .h(px(2.0))
                     .rounded(px(0.6))
-                    .bg(theme::led_color(intensity)),
+                    .bg(theme::led_color_for_theme(intensity, theme.dark_mode)),
             );
         }
         matrix_col = matrix_col.child(matrix_row);
@@ -89,17 +89,30 @@ pub fn render_led_status_pill(
         None
     };
 
-    let idle_text_color: Hsla = rgb(0xc0ccdc).into();
+    let idle_text_color: Hsla = if theme.dark_mode {
+        rgb(0xc0ccdc).into()
+    } else {
+        theme.text_secondary()
+    };
     let mut label_row = div().flex().flex_row().items_center().text_xs();
     for (idx, ch) in chars.iter().enumerate() {
         let color = match shimmer_idx {
             Some(pos) => {
                 let dist = idx.abs_diff(pos);
-                match dist {
-                    0 => rgb(0xffd08a).into(),
-                    1 => rgb(0xd9a15b).into(),
-                    2 => rgb(0xa38564).into(),
-                    _ => idle_text_color,
+                if theme.dark_mode {
+                    match dist {
+                        0 => rgb(0xffd08a).into(),
+                        1 => rgb(0xd9a15b).into(),
+                        2 => rgb(0xa38564).into(),
+                        _ => idle_text_color,
+                    }
+                } else {
+                    match dist {
+                        0 => rgb(0xb45309).into(),
+                        1 => rgb(0xd97706).into(),
+                        2 => rgb(0x8c6239).into(),
+                        _ => idle_text_color,
+                    }
                 }
             }
             None => idle_text_color,
@@ -119,7 +132,11 @@ pub fn render_led_status_pill(
         .bg(theme.bg_led_pill())
         .border_1()
         .border_color(if active {
-            rgb(0x6b451c).into()
+            if theme.dark_mode {
+                rgb(0x6b451c).into()
+            } else {
+                rgb(0xd97706).into()
+            }
         } else {
             theme.border_subtle()
         })

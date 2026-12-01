@@ -547,6 +547,7 @@ pub enum PaneId {
 struct SecondaryPane {
     path: PathBuf,
     history: NavHistory,
+    tabs: TabManager,
     all_entries: Vec<FileEntry>,
     entries: Vec<FileEntry>,
     selected_index: Option<usize>,
@@ -569,6 +570,7 @@ impl SecondaryPane {
     fn new(path: PathBuf) -> Self {
         Self {
             history: NavHistory::with_initial(path.clone()),
+            tabs: TabManager::new(path.clone()),
             path,
             all_entries: Vec::new(),
             entries: Vec::new(),
@@ -1419,10 +1421,101 @@ impl OnyxExplorer {
 
     #[must_use]
     pub fn is_current_favorite(&self) -> bool {
-        let current = self.current_path();
+        let pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
+        let current = self.pane_path(pane);
         self.favorites
             .iter()
             .any(|fav| same_path(&fav.path, current))
+    }
+
+    #[must_use]
+    pub(crate) fn pane_tabs(&self, pane: PaneId) -> &[TabState] {
+        match pane {
+            PaneId::Primary => self.tabs.tabs(),
+            PaneId::Secondary => self.secondary.tabs.tabs(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pane_active_tab_index(&self, pane: PaneId) -> usize {
+        match pane {
+            PaneId::Primary => self.tabs.active_index(),
+            PaneId::Secondary => self.secondary.tabs.active_index(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pane_can_go_back(&self, pane: PaneId) -> bool {
+        match pane {
+            PaneId::Primary => self
+                .tabs
+                .active_tab()
+                .is_some_and(|t| t.history.can_go_back()),
+            PaneId::Secondary => self.secondary.history.can_go_back(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pane_can_go_forward(&self, pane: PaneId) -> bool {
+        match pane {
+            PaneId::Primary => self
+                .tabs
+                .active_tab()
+                .is_some_and(|t| t.history.can_go_forward()),
+            PaneId::Secondary => self.secondary.history.can_go_forward(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pane_can_go_up(&self, pane: PaneId) -> bool {
+        self.pane_path(pane)
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+    }
+
+    /// Computes frame padding (`left`, `right`, `bottom`) and workspace column widths
+    /// cleanly so rendering, marquee hit-testing, and tab dragging stay synchronized.
+    fn workspace_frame_layout(&self) -> (f32, f32, f32, splitter::WorkspaceLayout) {
+        let frame_pad_left = if self.theme.is_celestial() && !self.sidebar_visible {
+            8.0
+        } else {
+            0.0
+        };
+        let frame_pad_right = if self.theme.is_celestial() { 8.0 } else { 0.0 };
+        let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
+        let layout = splitter::compute_workspace_layout(
+            (self.viewport_size.0 - frame_pad_left - frame_pad_right).max(0.0),
+            self.sidebar_visible,
+            self.sidebar_width,
+            self.dual_pane,
+            self.pane_split_ratio,
+            self.preview_visible,
+            self.preview_width,
+        );
+        (frame_pad_left, frame_pad_right, frame_pad_bottom, layout)
+    }
+
+    /// Returns `(left_x, width)` in viewport coordinates for `pane`.
+    fn pane_horizontal_bounds(&self, pane: PaneId) -> (f32, f32) {
+        let (frame_pad_left, _, _, layout) = self.workspace_frame_layout();
+        let mut left = frame_pad_left;
+        if self.sidebar_visible {
+            left += layout.sidebar_w + splitter::SPLITTER_WIDTH;
+        }
+        if self.preview_visible && self.preview_side == PreviewSide::Left {
+            left += layout.preview_w + splitter::SPLITTER_WIDTH;
+        }
+        match pane {
+            PaneId::Primary => (left, layout.primary_w),
+            PaneId::Secondary => (
+                left + layout.primary_w + splitter::SPLITTER_WIDTH,
+                layout.secondary_w,
+            ),
+        }
     }
 
     #[must_use]
@@ -2020,9 +2113,16 @@ impl OnyxExplorer {
 
     // ---- Tab drag-to-reorder ----
 
-    pub(crate) fn begin_tab_drag(&mut self, tab_id: u64, x: f32, cx: &mut Context<Self>) {
-        let tabs = self.tabs.tabs();
-        if tabs.len() <= 1 {
+    pub(crate) fn begin_tab_drag(
+        &mut self,
+        source_pane: PaneId,
+        tab_id: u64,
+        title: String,
+        pointer: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.pane_tabs(source_pane);
+        if tabs.len() <= 1 && !self.dual_pane {
             return;
         }
         let Some(origin_index) = tabs.iter().position(|t| t.id == tab_id) else {
@@ -2030,38 +2130,89 @@ impl OnyxExplorer {
         };
         self.tab_drag = Some(crate::components::tab_bar::TabDragState {
             tab_id,
+            source_pane,
             origin_index,
-            start_x: x,
-            current_x: x,
+            title,
+            start_x: pointer.0,
+            start_y: pointer.1,
+            current_x: pointer.0,
+            current_y: pointer.1,
+            hover_drop_pane: None,
             active: false,
         });
         cx.notify();
     }
 
-    pub(crate) fn update_tab_drag(&mut self, x: f32, cx: &mut Context<Self>) {
-        let Some(mut drag) = self.tab_drag else {
+    pub(crate) fn update_tab_drag(&mut self, pointer: (f32, f32), cx: &mut Context<Self>) {
+        let Some(mut drag) = self.tab_drag.take() else {
             return;
         };
-        drag.current_x = x;
+        drag.current_x = pointer.0;
+        drag.current_y = pointer.1;
+        let dx = pointer.0 - drag.start_x;
+        let dy = pointer.1 - drag.start_y;
         if !drag.active
-            && (x - drag.start_x).abs() >= crate::components::tab_bar::TAB_DRAG_THRESHOLD_PX
+            && (dx * dx + dy * dy).sqrt() >= crate::components::tab_bar::TAB_DRAG_THRESHOLD_PX
         {
             drag.active = true;
         }
-        self.tab_drag = Some(drag);
         if !drag.active {
+            self.tab_drag = Some(drag);
             return;
         }
+
+        if self.dual_pane {
+            let other_pane = match drag.source_pane {
+                PaneId::Primary => PaneId::Secondary,
+                PaneId::Secondary => PaneId::Primary,
+            };
+            let (other_left, other_w) = self.pane_horizontal_bounds(other_pane);
+            if pointer.0 >= other_left && pointer.0 <= other_left + other_w {
+                drag.hover_drop_pane = Some(other_pane);
+                self.tab_drag = Some(drag);
+                cx.notify();
+                return;
+            }
+            drag.hover_drop_pane = None;
+            let source_pane = drag.source_pane;
+            let drag_tab_id = drag.tab_id;
+            let (source_left, source_w) = self.pane_horizontal_bounds(source_pane);
+            let tabs = self.pane_tabs(source_pane);
+            let tab_count = tabs.len();
+            let current_idx = tabs.iter().position(|t| t.id == drag_tab_id);
+            self.tab_drag = Some(drag);
+            if let Some(idx) = current_idx {
+                let target = crate::components::tab_bar::compute_tab_drag_target_in_strip(
+                    idx,
+                    tab_count,
+                    pointer.0,
+                    source_left + 6.0,
+                    (source_w - 60.0).max(64.0),
+                    64.0,
+                    168.0,
+                );
+                if target != idx {
+                    self.reorder_pane_tab(source_pane, idx, target, cx);
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        drag.hover_drop_pane = None;
         let tab_count = self.tabs.tabs().len();
-        if let Some(current_idx) = self.tabs.tabs().iter().position(|t| t.id == drag.tab_id) {
+        let current_idx = self.tabs.tabs().iter().position(|t| t.id == drag.tab_id);
+        self.tab_drag = Some(drag);
+        if let Some(idx) = current_idx {
             let target = crate::components::tab_bar::compute_tab_drag_target(
-                current_idx,
+                idx,
                 tab_count,
-                x,
+                pointer.0,
                 self.viewport_size.0,
             );
-            if target != current_idx {
-                self.reorder_tab(current_idx, target, cx);
+            if target != idx {
+                self.reorder_tab(idx, target, cx);
                 return;
             }
         }
@@ -2069,21 +2220,29 @@ impl OnyxExplorer {
     }
 
     pub(crate) fn end_tab_drag(&mut self, cx: &mut Context<Self>) {
-        if self.tab_drag.take().is_some() {
-            cx.notify();
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if drag.active
+            && let Some(target_pane) = drag.hover_drop_pane
+            && target_pane != drag.source_pane
+        {
+            self.move_tab_to_pane(drag.source_pane, drag.tab_id, target_pane, cx);
+            return;
         }
+        cx.notify();
     }
 
     fn cancel_tab_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
-        if let Some(current_idx) = self.tabs.tabs().iter().position(|t| t.id == drag.tab_id) {
-            let origin = drag
-                .origin_index
-                .min(self.tabs.tabs().len().saturating_sub(1));
+        let tabs = self.pane_tabs(drag.source_pane);
+        let tab_len = tabs.len();
+        if let Some(current_idx) = tabs.iter().position(|t| t.id == drag.tab_id) {
+            let origin = drag.origin_index.min(tab_len.saturating_sub(1));
             if current_idx != origin {
-                self.reorder_tab(current_idx, origin, cx);
+                self.reorder_pane_tab(drag.source_pane, current_idx, origin, cx);
                 return;
             }
         }
@@ -2271,6 +2430,233 @@ impl OnyxExplorer {
         }
     }
 
+    pub fn reorder_pane_tab(
+        &mut self,
+        pane: PaneId,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let reordered = match pane {
+            PaneId::Primary => self.tabs.reorder_tab(from, to),
+            PaneId::Secondary => self.secondary.tabs.reorder_tab(from, to),
+        };
+        if reordered {
+            cx.notify();
+        }
+    }
+
+    pub fn switch_pane_tab(&mut self, pane: PaneId, tab_id: u64, cx: &mut Context<Self>) {
+        self.active_pane = pane;
+        match pane {
+            PaneId::Primary => {
+                let Some(index) = self.tabs.tabs().iter().position(|t| t.id == tab_id) else {
+                    cx.notify();
+                    return;
+                };
+                if index == self.tabs.active_index() {
+                    self.update_preview(cx);
+                    cx.notify();
+                    return;
+                }
+                if self.tabs.switch_tab(index)
+                    && let Some(tab) = self.tabs.active_tab().cloned()
+                {
+                    self.sort_spec = tab.sort;
+                    self.address_editing = false;
+                    self.load_directory(tab.path, false, true, cx);
+                }
+            }
+            PaneId::Secondary => {
+                let Some(index) = self
+                    .secondary
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == tab_id)
+                else {
+                    cx.notify();
+                    return;
+                };
+                if index == self.secondary.tabs.active_index() {
+                    self.update_preview(cx);
+                    cx.notify();
+                    return;
+                }
+                let current_hist = self.secondary.history.clone();
+                let current_sort = self.secondary.sort_spec;
+                if let Some(prev) = self.secondary.tabs.active_tab_mut() {
+                    prev.history = current_hist;
+                    prev.sort = current_sort;
+                }
+                if self.secondary.tabs.switch_tab(index)
+                    && let Some(tab) = self.secondary.tabs.active_tab().cloned()
+                {
+                    self.secondary.history = tab.history;
+                    self.secondary.sort_spec = tab.sort;
+                    self.address_editing = false;
+                    self.load_secondary_directory(tab.path, false, true, cx);
+                }
+            }
+        }
+    }
+
+    pub fn new_pane_tab(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.active_pane = pane;
+        match pane {
+            PaneId::Primary => self.new_tab(cx),
+            PaneId::Secondary => {
+                let current_hist = self.secondary.history.clone();
+                let current_sort = self.secondary.sort_spec;
+                if let Some(prev) = self.secondary.tabs.active_tab_mut() {
+                    prev.history = current_hist;
+                    prev.sort = current_sort;
+                }
+                let path = self.secondary.path.clone();
+                self.secondary.tabs.new_tab(path.clone());
+                self.secondary.history = NavHistory::with_initial(path.clone());
+                self.load_secondary_directory(path, false, true, cx);
+            }
+        }
+    }
+
+    pub fn close_pane_tab(&mut self, pane: PaneId, tab_id: u64, cx: &mut Context<Self>) {
+        match pane {
+            PaneId::Primary => self.close_tab(Some(tab_id), cx),
+            PaneId::Secondary => {
+                if self.secondary.tabs.tabs().len() <= 1 {
+                    self.toggle_dual_pane(cx);
+                    return;
+                }
+                let Some(index) = self
+                    .secondary
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == tab_id)
+                else {
+                    return;
+                };
+                let prev_active = self.secondary.tabs.active_tab().map(|t| t.id);
+                if !self.secondary.tabs.close_tab(index) {
+                    return;
+                }
+                if prev_active != self.secondary.tabs.active_tab().map(|t| t.id)
+                    && let Some(tab) = self.secondary.tabs.active_tab().cloned()
+                {
+                    self.secondary.history = tab.history;
+                    self.secondary.sort_spec = tab.sort;
+                    self.load_secondary_directory(tab.path, false, true, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Moves a specific tab from `from_pane` directly into `to_pane` (used by cross-pane drag-drop).
+    pub fn move_tab_to_pane(
+        &mut self,
+        from_pane: PaneId,
+        tab_id: u64,
+        to_pane: PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dual_pane || from_pane == to_pane {
+            return;
+        }
+        if self.pane_tabs(from_pane).len() <= 1 {
+            self.swap_panes(cx);
+            self.active_pane = to_pane;
+            cx.notify();
+            return;
+        }
+
+        // Persist live history/sort back onto the currently active tabs first.
+        if let Some(tab) = self.tabs.active_tab_mut() {
+            tab.sort = self.sort_spec;
+        }
+        let sec_hist = self.secondary.history.clone();
+        let sec_sort = self.secondary.sort_spec;
+        if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+            tab.history = sec_hist;
+            tab.sort = sec_sort;
+        }
+
+        let moved_tab = self
+            .pane_tabs(from_pane)
+            .iter()
+            .find(|t| t.id == tab_id)
+            .cloned();
+        let Some(moved) = moved_tab else {
+            return;
+        };
+
+        // Remove from source pane.
+        let src_active_before = match from_pane {
+            PaneId::Primary => self.tabs.active_tab().map(|t| t.id),
+            PaneId::Secondary => self.secondary.tabs.active_tab().map(|t| t.id),
+        };
+        let src_index = self
+            .pane_tabs(from_pane)
+            .iter()
+            .position(|t| t.id == tab_id);
+        let Some(idx) = src_index else {
+            return;
+        };
+        match from_pane {
+            PaneId::Primary => {
+                if !self.tabs.close_tab(idx) {
+                    return;
+                }
+                if src_active_before == Some(tab_id)
+                    && let Some(new_active) = self.tabs.active_tab().cloned()
+                {
+                    self.sort_spec = new_active.sort;
+                    self.load_directory(new_active.path, false, true, cx);
+                }
+            }
+            PaneId::Secondary => {
+                if !self.secondary.tabs.close_tab(idx) {
+                    return;
+                }
+                if src_active_before == Some(tab_id)
+                    && let Some(new_active) = self.secondary.tabs.active_tab().cloned()
+                {
+                    self.secondary.history = new_active.history;
+                    self.secondary.sort_spec = new_active.sort;
+                    self.load_secondary_directory(new_active.path, false, true, cx);
+                }
+            }
+        }
+
+        // Open and activate in destination pane.
+        self.active_pane = to_pane;
+        match to_pane {
+            PaneId::Primary => {
+                self.tabs.new_tab(moved.path.clone());
+                if let Some(dest) = self.tabs.active_tab_mut() {
+                    dest.history = moved.history;
+                    dest.sort = moved.sort;
+                }
+                self.sort_spec = moved.sort;
+                self.load_directory(moved.path, false, true, cx);
+            }
+            PaneId::Secondary => {
+                self.secondary.tabs.new_tab(moved.path.clone());
+                if let Some(dest) = self.secondary.tabs.active_tab_mut() {
+                    dest.history = moved.history.clone();
+                    dest.sort = moved.sort;
+                }
+                self.secondary.history = moved.history;
+                self.secondary.sort_spec = moved.sort;
+                self.load_secondary_directory(moved.path, false, true, cx);
+            }
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
     /// Moves a tab between Primary and Secondary panes in Dual-Pane mode,
     /// preserving path, `NavHistory`, `SortSpec`, and selection.
     ///
@@ -2324,9 +2710,15 @@ impl OnyxExplorer {
         let secondary_path = secondary_tab.path.clone();
         let secondary_sel = secondary_tab.selected_paths.first().cloned();
         self.secondary.path = secondary_path.clone();
-        self.secondary.history = secondary_tab.history;
+        self.secondary.history = secondary_tab.history.clone();
         self.secondary.sort_spec = secondary_tab.sort;
         self.secondary.pending_selection = secondary_sel;
+        if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+            tab.path = secondary_path.clone();
+            tab.title = onyx_core::navigation::derive_tab_title(&secondary_path);
+            tab.history = secondary_tab.history;
+            tab.sort = secondary_tab.sort;
+        }
 
         let primary_tab = self.tabs.active_tab().cloned();
         let (primary_path, primary_sel) = if let Some(tab) = primary_tab {
@@ -2351,12 +2743,53 @@ impl OnyxExplorer {
     // ---- Navigation & Directory Loading ----
 
     pub fn navigate_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if same_path(&path, self.current_path()) && !self.is_loading {
+        let target_pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
+        if same_path(&path, self.pane_path(target_pane)) && !self.pane_is_loading(target_pane) {
             return;
         }
         self.address_editing = false;
         self.address_suggestions.clear();
-        self.load_directory(path, true, true, cx);
+        match target_pane {
+            PaneId::Primary => self.load_directory(path, true, true, cx),
+            PaneId::Secondary => self.load_secondary_directory(path, true, true, cx),
+        }
+    }
+
+    pub fn navigate_pane(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
+        let pane_changed = self.active_pane != pane;
+        self.active_pane = pane;
+        self.address_editing = false;
+        self.address_suggestions.clear();
+        if same_path(&path, self.pane_path(pane)) && !self.pane_is_loading(pane) {
+            if pane_changed {
+                self.update_preview(cx);
+                cx.notify();
+            }
+            return;
+        }
+        match pane {
+            PaneId::Primary => self.load_directory(path, true, true, cx),
+            PaneId::Secondary => self.load_secondary_directory(path, true, true, cx),
+        }
+    }
+
+    pub fn go_back_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.active_pane = pane;
+        self.go_back(cx);
+    }
+
+    pub fn go_forward_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.active_pane = pane;
+        self.go_forward(cx);
+    }
+
+    pub fn go_up_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.active_pane = pane;
+        self.go_up(cx);
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
@@ -2851,7 +3284,12 @@ impl OnyxExplorer {
         self.address_editing = true;
         self.address_suggestions.clear();
         self.suggestion_index = None;
-        let display = normalize_display_path(self.current_path());
+        let pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
+        let display = normalize_display_path(self.pane_path(pane));
         self.address_input.update(cx, |input, cx| {
             input.set_value(display, window, cx);
             input.focus(window, cx);
@@ -2990,13 +3428,21 @@ impl OnyxExplorer {
 
         let expanded = expand_env_vars(unquoted);
         let candidate = PathBuf::from(expanded.trim());
+        let target_pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
         let resolved = if candidate.is_absolute() {
             candidate
         } else {
-            let joined = self.current_path().join(candidate);
+            let joined = self.pane_path(target_pane).join(candidate);
             std::path::absolute(&joined).unwrap_or(joined)
         };
-        self.load_directory(resolved, true, true, cx);
+        match target_pane {
+            PaneId::Primary => self.load_directory(resolved, true, true, cx),
+            PaneId::Secondary => self.load_secondary_directory(resolved, true, true, cx),
+        }
     }
 
     // ---- Search / Filter ----
@@ -3424,6 +3870,9 @@ impl OnyxExplorer {
                     SortDirection::Ascending
                 };
                 self.secondary.sort_spec.column = column;
+                if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+                    tab.sort = self.secondary.sort_spec;
+                }
             }
         }
         self.apply_filter_and_sort();
@@ -3800,7 +4249,12 @@ impl OnyxExplorer {
     }
 
     pub fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
-        let current = self.current_path().to_path_buf();
+        let pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
+        let current = self.pane_path(pane).to_path_buf();
         if self.config.remove_favorite(&current) {
             self.favorites = self.config.favorites.clone();
             self.persist_config();
@@ -3859,7 +4313,8 @@ impl OnyxExplorer {
         }
         if let Some(path) = session.secondary_path.clone() {
             self.secondary.path = path.clone();
-            self.secondary.history = NavHistory::with_initial(path);
+            self.secondary.history = NavHistory::with_initial(path.clone());
+            self.secondary.tabs = TabManager::new(path);
         }
         if self.dual_pane {
             let path = self.secondary.path.clone();
@@ -3929,6 +4384,14 @@ impl OnyxExplorer {
         self.secondary.path = path.clone();
         if record_history {
             self.secondary.history.push(path.clone());
+        }
+        let sec_hist = self.secondary.history.clone();
+        let sec_sort = self.secondary.sort_spec;
+        if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+            tab.path = path.clone();
+            tab.title = onyx_core::navigation::derive_tab_title(&path);
+            tab.history = sec_hist;
+            tab.sort = sec_sort;
         }
         self.clear_pane_selection(PaneId::Secondary);
         if self
@@ -4124,32 +4587,12 @@ impl OnyxExplorer {
                 ));
             }
         }
-        let layout = splitter::compute_workspace_layout(
-            self.viewport_size.0,
-            self.sidebar_visible,
-            self.sidebar_width,
-            self.dual_pane,
-            self.pane_split_ratio,
-            self.preview_visible,
-            self.preview_width,
-        );
-        let mut left = 0.0;
-        if self.sidebar_visible {
-            left += layout.sidebar_w + splitter::SPLITTER_WIDTH;
-        }
-        if self.preview_visible && self.preview_side == PreviewSide::Left {
-            left += layout.preview_w + splitter::SPLITTER_WIDTH;
-        }
-        let (pane_left, pane_w) = match pane {
-            PaneId::Primary => (left, layout.primary_w),
-            PaneId::Secondary => (
-                left + layout.primary_w + splitter::SPLITTER_WIDTH,
-                layout.secondary_w,
-            ),
-        };
-        // Top chrome: tab bar + nav bar + toolbar (~112px), bottom: status bar (30px).
-        let top = 112.0 + if self.dual_pane { 30.0 } else { 0.0 };
-        let bottom = (self.viewport_size.1 - 30.0).max(top + 1.0);
+        let (frame_pad_left, _, frame_pad_bottom, _) = self.workspace_frame_layout();
+        let (pane_left, pane_w) = self.pane_horizontal_bounds(pane);
+        let _ = frame_pad_left;
+        // Top chrome: tab bar + nav bar + toolbar (~112px), dual-pane header (62px), bottom: status bar (30px).
+        let top = 112.0 + if self.dual_pane { 62.0 } else { 0.0 };
+        let bottom = (self.viewport_size.1 - 30.0 - frame_pad_bottom).max(top + 1.0);
         Some(RectF32 {
             left: pane_left,
             top,
@@ -7539,12 +7982,18 @@ impl OnyxExplorer {
             return;
         }
         if mods.control && key == "t" {
-            self.new_tab(cx);
+            self.new_pane_tab(self.active_pane, cx);
             cx.stop_propagation();
             return;
         }
         if mods.control && key == "w" {
-            self.close_tab(None, cx);
+            if self.dual_pane && self.active_pane == PaneId::Secondary {
+                if let Some(tab) = self.secondary.tabs.active_tab() {
+                    self.close_pane_tab(PaneId::Secondary, tab.id, cx);
+                }
+            } else {
+                self.close_tab(None, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -7791,18 +8240,18 @@ impl Render for OnyxExplorer {
             self.arm_scroll_frame(window, cx);
         }
 
-        let layout = splitter::compute_workspace_layout(
-            self.viewport_size.0,
-            self.sidebar_visible,
-            self.sidebar_width,
-            self.dual_pane,
-            self.pane_split_ratio,
-            self.preview_visible,
-            self.preview_width,
-        );
+        let (frame_pad_left, frame_pad_right, frame_pad_bottom, layout) =
+            self.workspace_frame_layout();
         let dragging_kind = self.splitter_drag.map(|drag| drag.kind);
 
         let mut workspace = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
+        if theme.is_celestial() {
+            workspace = workspace
+                .bg(theme.bg_workspace_frame_fill())
+                .pl(px(frame_pad_left))
+                .pr(px(frame_pad_right))
+                .pb(px(frame_pad_bottom));
+        }
 
         if let Some(sidebar_el) = sidebar::render_sidebar(self, layout.sidebar_w, cx) {
             workspace = workspace.child(sidebar_el);
@@ -7890,7 +8339,7 @@ impl Render for OnyxExplorer {
                 let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
                 if explorer.tab_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
-                        explorer.update_tab_drag(pointer.0, cx);
+                        explorer.update_tab_drag(pointer, cx);
                     } else {
                         explorer.end_tab_drag(cx);
                     }
@@ -8005,6 +8454,9 @@ impl Render for OnyxExplorer {
         }
         if let Some(ghost) = drag_drop::render_drag_ghost(self) {
             root = root.child(ghost);
+        }
+        if let Some(tab_ghost) = tab_bar::render_tab_drag_ghost(self) {
+            root = root.child(tab_ghost);
         }
 
         root
