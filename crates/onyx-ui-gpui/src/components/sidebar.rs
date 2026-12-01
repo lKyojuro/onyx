@@ -355,7 +355,7 @@ pub fn render_sidebar(
             .w(px(width))
             .h_full()
             .flex_shrink_0()
-            .bg(theme.bg_sidebar())
+            .bg(theme.bg_sidebar_fill())
             .child(scroll_content),
     )
 }
@@ -538,13 +538,19 @@ fn render_drive_card(
                 .rounded(px(2.0))
                 .bg(theme.border_subtle())
                 .overflow_hidden()
-                .child(
+                .child(if ratio > 0.90 {
                     div()
                         .h_full()
                         .w(gpui_kit::relative(ratio))
                         .rounded(px(2.0))
-                        .bg(bar_color),
-                ),
+                        .bg(bar_color)
+                } else {
+                    div()
+                        .h_full()
+                        .w(gpui_kit::relative(ratio))
+                        .rounded(px(2.0))
+                        .bg(theme.accent_bar_horizontal())
+                }),
         );
     }
 
@@ -724,7 +730,7 @@ fn sidebar_nav_row<
                 .bottom(px(7.0))
                 .w(px(3.0))
                 .rounded(px(1.5))
-                .bg(theme.accent_bright()),
+                .bg(theme.accent_bar_vertical()),
         );
     }
 

@@ -172,4 +172,11 @@ pub enum ThemeMode {
     Oled,
     Light,
     System,
+    Orbit,
+    Comet,
+    Parallax,
+    Redshift,
+    Supernova,
+    Halo,
+    Umbra,
 }

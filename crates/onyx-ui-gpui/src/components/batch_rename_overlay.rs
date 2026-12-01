@@ -428,10 +428,11 @@ pub fn render_batch_rename_overlay(
     let card_h = CARD_HEIGHT.min((height - 64.0).max(320.0));
     let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
 
-    let card = div()
+    let mut card = div()
         .id("batch-rename-card")
         .role(Role::Dialog)
         .aria_label("Batch Rename")
+        .relative()
         .flex()
         .flex_col()
         .w(px(card_w))
@@ -449,6 +450,18 @@ pub fn render_batch_rename_overlay(
         .child(header)
         .child(body)
         .child(footer);
+
+    if theme.is_celestial() {
+        card = card.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(2.0))
+                .bg(theme.accent_bar_horizontal()),
+        );
+    }
 
     Some(
         deferred(

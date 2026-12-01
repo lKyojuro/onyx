@@ -375,7 +375,7 @@ pub fn render_nav_bar(
         .px(px(10.0))
         .py(px(6.0))
         .gap(px(6.0))
-        .bg(theme.bg_chrome())
+        .bg(theme.bg_nav_bar_fill())
         .border_b_1()
         .border_color(theme.border_subtle())
         .child(nav_buttons)

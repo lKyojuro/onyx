@@ -182,7 +182,7 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
         .pl(px(12.0))
         .pr(px(10.0))
         .gap(px(8.0))
-        .bg(theme.bg_chrome())
+        .bg(theme.bg_status_bar_fill())
         .border_t_1()
         .border_color(theme.border_subtle())
         .child(left_group)

@@ -356,7 +356,7 @@ pub fn render_preview_pane(
             .w(px(width))
             .flex_shrink_0()
             .h_full()
-            .bg(theme.bg_chrome())
+            .bg(theme.bg_sidebar_fill())
             .overflow_hidden()
             .child(render_preview_surface(
                 &view.preview,
@@ -414,16 +414,24 @@ pub fn render_quick_look_modal(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        // Subtle specular top edge matching `preview_pane.slint`
-        .child(
+        // Subtle specular top edge (signature luminous gradient on Celestial themes)
+        .child(if theme.is_celestial() {
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(2.0))
+                .bg(theme.accent_bar_horizontal())
+        } else {
             div()
                 .absolute()
                 .top(px(1.0))
                 .left(px(10.0))
                 .right(px(10.0))
                 .h(px(1.0))
-                .bg(theme.border_specular()),
-        )
+                .bg(theme.border_specular())
+        })
         .child(render_preview_surface(
             &view.preview,
             true,
@@ -910,7 +918,7 @@ fn render_preview_surface(
                 .rounded(RADIUS_MD)
                 .border_1()
                 .border_color(theme.border_subtle())
-                .bg(theme.bg_surface())
+                .bg(theme.preview_hero_fill())
                 .overflow_hidden();
 
             if let Some(poster) = &preview.image {
@@ -1036,7 +1044,7 @@ fn render_preview_surface(
                 .rounded(RADIUS_LG)
                 .border_1()
                 .border_color(theme.border_subtle())
-                .bg(theme.bg_surface())
+                .bg(theme.preview_hero_fill())
                 .shadow_md()
                 .overflow_hidden();
 

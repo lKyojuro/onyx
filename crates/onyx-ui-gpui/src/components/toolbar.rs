@@ -701,12 +701,6 @@ pub fn render_toolbar(
             theme,
         ));
 
-    let bg = if theme.dark_mode {
-        theme.bg_chrome()
-    } else {
-        theme.bg_surface_alt()
-    };
-
     div()
         .id("onyx-toolbar")
         .role(Role::Toolbar)
@@ -721,7 +715,7 @@ pub fn render_toolbar(
         .px(px(10.0))
         .py(px(6.0))
         .gap(px(4.0))
-        .bg(bg)
+        .bg(theme.bg_toolbar_fill())
         .border_b_1()
         .border_color(theme.border_subtle())
         .overflow_hidden()

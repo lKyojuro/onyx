@@ -778,11 +778,12 @@ pub fn render_command_palette(
 
     let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
 
-    let card = div()
+    let mut card = div()
         .id("palette-card")
         .role(Role::Dialog)
         .aria_label("Command palette")
         .aria_description("Type to filter commands, Enter runs the selected command")
+        .relative()
         .flex()
         .flex_col()
         .w(px(CARD_WIDTH))
@@ -871,6 +872,18 @@ pub fn render_command_palette(
                 ),
         )
         .child(div().px(px(8.0)).flex_1().min_h(px(0.0)).child(list));
+
+    if theme.is_celestial() {
+        card = card.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(2.0))
+                .bg(theme.accent_bar_horizontal()),
+        );
+    }
 
     Some(
         deferred(

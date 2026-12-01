@@ -486,4 +486,20 @@ excluded_index_dirs = ['C:\Windows']
         assert!(reloaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_LINUX));
         assert!(!reloaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_DRIVES));
     }
+
+    #[test]
+    fn celestial_theme_modes_roundtrip_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(dir.path().to_path_buf());
+        let mut cfg = AppConfig {
+            theme: onyx_core::ThemeMode::Orbit,
+            ..AppConfig::default()
+        };
+        store.save_config(&cfg).unwrap();
+        assert_eq!(store.load_config().theme, onyx_core::ThemeMode::Orbit);
+
+        cfg.theme = onyx_core::ThemeMode::Halo;
+        store.save_config(&cfg).unwrap();
+        assert_eq!(store.load_config().theme, onyx_core::ThemeMode::Halo);
+    }
 }

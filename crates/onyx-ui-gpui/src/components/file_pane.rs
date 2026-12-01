@@ -1057,7 +1057,7 @@ fn render_details_row(
                 .w(px(3.0))
                 .h(px(17.0))
                 .rounded(px(1.5))
-                .bg(theme.accent_bright()),
+                .bg(theme.accent_bar_vertical()),
         );
     }
 

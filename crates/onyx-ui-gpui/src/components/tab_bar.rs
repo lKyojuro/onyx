@@ -187,16 +187,25 @@ pub fn render_tab_bar(
                 } else {
                     theme.border_subtle()
                 })
-                // Top specular accent matching `tab_bar.slint`
-                .child(
+                // Top specular accent (vivid gradient bar on Celestial themes)
+                .child(if theme.is_celestial() {
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(6.0))
+                        .right(px(6.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(theme.accent_bar_horizontal())
+                } else {
                     div()
                         .absolute()
                         .top(px(1.0))
                         .left(px(10.0))
                         .right(px(10.0))
                         .h(px(1.0))
-                        .bg(theme.border_specular()),
-                )
+                        .bg(theme.border_specular())
+                })
                 // Seamless bottom bridge over the 1px hairline so active tab merges into NavBar
                 .child(
                     div()
@@ -456,7 +465,7 @@ pub fn render_tab_bar(
         .w_full()
         .h(px(40.0))
         .flex_shrink_0()
-        .bg(theme.bg_tab_strip())
+        .bg(theme.bg_tab_strip_fill())
         // Bottom hairline separating inactive tab strip from NavBar below
         .child(
             div()

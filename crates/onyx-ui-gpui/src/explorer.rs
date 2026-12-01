@@ -2100,7 +2100,7 @@ impl OnyxExplorer {
         runtime.spawn_blocking(move || {
             let config = store.load_config();
             let resolved_accent_rgb =
-                crate::theme::resolve_accent_rgb(config.accent_hex.as_deref());
+                crate::theme::resolve_theme_accent_rgb(config.theme, config.accent_hex.as_deref());
             let is_default_file_manager = onyx_windows::is_default_file_manager();
             let db_path = store.dir().join("cache").join("folder_sizes.db");
             let size_store = FolderSizeStore::open(&db_path).ok().map(Arc::new);
@@ -2162,6 +2162,7 @@ impl OnyxExplorer {
                 }
                 explorer.theme.dark_mode = settings_overlay::resolve_dark_mode(config.theme);
                 explorer.theme.oled_mode = settings_overlay::resolve_oled_mode(config.theme);
+                explorer.theme.palette = crate::theme::palette_for_mode(config.theme);
                 explorer.theme.accent_rgb = resolved_accent_rgb;
                 explorer.is_default_file_manager = is_default_file_manager;
                 explorer.config = config;
@@ -3772,10 +3773,20 @@ impl OnyxExplorer {
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme.is_celestial() {
+            let next_mode = if self.theme.dark_mode {
+                ThemeMode::Halo
+            } else {
+                ThemeMode::Orbit
+            };
+            self.set_theme_mode(next_mode, window, cx);
+            return;
+        }
         self.theme.dark_mode = !self.theme.dark_mode;
         if !self.theme.dark_mode {
             self.theme.oled_mode = false;
         }
+        self.theme.palette = crate::theme::ThemePalette::Standard;
         self.theme.sync_gpui_theme(Some(window), cx);
         self.config.theme = if self.theme.oled_mode {
             ThemeMode::Oled
@@ -7083,6 +7094,34 @@ impl OnyxExplorer {
         self.config.theme = mode;
         self.theme.dark_mode = settings_overlay::resolve_dark_mode(mode);
         self.theme.oled_mode = settings_overlay::resolve_oled_mode(mode);
+        self.theme.palette = crate::theme::palette_for_mode(mode);
+        if let Some(rgb_val) = self
+            .config
+            .accent_hex
+            .as_deref()
+            .and_then(crate::theme::parse_accent_hex)
+        {
+            self.theme.accent_rgb = rgb_val;
+        } else if self.theme.is_celestial() {
+            self.theme.accent_rgb = crate::theme::resolve_theme_accent_rgb(mode, None);
+        } else {
+            let runtime = Arc::clone(&self.runtime);
+            let (tx, rx) = oneshot::channel();
+            runtime.spawn_blocking(move || {
+                let _ = tx.send(crate::theme::resolve_theme_accent_rgb(mode, None));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(rgb_val) = rx.await {
+                    let _ = this.update(cx, |explorer, cx| {
+                        if explorer.config.accent_hex.is_none() && explorer.config.theme == mode {
+                            explorer.theme.accent_rgb = rgb_val;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         self.theme.sync_gpui_theme(Some(window), cx);
         self.persist_config();
         cx.notify();
@@ -7098,15 +7137,22 @@ impl OnyxExplorer {
             cx.notify();
             return;
         }
+        let active_mode = self.config.theme;
+        if self.theme.is_celestial() {
+            self.theme.accent_rgb = crate::theme::resolve_theme_accent_rgb(active_mode, None);
+            cx.notify();
+            return;
+        }
         let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = oneshot::channel();
         runtime.spawn_blocking(move || {
-            let _ = tx.send(crate::theme::resolve_accent_rgb(None));
+            let _ = tx.send(crate::theme::resolve_theme_accent_rgb(active_mode, None));
         });
         cx.spawn(async move |this, cx| {
             if let Ok(rgb_val) = rx.await {
                 let _ = this.update(cx, |explorer, cx| {
-                    if explorer.config.accent_hex.is_none() {
+                    if explorer.config.accent_hex.is_none() && explorer.config.theme == active_mode
+                    {
                         explorer.theme.accent_rgb = rgb_val;
                         cx.notify();
                     }

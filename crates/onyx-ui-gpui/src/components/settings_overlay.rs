@@ -4,15 +4,18 @@
 //! persist atomically through `ConfigStore`.
 
 use crate::components::a11y;
+use crate::components::tooltip::with_tooltip;
 use crate::components::{ActionButtonProps, fluent_action_button, fluent_chip, vertical_divider};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::theme::{
-    ACCENT_PRESETS, FONT_LG, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    ACCENT_PRESETS, CELESTIAL_THEMES, FONT_LG, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM,
 };
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Role, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
+    linear_gradient, px, rgb,
 };
 use onyx_core::{ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
@@ -51,8 +54,15 @@ pub fn next_terminal(current: &str) -> &'static str {
 #[must_use]
 pub fn resolve_dark_mode(mode: ThemeMode) -> bool {
     match mode {
-        ThemeMode::Dark | ThemeMode::Oled => true,
-        ThemeMode::Light => false,
+        ThemeMode::Dark
+        | ThemeMode::Oled
+        | ThemeMode::Orbit
+        | ThemeMode::Comet
+        | ThemeMode::Parallax
+        | ThemeMode::Redshift
+        | ThemeMode::Supernova
+        | ThemeMode::Umbra => true,
+        ThemeMode::Light | ThemeMode::Halo => false,
         ThemeMode::System => onyx_windows::detect_system_theme() == ThemeMode::Dark,
     }
 }
@@ -63,7 +73,7 @@ pub const fn resolve_oled_mode(mode: ThemeMode) -> bool {
     matches!(mode, ThemeMode::Oled)
 }
 
-/// Short label of a theme mode for the segmented control.
+/// Short label of a theme mode for the segmented control and Celestial gallery.
 #[must_use]
 pub const fn theme_label(mode: ThemeMode) -> &'static str {
     match mode {
@@ -71,6 +81,13 @@ pub const fn theme_label(mode: ThemeMode) -> &'static str {
         ThemeMode::Oled => "OLED",
         ThemeMode::Light => "Light",
         ThemeMode::System => "System",
+        ThemeMode::Orbit => "Orbit",
+        ThemeMode::Comet => "Comet",
+        ThemeMode::Parallax => "Parallax",
+        ThemeMode::Redshift => "Redshift",
+        ThemeMode::Supernova => "Supernova",
+        ThemeMode::Halo => "Halo",
+        ThemeMode::Umbra => "Umbra",
     }
 }
 
@@ -181,15 +198,7 @@ pub fn render_settings_overlay(
     }
     let theme = view.theme;
     let config = &view.config;
-    let theme_mode = if config.theme == ThemeMode::System {
-        ThemeMode::System
-    } else if theme.oled_mode {
-        ThemeMode::Oled
-    } else if theme.dark_mode {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
+    let theme_mode = config.theme;
     let default_view = config.default_view;
     let show_hidden = config.show_hidden;
     let show_system = config.show_system;
@@ -234,6 +243,139 @@ pub fn render_settings_overlay(
         .into_any_element()
     })
     .collect();
+
+    let mut celestial_grid = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .w_full()
+        .gap(px(6.0));
+    for info in CELESTIAL_THEMES {
+        let handle = ring.slot();
+        let is_active = theme_mode == info.mode;
+        let mode = info.mode;
+        let swatch = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(26.0))
+            .h(px(16.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(if theme.dark_mode {
+                gpui_kit::rgba(0xffffff26)
+            } else {
+                gpui_kit::rgba(0x0000001e)
+            })
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb(info.preview_from), 0.0),
+                linear_color_stop(rgb(info.preview_to), 1.0),
+            ))
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(info.preview_mid)),
+            );
+
+        let card = with_tooltip(
+            div()
+                .id(format!("settings-celestial-{}", info.name))
+                .role(Role::RadioButton)
+                .aria_label(format!("Celestial theme: {}", info.name))
+                .aria_selected(is_active)
+                .track_focus(&handle)
+                .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .h(px(30.0))
+                .pl(px(6.0))
+                .pr(px(10.0))
+                .rounded(RADIUS_SM)
+                .border_1()
+                .border_color(if is_active {
+                    theme.accent_bright()
+                } else {
+                    theme.border_subtle()
+                })
+                .bg(if is_active {
+                    theme.bg_selected()
+                } else {
+                    theme.bg_surface()
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    if !is_active {
+                        s.bg(theme.bg_hover()).border_color(theme.border_strong())
+                    } else {
+                        s
+                    }
+                })
+                .on_click(cx.listener(move |explorer, _, window, cx| {
+                    explorer.set_theme_mode(mode, window, cx);
+                }))
+                .child(swatch)
+                .child(
+                    div()
+                        .text_size(FONT_XS)
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            theme.text_primary()
+                        } else {
+                            theme.text_secondary()
+                        })
+                        .child(info.name),
+                ),
+            format!("{} — {}", info.name, info.tagline),
+            None,
+            theme,
+        );
+        celestial_grid = celestial_grid.child(card);
+    }
+
+    let celestial_gallery_row = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .gap(px(8.0))
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_surface_alt())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(FONT_SM)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary())
+                        .child("Celestial gradient themes"),
+                )
+                .child(
+                    div()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child("7 curated atmospheric palettes"),
+                ),
+        )
+        .child(celestial_grid);
 
     let mut accent_controls: Vec<AnyElement> = Vec::with_capacity(ACCENT_PRESETS.len());
     let sys_handle = ring.slot();
@@ -512,6 +654,7 @@ pub fn render_settings_overlay(
             theme,
             theme_controls,
         ))
+        .child(celestial_gallery_row)
         .child(settings_row(
             "Accent color",
             "Follow Windows accent or pick a highlight color.",
@@ -768,13 +911,14 @@ pub fn render_settings_overlay(
     let card_h = CARD_HEIGHT.min((height - 64.0).max(260.0));
     let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
 
-    let card = div()
+    let mut card = div()
         .id("settings-card")
         .role(Role::Dialog)
         .aria_label("Settings")
         .aria_description(format!(
             "Appearance, browsing behavior, terminal and search indexing, {excluded_count} excluded index folders"
         ))
+        .relative()
         .flex()
         .flex_col()
         .w(px(card_w))
@@ -791,6 +935,18 @@ pub fn render_settings_overlay(
         })
         .child(header)
         .child(body);
+
+    if theme.is_celestial() {
+        card = card.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(2.0))
+                .bg(theme.accent_bar_horizontal()),
+        );
+    }
 
     Some(
         deferred(
@@ -833,7 +989,14 @@ mod tests {
     fn dark_mode_resolution_covers_explicit_modes() {
         assert!(resolve_dark_mode(ThemeMode::Dark));
         assert!(resolve_dark_mode(ThemeMode::Oled));
+        assert!(resolve_dark_mode(ThemeMode::Orbit));
+        assert!(resolve_dark_mode(ThemeMode::Comet));
+        assert!(resolve_dark_mode(ThemeMode::Parallax));
+        assert!(resolve_dark_mode(ThemeMode::Redshift));
+        assert!(resolve_dark_mode(ThemeMode::Supernova));
+        assert!(resolve_dark_mode(ThemeMode::Umbra));
         assert!(!resolve_dark_mode(ThemeMode::Light));
+        assert!(!resolve_dark_mode(ThemeMode::Halo));
         assert!(resolve_oled_mode(ThemeMode::Oled));
         assert!(!resolve_oled_mode(ThemeMode::Dark));
         assert!(!resolve_oled_mode(ThemeMode::Light));
@@ -845,6 +1008,13 @@ mod tests {
         assert_eq!(theme_label(ThemeMode::Oled), "OLED");
         assert_eq!(theme_label(ThemeMode::Light), "Light");
         assert_eq!(theme_label(ThemeMode::System), "System");
+        assert_eq!(theme_label(ThemeMode::Orbit), "Orbit");
+        assert_eq!(theme_label(ThemeMode::Comet), "Comet");
+        assert_eq!(theme_label(ThemeMode::Parallax), "Parallax");
+        assert_eq!(theme_label(ThemeMode::Redshift), "Redshift");
+        assert_eq!(theme_label(ThemeMode::Supernova), "Supernova");
+        assert_eq!(theme_label(ThemeMode::Halo), "Halo");
+        assert_eq!(theme_label(ThemeMode::Umbra), "Umbra");
         assert_eq!(view_label(ViewMode::Details), "Details");
         assert_eq!(view_label(ViewMode::List), "Details");
         assert_eq!(view_label(ViewMode::Grid), "Grid");
