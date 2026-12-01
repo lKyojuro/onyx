@@ -3,8 +3,9 @@
 use crate::components::a11y;
 use crate::components::vertical_divider;
 use crate::explorer::OnyxExplorer;
+use crate::icons::{OnyxGlyph, render_glyph};
 use crate::led_pill::render_led_status_pill;
-use crate::theme::FONT_XS;
+use crate::theme::{FONT_XS, RADIUS_SM};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, px,
@@ -115,6 +116,60 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
                 .text_size(FONT_XS)
                 .text_color(theme.text_secondary())
                 .child(format!("Deleted from {}", normalize_display_path(original))),
+        );
+    }
+
+    if let Some(git) = view.pane_git_status(view.active_pane) {
+        let dirty_suffix = if git.dirty_count > 0 {
+            format!(" · {}", git.dirty_count)
+        } else {
+            String::new()
+        };
+        left_group = left_group.child(vertical_divider(theme, px(12.0))).child(
+            div()
+                .id("status-git-branch")
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .max_w(px(210.0))
+                .h(px(20.0))
+                .px(px(6.0))
+                .gap(px(4.0))
+                .rounded(RADIUS_SM)
+                .border_1()
+                .border_color(if git.dirty_count > 0 {
+                    theme.accent_border()
+                } else {
+                    theme.border_subtle()
+                })
+                .bg(if git.dirty_count > 0 {
+                    theme.accent_subtle()
+                } else {
+                    theme.bg_badge()
+                })
+                .child(render_glyph(
+                    OnyxGlyph::GitBranch,
+                    px(11.0),
+                    if git.dirty_count > 0 {
+                        theme.accent_bright()
+                    } else {
+                        theme.text_secondary()
+                    },
+                ))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if git.dirty_count > 0 {
+                            theme.text_primary()
+                        } else {
+                            theme.text_secondary()
+                        })
+                        .child(format!("{}{dirty_suffix}", git.branch)),
+                ),
         );
     }
 

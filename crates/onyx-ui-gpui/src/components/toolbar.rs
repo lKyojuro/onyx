@@ -8,7 +8,7 @@ use gpui_kit::{
     Context, InteractiveElement, IntoElement, Orientation, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use onyx_core::{GroupByMode, SortColumn, SortDirection, ViewMode};
+use onyx_core::{GridSize, GroupByMode, SortColumn, SortDirection, ViewMode};
 
 fn sort_trailing_glyph(view: &OnyxExplorer, column: SortColumn) -> Option<OnyxGlyph> {
     let sort_spec = view.pane_sort_spec(view.active_pane);
@@ -489,7 +489,37 @@ pub fn render_toolbar(
             },
             None,
             theme,
-        ))
+        ));
+
+    if is_grid {
+        for size in GridSize::ALL {
+            let is_size_active = view.grid_size == size;
+            right_group = right_group.child(with_tooltip(
+                fluent_action_button(
+                    ActionButtonProps {
+                        id: format!("tb-grid-size-{}", size.short_label()).into(),
+                        glyph: None,
+                        trailing_glyph: None,
+                        label: Some(size.short_label()),
+                        active: is_size_active,
+                        primary: false,
+                        danger: false,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(24.0),
+                    },
+                    theme,
+                    cx.listener(move |explorer, _, _, cx| explorer.set_grid_size(size, cx)),
+                )
+                .aria_label(format!("Grid size {}", size.label())),
+                format!("Grid size: {} (Ctrl+Wheel)", size.label()),
+                None,
+                theme,
+            ));
+        }
+    }
+
+    right_group = right_group
         .child(with_tooltip(
             fluent_action_button(
                 ActionButtonProps {

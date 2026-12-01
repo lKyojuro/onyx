@@ -49,14 +49,16 @@ use onyx_cache::{
 };
 use onyx_config::{AppConfig, ConfigStore, PreviewSide, SessionState};
 use onyx_core::{
-    DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId, GroupByMode,
-    KnownFolder, NavHistory, OnyxError, OnyxResult, SortColumn, SortDirection, SortSpec,
-    TabManager, TabState, ThemeMode, ViewMode, expand_env_vars, format_bytes, fuzzy_match,
-    group_entries, natural_cmp, normalize_display_path, sort_entries, split_autocomplete_prefix,
+    DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId, GridSize,
+    GroupByMode, KnownFolder, NavHistory, OnyxError, OnyxResult, SortColumn, SortDirection,
+    SortSpec, TabManager, TabState, ThemeMode, ViewMode, expand_env_vars, format_bytes,
+    fuzzy_match, group_entries, natural_cmp, normalize_display_path, sort_entries,
+    split_autocomplete_prefix,
 };
 use onyx_fs::{
     DEFAULT_MAX_FOLDER_SIZE_ENTRIES, DirectoryWatcher, EnumerationOptions, FolderSizeResult,
-    FolderSizeScanOutput, FsEngine, WatchEvent, compute_folder_size_with_subtrees,
+    FolderSizeScanOutput, FsEngine, GitDirStatus, GitFileStatus, WatchEvent,
+    compute_folder_size_with_subtrees, query_git_dir_status,
 };
 use onyx_operations::{
     BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
@@ -88,7 +90,6 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const MAX_FOLDER_SIZE_CONCURRENCY: usize = 2;
-const THUMBNAIL_TARGET_PX: u32 = 128;
 const MAX_THUMBNAIL_WORKERS: usize = 4;
 const MAX_RAYON_THREADS: usize = 4;
 
@@ -564,6 +565,7 @@ struct SecondaryPane {
     folder_size_cancel: CancellationToken,
     active_folder_size_tasks: usize,
     watched_path: Option<PathBuf>,
+    git_status: Option<GitDirStatus>,
 }
 
 impl SecondaryPane {
@@ -588,6 +590,7 @@ impl SecondaryPane {
             folder_size_cancel: CancellationToken::new(),
             active_folder_size_tasks: 0,
             watched_path: None,
+            git_status: None,
         }
     }
 }
@@ -699,6 +702,8 @@ pub struct OnyxExplorer {
     pub(crate) preview_generation: GenerationId,
     pub(crate) preview_cancel: CancellationToken,
     pub(crate) view_mode: ViewMode,
+    pub(crate) grid_size: GridSize,
+    pub(crate) markdown_raw: bool,
     pub(crate) group_by: GroupByMode,
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) show_hidden: bool,
@@ -797,8 +802,13 @@ pub struct OnyxExplorer {
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_side: PreviewSide,
     pub(crate) pane_split_ratio: f32,
+    pub(crate) col_date_width: f32,
+    pub(crate) col_type_width: f32,
+    pub(crate) col_size_width: f32,
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
+    pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
     pub(crate) tab_drag: Option<crate::components::tab_bar::TabDragState>,
+    pub(crate) git_status: Option<GitDirStatus>,
     pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) settings_open: bool,
     pub(crate) batch_rename: Option<BatchRenameState>,
@@ -952,6 +962,8 @@ impl OnyxExplorer {
             preview_generation: GenerationId::new(0),
             preview_cancel: CancellationToken::new(),
             view_mode: ViewMode::Details,
+            grid_size: GridSize::default(),
+            markdown_raw: false,
             group_by: GroupByMode::None,
             collapsed_groups: HashSet::new(),
             show_hidden: false,
@@ -1031,8 +1043,13 @@ impl OnyxExplorer {
             preview_width: None,
             preview_side: PreviewSide::Right,
             pane_split_ratio: onyx_config::DEFAULT_PANE_SPLIT_RATIO,
+            col_date_width: onyx_config::DEFAULT_COL_DATE_WIDTH,
+            col_type_width: onyx_config::DEFAULT_COL_TYPE_WIDTH,
+            col_size_width: onyx_config::DEFAULT_COL_SIZE_WIDTH,
             splitter_drag: None,
+            column_resize: None,
             tab_drag: None,
+            git_status: None,
             command_palette: None,
             settings_open: false,
             batch_rename: None,
@@ -1475,6 +1492,24 @@ impl OnyxExplorer {
         self.pane_path(pane)
             .parent()
             .is_some_and(|p| !p.as_os_str().is_empty())
+    }
+
+    #[must_use]
+    pub fn pane_git_status(&self, pane: PaneId) -> Option<&GitDirStatus> {
+        match pane {
+            PaneId::Primary => self.git_status.as_ref(),
+            PaneId::Secondary => self.secondary.git_status.as_ref(),
+        }
+    }
+
+    #[must_use]
+    pub fn entry_git_status(&self, pane: PaneId, path: &Path) -> Option<GitFileStatus> {
+        self.pane_git_status(pane)?.status_for(path)
+    }
+
+    pub fn toggle_markdown_raw(&mut self, cx: &mut Context<Self>) {
+        self.markdown_raw = !self.markdown_raw;
+        cx.notify();
     }
 
     /// Computes frame padding (`left`, `right`, `bottom`) and workspace column widths
@@ -2111,6 +2146,88 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    // ---- Details column resize ----
+
+    pub fn begin_column_resize(
+        &mut self,
+        column: file_pane::DetailColumn,
+        x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let start_width = match column {
+            file_pane::DetailColumn::Date => self.col_date_width,
+            file_pane::DetailColumn::Type => self.col_type_width,
+            file_pane::DetailColumn::Size => self.col_size_width,
+        };
+        self.column_resize = Some(file_pane::ActiveColumnResize {
+            column,
+            start_x: x,
+            start_width,
+        });
+        cx.notify();
+    }
+
+    pub fn update_column_resize(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(resize) = self.column_resize else {
+            return;
+        };
+        // Dragging a right-aligned column's left divider leftward widens the column.
+        let candidate = resize.start_width - (x - resize.start_x);
+        self.layout_touched = true;
+        match resize.column {
+            file_pane::DetailColumn::Date => {
+                self.col_date_width = onyx_config::clamp_col_date_width(candidate);
+            }
+            file_pane::DetailColumn::Type => {
+                self.col_type_width = onyx_config::clamp_col_type_width(candidate);
+            }
+            file_pane::DetailColumn::Size => {
+                self.col_size_width = onyx_config::clamp_col_size_width(candidate);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn end_column_resize(&mut self, cx: &mut Context<Self>) {
+        if self.column_resize.take().is_some() {
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    fn cancel_column_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(resize) = self.column_resize.take() else {
+            return;
+        };
+        match resize.column {
+            file_pane::DetailColumn::Date => self.col_date_width = resize.start_width,
+            file_pane::DetailColumn::Type => self.col_type_width = resize.start_width,
+            file_pane::DetailColumn::Size => self.col_size_width = resize.start_width,
+        }
+        cx.notify();
+    }
+
+    pub fn reset_detail_column_width(
+        &mut self,
+        column: file_pane::DetailColumn,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout_touched = true;
+        match column {
+            file_pane::DetailColumn::Date => {
+                self.col_date_width = onyx_config::DEFAULT_COL_DATE_WIDTH;
+            }
+            file_pane::DetailColumn::Type => {
+                self.col_type_width = onyx_config::DEFAULT_COL_TYPE_WIDTH;
+            }
+            file_pane::DetailColumn::Size => {
+                self.col_size_width = onyx_config::DEFAULT_COL_SIZE_WIDTH;
+            }
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
     // ---- Tab drag-to-reorder ----
 
     pub(crate) fn begin_tab_drag(
@@ -2316,6 +2433,7 @@ impl OnyxExplorer {
                 explorer.show_hidden = config.show_hidden;
                 explorer.calculate_folder_sizes = config.calculate_folder_sizes;
                 explorer.preview_visible = config.show_preview_pane;
+                explorer.grid_size = config.grid_size;
                 if matches!(config.default_view, ViewMode::Grid) {
                     explorer.view_mode = ViewMode::Grid;
                 }
@@ -2937,7 +3055,15 @@ impl OnyxExplorer {
         self.inline_rename = None;
         self.error_message = None;
         self.is_loading = true;
+        self.git_status = None;
         self.update_preview(cx);
+        self.spawn_git_status_for(
+            PaneId::Primary,
+            path.clone(),
+            generation,
+            cancel.clone(),
+            cx,
+        );
 
         if use_cache && let Some(mut cached) = self.directories.get(&path) {
             sort_entries(&mut cached, self.sort_spec);
@@ -3206,6 +3332,7 @@ impl OnyxExplorer {
         self.inline_rename = None;
         self.error_message = None;
         self.is_loading = true;
+        self.git_status = None;
         // Shell namespace items are not watched; the previous folder keeps its watcher
         // and its events no longer match the open location.
         self.watched_path = None;
@@ -4223,12 +4350,7 @@ impl OnyxExplorer {
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.theme.is_celestial() {
-            let next_mode = if self.theme.dark_mode {
-                ThemeMode::Halo
-            } else {
-                ThemeMode::Orbit
-            };
-            self.set_theme_mode(next_mode, window, cx);
+            self.set_theme_mode(ThemeMode::Light, window, cx);
             return;
         }
         self.theme.dark_mode = !self.theme.dark_mode;
@@ -4305,6 +4427,9 @@ impl OnyxExplorer {
             self.preview_width = session.preview_width;
             self.preview_side = session.preview_side;
             self.pane_split_ratio = session.pane_split_ratio;
+            self.col_date_width = onyx_config::clamp_col_date_width(session.col_date_width);
+            self.col_type_width = onyx_config::clamp_col_type_width(session.col_type_width);
+            self.col_size_width = onyx_config::clamp_col_size_width(session.col_size_width);
             self.collapsed_sidebar_groups =
                 session.collapsed_sidebar_groups.iter().cloned().collect();
             // The stored session wins; `dual_pane_default` only opens a second
@@ -4337,6 +4462,9 @@ impl OnyxExplorer {
         let preview_width = self.preview_width;
         let preview_side = self.preview_side;
         let pane_split_ratio = self.pane_split_ratio;
+        let col_date_width = self.col_date_width;
+        let col_type_width = self.col_type_width;
+        let col_size_width = self.col_size_width;
         let collapsed_groups: Vec<String> = self.collapsed_sidebar_groups.iter().cloned().collect();
         let (viewport_w, viewport_h) = self.viewport_size;
         let gate = Arc::clone(&self.session_write_gate);
@@ -4352,6 +4480,9 @@ impl OnyxExplorer {
             session.preview_width = preview_width;
             session.preview_side = preview_side;
             session.pane_split_ratio = pane_split_ratio;
+            session.col_date_width = col_date_width;
+            session.col_type_width = col_type_width;
+            session.col_size_width = col_size_width;
             session.collapsed_sidebar_groups = collapsed_groups;
             if viewport_w > 1.0 && viewport_h > 1.0 {
                 session.window_width = viewport_w.round() as u32;
@@ -4403,8 +4534,16 @@ impl OnyxExplorer {
         }
         self.secondary.error_message = None;
         self.secondary.is_loading = true;
+        self.secondary.git_status = None;
         self.sync_secondary_watcher();
         self.update_preview(cx);
+        self.spawn_git_status_for(
+            PaneId::Secondary,
+            path.clone(),
+            generation,
+            cancel.clone(),
+            cx,
+        );
 
         if use_cache && let Some(mut cached) = self.directories.get(&path) {
             sort_entries(&mut cached, self.secondary.sort_spec);
@@ -4463,6 +4602,52 @@ impl OnyxExplorer {
                         explorer.secondary.all_entries.clear();
                         explorer.secondary.entries.clear();
                         explorer.secondary.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_git_status_for(
+        &mut self,
+        pane: PaneId,
+        dir: PathBuf,
+        generation: GenerationId,
+        cancel: CancellationToken,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let status = query_git_dir_status(&dir);
+            let _ = tx.send(status);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(status) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                match pane {
+                    PaneId::Primary => {
+                        if explorer.generation != generation || explorer.cancel_token.is_cancelled()
+                        {
+                            return;
+                        }
+                        explorer.git_status = status;
+                    }
+                    PaneId::Secondary => {
+                        if explorer.secondary.generation != generation
+                            || explorer.secondary.cancel_token.is_cancelled()
+                        {
+                            return;
+                        }
+                        explorer.secondary.git_status = status;
                     }
                 }
                 cx.notify();
@@ -4648,8 +4833,17 @@ impl OnyxExplorer {
         };
         let entry_count = self.pane_entries(pane).len();
         let hits = if self.view_mode == ViewMode::Grid {
-            let cols = file_pane::compute_grid_columns(bounds.width());
-            marquee_hit_test_grid(rect, bounds, 0.0, cols, 134.0, 10.0, 8.0, entry_count)
+            let cols = file_pane::compute_grid_columns_for(bounds.width(), self.grid_size);
+            marquee_hit_test_grid(
+                rect,
+                bounds,
+                0.0,
+                cols,
+                self.grid_size.row_height(),
+                10.0,
+                8.0,
+                entry_count,
+            )
         } else {
             let scroll_offset = self.pane_list_offset(pane);
             marquee_hit_test_details(rect, bounds, scroll_offset, DETAILS_ROW_HEIGHT, entry_count)
@@ -4874,6 +5068,7 @@ impl OnyxExplorer {
             return;
         }
 
+        let thumb_target_px = self.grid_size.thumbnail_px();
         let worker_count = pending.len().min(MAX_THUMBNAIL_WORKERS);
         let shared_queue = Arc::new(Mutex::new(pending));
         let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, Arc<RenderImage>)>();
@@ -4898,7 +5093,7 @@ impl OnyxExplorer {
                         break;
                     };
                     match engine
-                        .load_thumbnail(path.clone(), THUMBNAIL_TARGET_PX, cancel_tok.clone())
+                        .load_thumbnail(path.clone(), thumb_target_px, cancel_tok.clone())
                         .await
                     {
                         Ok(thumb) => {
@@ -7637,6 +7832,47 @@ impl OnyxExplorer {
         .detach();
     }
 
+    pub fn set_grid_size(&mut self, size: GridSize, cx: &mut Context<Self>) {
+        if self.grid_size == size {
+            return;
+        }
+        let prev_px = self.grid_size.thumbnail_px();
+        self.grid_size = size;
+        self.config.grid_size = size;
+        self.persist_config();
+        if self.view_mode == ViewMode::Grid && size.thumbnail_px() > prev_px {
+            self.thumbnails.clear();
+            self.queue_thumbnails(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn step_grid_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = if delta > 0 {
+            self.grid_size.step_up()
+        } else if delta < 0 {
+            self.grid_size.step_down()
+        } else {
+            self.grid_size
+        };
+        self.set_grid_size(next, cx);
+    }
+
+    pub fn step_grid_size_from_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Grid {
+            return;
+        }
+        let delta = wheel_pixels(&event.delta, 16.0);
+        if delta.abs() < f32::EPSILON {
+            return;
+        }
+        if delta < 0.0 {
+            self.step_grid_size(1, cx);
+        } else {
+            self.step_grid_size(-1, cx);
+        }
+    }
+
     pub fn set_default_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.config.default_view = mode;
         self.view_mode = match mode {
@@ -7970,6 +8206,15 @@ impl OnyxExplorer {
             self.end_splitter_drag(cx);
         }
 
+        if self.column_resize.is_some() {
+            if key == "escape" {
+                self.cancel_column_resize(cx);
+                cx.stop_propagation();
+                return;
+            }
+            self.end_column_resize(cx);
+        }
+
         if mods.control && key == "l" {
             self.begin_address_edit(window, cx);
             cx.stop_propagation();
@@ -8166,6 +8411,26 @@ impl OnyxExplorer {
         }
 
         if self.view_mode == ViewMode::Grid {
+            if mods.control && !mods.alt {
+                match key {
+                    "=" | "+" | "plus" => {
+                        self.step_grid_size(1, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "-" | "minus" => {
+                        self.step_grid_size(-1, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "0" => {
+                        self.set_grid_size(GridSize::Medium, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let viewport_w: f32 = window.viewport_size().width.into();
             let layout = splitter::compute_workspace_layout(
                 viewport_w,
@@ -8180,7 +8445,8 @@ impl OnyxExplorer {
                 PaneId::Primary => layout.primary_w,
                 PaneId::Secondary => layout.secondary_w,
             };
-            let cols = file_pane::compute_grid_columns(pane_w.max(240.0)) as isize;
+            let cols =
+                file_pane::compute_grid_columns_for(pane_w.max(240.0), self.grid_size) as isize;
             match key {
                 "left" => self.move_selection(-1, cx),
                 "right" => self.move_selection(1, cx),
@@ -8343,6 +8609,12 @@ impl Render for OnyxExplorer {
                     } else {
                         explorer.end_tab_drag(cx);
                     }
+                } else if explorer.column_resize.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        explorer.update_column_resize(pointer.0, cx);
+                    } else {
+                        explorer.end_column_resize(cx);
+                    }
                 } else if explorer.splitter_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         explorer.update_splitter_drag(pointer.0, cx);
@@ -8371,6 +8643,7 @@ impl Render for OnyxExplorer {
                 MouseButton::Left,
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
                     explorer.end_tab_drag(cx);
+                    explorer.end_column_resize(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
@@ -8380,6 +8653,7 @@ impl Render for OnyxExplorer {
                 MouseButton::Left,
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
                     explorer.end_tab_drag(cx);
+                    explorer.end_column_resize(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);

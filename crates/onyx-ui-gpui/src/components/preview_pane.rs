@@ -4,6 +4,7 @@
 //! Binary/Document metadata with hex headers, Loading/Error states, and key-value details.
 
 use crate::components::a11y;
+use crate::components::markdown;
 use crate::components::syntax::{token_color, tokenize_line};
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
@@ -368,6 +369,7 @@ pub fn render_preview_pane(
     Some(outer.child(render_preview_surface(
         &view.preview,
         false,
+        view.markdown_raw,
         theme,
         None,
         None,
@@ -441,6 +443,7 @@ pub fn render_quick_look_modal(
         .child(render_preview_surface(
             &view.preview,
             true,
+            view.markdown_raw,
             theme,
             open_focus.as_ref(),
             Some(&close_focus),
@@ -489,6 +492,7 @@ pub fn render_quick_look_modal(
 fn render_preview_surface(
     preview: &PreviewState,
     is_quick_look: bool,
+    markdown_raw: bool,
     theme: OnyxTheme,
     open_focus: Option<&FocusHandle>,
     close_focus: Option<&FocusHandle>,
@@ -552,6 +556,40 @@ fn render_preview_surface(
         .border_b_1()
         .border_color(theme.border_subtle())
         .child(header_left);
+
+    let is_markdown =
+        preview.kind == PreviewKind::Text && preview.language.eq_ignore_ascii_case("markdown");
+
+    if is_markdown {
+        header = header.child(with_tooltip(
+            fluent_chip(
+                if is_quick_look {
+                    "ql-md-toggle".into()
+                } else {
+                    "preview-md-toggle".into()
+                },
+                if markdown_raw { "Raw" } else { "Rendered" },
+                !markdown_raw,
+                true,
+                theme,
+                Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                    explorer.toggle_markdown_raw(cx);
+                }))),
+            )
+            .aria_label(if markdown_raw {
+                "Show rendered Markdown preview"
+            } else {
+                "Show raw Markdown source"
+            }),
+            if markdown_raw {
+                "Switch to formatted Markdown view"
+            } else {
+                "Switch to raw Markdown source"
+            },
+            None,
+            theme,
+        ));
+    }
 
     if !preview.language.is_empty() {
         header = header.child(fluent_chip(
@@ -814,97 +852,119 @@ fn render_preview_surface(
                 "preview-text-scroll"
             };
 
-            const MAX_HIGHLIGHTED_LINES: usize = 400;
-            let total_lines = preview.text.lines().count();
-            let mut code_lines = div().flex().flex_col().w_full().gap(px(1.0));
-
-            if preview.text.is_empty() {
-                code_lines = code_lines.child(
-                    div()
-                        .text_size(FONT_XS)
-                        .text_color(theme.text_muted())
-                        .child("(Empty file)"),
-                );
-            } else {
-                for (idx, line) in preview.text.lines().take(MAX_HIGHLIGHTED_LINES).enumerate() {
-                    let tokens = tokenize_line(line, &preview.language);
-                    let mut spans = div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap();
-                    if tokens.is_empty() {
-                        spans = spans.child(" ");
-                    } else {
-                        for (kind, text) in tokens {
-                            spans = spans.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_color(token_color(kind, theme))
-                                    .child(text.to_string()),
-                            );
-                        }
-                    }
-
-                    code_lines = code_lines.child(
+            if is_markdown && !markdown_raw {
+                container
+                    .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .flex_shrink_0()
+                            .id(scroll_id)
+                            .role(Role::Document)
+                            .aria_label("Rendered Markdown preview")
+                            .flex_1()
+                            .min_h(px(0.0))
                             .w_full()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .w(px(32.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .text_color(theme.text_muted())
-                                    .opacity(0.55)
-                                    .child(format!("{}", idx + 1)),
-                            )
-                            .child(spans),
-                    );
-                }
+                            .p(px(14.0))
+                            .rounded(RADIUS_MD)
+                            .border_1()
+                            .border_color(theme.border_subtle())
+                            .bg(theme.bg_surface())
+                            .overflow_y_scroll()
+                            .child(markdown::render_markdown_document(&preview.text, theme)),
+                    )
+                    .into_any_element()
+            } else {
+                const MAX_HIGHLIGHTED_LINES: usize = 400;
+                let total_lines = preview.text.lines().count();
+                let mut code_lines = div().flex().flex_col().w_full().gap(px(1.0));
 
-                if total_lines > MAX_HIGHLIGHTED_LINES {
+                if preview.text.is_empty() {
                     code_lines = code_lines.child(
                         div()
-                            .pt(px(6.0))
                             .text_size(FONT_XS)
                             .text_color(theme.text_muted())
-                            .child(format!(
-                                "… {} more lines omitted from preview.",
-                                total_lines - MAX_HIGHLIGHTED_LINES
-                            )),
+                            .child("(Empty file)"),
                     );
-                }
-            }
+                } else {
+                    for (idx, line) in preview.text.lines().take(MAX_HIGHLIGHTED_LINES).enumerate()
+                    {
+                        let tokens = tokenize_line(line, &preview.language);
+                        let mut spans = div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap();
+                        if tokens.is_empty() {
+                            spans = spans.child(" ");
+                        } else {
+                            for (kind, text) in tokens {
+                                spans = spans.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(token_color(kind, theme))
+                                        .child(text.to_string()),
+                                );
+                            }
+                        }
 
-            container
-                .child(
-                    div()
-                        .id(scroll_id)
-                        .role(Role::Document)
-                        .aria_label("File contents")
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .p(px(12.0))
-                        .rounded(RADIUS_MD)
-                        .border_1()
-                        .border_color(theme.border_subtle())
-                        .bg(theme.bg_code())
-                        .overflow_y_scroll()
-                        .font_family("Consolas")
-                        .text_size(FONT_XS)
-                        .text_color(theme.text_primary())
-                        .child(code_lines),
-                )
-                .into_any_element()
+                        code_lines = code_lines.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .flex_shrink_0()
+                                .w_full()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w(px(32.0))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_color(theme.text_muted())
+                                        .opacity(0.55)
+                                        .child(format!("{}", idx + 1)),
+                                )
+                                .child(spans),
+                        );
+                    }
+
+                    if total_lines > MAX_HIGHLIGHTED_LINES {
+                        code_lines = code_lines.child(
+                            div()
+                                .pt(px(6.0))
+                                .text_size(FONT_XS)
+                                .text_color(theme.text_muted())
+                                .child(format!(
+                                    "… {} more lines omitted from preview.",
+                                    total_lines - MAX_HIGHLIGHTED_LINES
+                                )),
+                        );
+                    }
+                }
+
+                container
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .role(Role::Document)
+                            .aria_label("File contents")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(RADIUS_MD)
+                            .border_1()
+                            .border_color(theme.border_subtle())
+                            .bg(theme.bg_code())
+                            .overflow_y_scroll()
+                            .font_family("Consolas")
+                            .text_size(FONT_XS)
+                            .text_color(theme.text_primary())
+                            .child(code_lines),
+                    )
+                    .into_any_element()
+            }
         }
 
         PreviewKind::Video => {

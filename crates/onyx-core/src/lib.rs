@@ -25,5 +25,5 @@ pub use path::{
 pub use sort::{SortColumn, SortDirection, SortSpec, natural_cmp, sort_entries};
 pub use types::{
     DriveInfo, DriveKind, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId,
-    KnownFolder, KnownFolderKind, PaneId, ThemeMode, ViewMode,
+    GridSize, KnownFolder, KnownFolderKind, PaneId, ThemeMode, ViewMode,
 };

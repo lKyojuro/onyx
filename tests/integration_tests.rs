@@ -679,6 +679,7 @@ fn e2e_config_session_and_cache_crash_recovery() {
         excluded_index_dirs: vec![temp.path().join("node_modules")],
         recent_locations: Vec::new(),
         indexed_search: false,
+        ..AppConfig::default()
     };
     cfg.add_favorite(FavoriteItem {
         name: "Work".to_string(),

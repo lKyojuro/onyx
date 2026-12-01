@@ -21,12 +21,56 @@ use gpui_kit::{
     px, uniform_list,
 };
 use onyx_core::{
-    BreadcrumbSegment, FileEntry, GroupByMode, SortColumn, SortDirection, ViewMode,
+    BreadcrumbSegment, FileEntry, GridSize, GroupByMode, SortColumn, SortDirection, ViewMode,
     build_breadcrumbs, format_bytes, format_timestamp, group_entries,
 };
+use onyx_fs::GitFileStatus;
 use std::sync::Arc;
 
-/// Computes responsive grid column count matching `file_pane.slint` (`140px` min card width).
+/// Details-view columns whose right-aligned width can be resized by dragging their divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailColumn {
+    Date,
+    Type,
+    Size,
+}
+
+impl DetailColumn {
+    #[must_use]
+    const fn divider_id(self, pane_index: usize) -> (&'static str, usize) {
+        match self {
+            Self::Date => ("col-resize-date", pane_index),
+            Self::Type => ("col-resize-type", pane_index),
+            Self::Size => ("col-resize-size", pane_index),
+        }
+    }
+
+    #[must_use]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Date => "Resize Date column (double-click to reset)",
+            Self::Type => "Resize Type column (double-click to reset)",
+            Self::Size => "Resize Size column (double-click to reset)",
+        }
+    }
+}
+
+/// Active drag state while resizing a Details column divider.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveColumnResize {
+    pub column: DetailColumn,
+    pub start_x: f32,
+    pub start_width: f32,
+}
+
+/// Computes responsive grid column count for the requested [`GridSize`] tile preset.
+#[must_use]
+pub fn compute_grid_columns_for(pane_width: f32, grid_size: GridSize) -> usize {
+    (((pane_width - 24.0) / grid_size.tile_min_width()).floor() as usize).max(1)
+}
+
+/// Computes responsive grid column count at the default Medium preset (`124px` min tile width).
+#[allow(dead_code)]
 #[must_use]
 pub fn compute_grid_columns(pane_width: f32) -> usize {
     (((pane_width - 24.0) / 140.0).floor() as usize).max(1)
@@ -43,8 +87,32 @@ pub fn render_file_pane(
     let pane_w = pane_w.max(200.0);
     let show_date_col = pane_w >= 370.0;
     let show_type_col = pane_w >= 520.0;
-    let size_col_w = if pane_w >= 520.0 { 92.0 } else { 76.0 };
-    let grid_cols = compute_grid_columns(pane_w);
+    let mut size_col_w = if pane_w >= 520.0 {
+        view.col_size_width
+    } else {
+        view.col_size_width.min(80.0)
+    };
+    let mut date_col_w = if show_date_col {
+        view.col_date_width
+    } else {
+        0.0
+    };
+    let mut type_col_w = if show_type_col {
+        view.col_type_width
+    } else {
+        0.0
+    };
+    // Ensure the Name column always keeps at least 120px on tight panes/split views.
+    let max_meta_w = (pane_w - 150.0).max(68.0);
+    let total_meta_w = size_col_w + date_col_w + type_col_w;
+    if total_meta_w > max_meta_w && total_meta_w > 0.0 {
+        let scale = max_meta_w / total_meta_w;
+        size_col_w *= scale;
+        date_col_w *= scale;
+        type_col_w *= scale;
+    }
+    let grid_size = view.grid_size;
+    let grid_cols = compute_grid_columns_for(pane_w, grid_size);
 
     let is_dual = view.dual_pane;
     let is_active_pane = !is_dual || view.active_pane == pane_id;
@@ -646,53 +714,78 @@ pub fn render_file_pane(
             ));
 
         let recycle_bin = view.pane_shows_recycle_bin(pane_id);
+        let dragging_col = view.column_resize.map(|r| r.column);
         if show_date_col {
-            header_row = header_row.child(column_header_btn(
-                pane_id,
-                if recycle_bin {
-                    "Date deleted"
-                } else {
-                    "Date modified"
-                },
-                SortColumn::Modified,
-                sort_spec.column,
-                sort_spec.direction,
-                false,
-                Some(px(144.0)),
-                theme,
-                cx,
-            ));
+            header_row = header_row
+                .child(column_resize_handle(
+                    DetailColumn::Date,
+                    pane_index,
+                    dragging_col == Some(DetailColumn::Date),
+                    theme,
+                    cx,
+                ))
+                .child(column_header_btn(
+                    pane_id,
+                    if recycle_bin {
+                        "Date deleted"
+                    } else {
+                        "Date modified"
+                    },
+                    SortColumn::Modified,
+                    sort_spec.column,
+                    sort_spec.direction,
+                    false,
+                    Some(px(date_col_w)),
+                    theme,
+                    cx,
+                ));
         }
         if show_type_col {
             // A recycled item has no type label to show; the folder it is restored to
             // is what the column reports instead.
-            header_row = header_row.child(column_header_btn(
+            header_row = header_row
+                .child(column_resize_handle(
+                    DetailColumn::Type,
+                    pane_index,
+                    dragging_col == Some(DetailColumn::Type),
+                    theme,
+                    cx,
+                ))
+                .child(column_header_btn(
+                    pane_id,
+                    if recycle_bin {
+                        "Original location"
+                    } else {
+                        "Type"
+                    },
+                    SortColumn::Kind,
+                    sort_spec.column,
+                    sort_spec.direction,
+                    false,
+                    Some(px(type_col_w)),
+                    theme,
+                    cx,
+                ));
+        }
+        header_row = header_row
+            .child(column_resize_handle(
+                DetailColumn::Size,
+                pane_index,
+                dragging_col == Some(DetailColumn::Size),
+                theme,
+                cx,
+            ))
+            .child(column_header_btn(
                 pane_id,
-                if recycle_bin {
-                    "Original location"
-                } else {
-                    "Type"
-                },
-                SortColumn::Kind,
+                "Size",
+                SortColumn::Size,
                 sort_spec.column,
                 sort_spec.direction,
-                false,
-                Some(px(120.0)),
+                true,
+                Some(px(size_col_w)),
                 theme,
                 cx,
             ));
-        }
-        header_row = header_row.child(column_header_btn(
-            pane_id,
-            "Size",
-            SortColumn::Size,
-            sort_spec.column,
-            sort_spec.direction,
-            true,
-            Some(px(size_col_w)),
-            theme,
-            cx,
-        ));
 
         pane = pane.child(header_row);
     }
@@ -819,19 +912,22 @@ pub fn render_file_pane(
             PaneId::Primary => "onyx-file-grid-primary",
             PaneId::Secondary => "onyx-file-grid-secondary",
         };
+        let row_h = grid_size.row_height();
+        let card_h = grid_size.card_height();
         let grid_list = uniform_list(
             grid_id,
             row_count,
             cx.processor(move |explorer, range: std::ops::Range<usize>, _, cx| {
+                let cur_size = explorer.grid_size;
                 let mut out = Vec::with_capacity(range.len());
                 for row_idx in range {
                     let mut row_el = div()
                         .flex()
                         .flex_row()
                         .w_full()
-                        .h(px(134.0))
+                        .h(px(cur_size.row_height()))
                         .px(px(10.0))
-                        .py(px(6.0))
+                        .py(px(5.0))
                         .gap(px(8.0));
 
                     for col_idx in 0..grid_cols {
@@ -843,28 +939,32 @@ pub fn render_file_pane(
                             let native_icon =
                                 explorer.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                             let thumbnail = explorer.thumbnails.get(&entry.path).map(Arc::clone);
+                            let git_status = explorer.entry_git_status(pane_id, &entry.path);
                             let (size_label, _) = explorer.entry_size_info_for(pane_id, entry);
                             row_el = row_el.child(render_grid_card(
                                 pane_id,
                                 item_idx,
                                 total,
                                 entry,
+                                cur_size,
                                 is_selected,
                                 is_lead,
                                 is_drop_hover,
                                 native_icon,
                                 thumbnail,
+                                git_status,
                                 size_label,
                                 explorer.theme,
                                 cx,
                             ));
                         } else {
-                            row_el = row_el.child(div().flex_1().h(px(122.0)));
+                            row_el = row_el.child(div().flex_1().h(px(card_h)));
                         }
                     }
 
                     out.push(row_el);
                 }
+                let _ = row_h;
                 out
             }),
         )
@@ -882,6 +982,12 @@ pub fn render_file_pane(
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .on_scroll(cx.listener(|explorer, ev: &ScrollEvent, _, cx| {
+                if ev.modifiers.control {
+                    cx.stop_propagation();
+                    explorer.step_grid_size_from_wheel(ev, cx);
+                }
+            }))
             .child(grid_list)
             .into_any_element()
     } else {
@@ -916,6 +1022,7 @@ pub fn render_file_pane(
                     .then(|| view.inline_rename_input.clone())
                     .flatten();
                 let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
+                let git_status = view.entry_git_status(pane_id, &entry.path);
                 let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                 els.push(
                     render_details_row(
@@ -929,9 +1036,12 @@ pub fn render_file_pane(
                         is_insert_line,
                         rename_input,
                         native_icon,
+                        git_status,
                         size_label,
                         show_date_col,
                         show_type_col,
+                        date_col_w,
+                        type_col_w,
                         size_col_w,
                         view.theme,
                         cx,
@@ -1053,6 +1163,7 @@ pub fn render_file_pane(
                             .then(|| view.inline_rename_input.clone())
                             .flatten();
                         let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
+                        let git_status = view.entry_git_status(pane_id, &entry.path);
                         let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                         els.push(
                             render_details_row(
@@ -1066,9 +1177,12 @@ pub fn render_file_pane(
                                 is_insert_line,
                                 rename_input,
                                 native_icon,
+                                git_status,
                                 size_label,
                                 show_date_col,
                                 show_type_col,
+                                date_col_w,
+                                type_col_w,
                                 size_col_w,
                                 view.theme,
                                 cx,
@@ -1160,6 +1274,80 @@ pub fn render_file_pane(
             )
             .child(body),
     )
+}
+
+fn column_resize_handle(
+    column: DetailColumn,
+    pane_index: usize,
+    is_dragging: bool,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    with_tooltip(
+        div()
+            .id(column.divider_id(pane_index))
+            .role(Role::Splitter)
+            .aria_label(column.label())
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(6.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |explorer, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        explorer.reset_detail_column_width(column, cx);
+                    } else {
+                        explorer.begin_column_resize(column, f32::from(ev.position.x), cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(if is_dragging { px(2.0) } else { px(1.0) })
+                    .h_full()
+                    .rounded(px(1.0))
+                    .bg(if is_dragging {
+                        theme.accent_bright()
+                    } else {
+                        theme.border_subtle()
+                    }),
+            ),
+        column.label(),
+        None,
+        theme,
+    )
+}
+
+fn git_status_color(status: GitFileStatus, theme: OnyxTheme) -> gpui_kit::Hsla {
+    match status {
+        GitFileStatus::Modified => theme.warning(),
+        GitFileStatus::Added => theme.success(),
+        GitFileStatus::Untracked => theme.accent_bright(),
+        GitFileStatus::Deleted | GitFileStatus::Conflicted => theme.danger(),
+        GitFileStatus::Renamed => theme.symlink_tint(),
+    }
+}
+
+fn git_badge_el(status: GitFileStatus, theme: OnyxTheme) -> impl IntoElement {
+    let color = git_status_color(status, theme);
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .px(px(4.0))
+        .h(px(15.0))
+        .rounded(px(3.0))
+        .bg(theme.bg_badge())
+        .text_size(px(10.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child(status.badge())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1327,9 +1515,12 @@ fn render_details_row(
     is_insert_line: bool,
     rename_input: Option<Entity<InputState>>,
     native_icon: Option<Arc<RenderImage>>,
+    git_status: Option<GitFileStatus>,
     size_label: String,
     show_date_col: bool,
     show_type_col: bool,
+    date_col_w: f32,
+    type_col_w: f32,
     size_col_w: f32,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
@@ -1507,23 +1698,28 @@ fn render_details_row(
         name_text.child(entry.name.clone()).into_any_element()
     };
 
-    inner = inner.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap(px(10.0))
-            .child(entry_glyph(entry, native_icon, px(22.0), theme))
-            .child(name_content),
-    );
+    let mut name_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(10.0))
+        .child(entry_glyph(entry, native_icon, px(22.0), theme))
+        .child(name_content);
+
+    if let Some(status) = git_status {
+        name_row = name_row.child(git_badge_el(status, theme));
+    }
+
+    inner = inner.child(name_row);
 
     if show_date_col {
         inner = inner.child(
             div()
-                .w(px(144.0))
-                .px(px(4.0))
+                .w(px(date_col_w + 6.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1536,8 +1732,9 @@ fn render_details_row(
     if show_type_col {
         inner = inner.child(
             div()
-                .w(px(120.0))
-                .px(px(4.0))
+                .w(px(type_col_w + 6.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1547,15 +1744,16 @@ fn render_details_row(
         );
     }
 
-    // Size column (clean right-aligned text without proportional background bars)
+    // Size column (clean right-aligned text matching header width + 6px resize divider)
     let size_cell = div()
         .relative()
         .flex()
         .items_center()
         .justify_end()
-        .w(px(size_col_w))
+        .w(px(size_col_w + 6.0))
         .h(px(28.0))
-        .px(px(4.0))
+        .pl(px(10.0))
+        .pr(px(4.0))
         .flex_shrink_0()
         .child(
             div()
@@ -1617,11 +1815,13 @@ fn render_grid_card(
     idx: usize,
     count: usize,
     entry: &FileEntry,
+    grid_size: GridSize,
     is_selected: bool,
     is_lead: bool,
     is_drop_hover: bool,
     native_icon: Option<Arc<RenderImage>>,
     thumbnail: Option<Arc<RenderImage>>,
+    git_status: Option<GitFileStatus>,
     size_label: String,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
@@ -1655,7 +1855,52 @@ fn render_grid_card(
         name_el = name_el.font_weight(FontWeight::SEMIBOLD);
     }
 
-    div()
+    let thumb_w = grid_size.thumb_width();
+    let thumb_h = grid_size.thumb_height();
+    let icon_sz = grid_size.icon_size();
+
+    let mut media_box = div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(thumb_w))
+        .h(px(thumb_h));
+
+    if let Some(thumb_img) = thumbnail {
+        media_box = media_box.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(thumb_w))
+                .h(px(thumb_h))
+                .rounded(RADIUS_SM)
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.bg_code())
+                .overflow_hidden()
+                .child(
+                    img(ImageSource::Render(thumb_img))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        );
+    } else {
+        media_box = media_box.child(entry_glyph(entry, native_icon, px(icon_sz), theme));
+    }
+
+    if let Some(status) = git_status {
+        media_box = media_box.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .child(git_badge_el(status, theme)),
+        );
+    }
+
+    let mut tile = div()
         .id((card_prefix, idx))
         .role(Role::ListItem)
         .aria_label(a11y_label)
@@ -1669,9 +1914,9 @@ fn render_grid_card(
         .justify_center()
         .flex_1()
         .min_w(px(0.0))
-        .h(px(122.0))
-        .p(px(8.0))
-        .gap(px(6.0))
+        .h(px(grid_size.card_height()))
+        .p(px(6.0))
+        .gap(px(5.0))
         .rounded(RADIUS_MD)
         .border_1()
         .border_color(if is_drop_hover {
@@ -1679,18 +1924,20 @@ fn render_grid_card(
         } else if is_selected {
             theme.accent_border()
         } else {
-            theme.border_subtle()
+            gpui_kit::transparent_black()
         })
-        .bg(if is_selected {
+        .bg(if is_drop_hover {
+            theme.accent_subtle()
+        } else if is_selected {
             theme.bg_selected()
         } else {
-            theme.bg_surface_alt()
+            gpui_kit::transparent_black()
         })
         .opacity(if entry.attributes.hidden { 0.62 } else { 1.0 })
         .cursor_pointer()
         .hover(move |s| {
             if !is_selected {
-                s.bg(theme.bg_hover()).border_color(theme.border_strong())
+                s.bg(theme.bg_hover())
             } else {
                 s
             }
@@ -1740,33 +1987,11 @@ fn render_grid_card(
                 },
             ))
         })
-        .child(if let Some(thumb_img) = thumbnail {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(88.0))
-                .h(px(58.0))
-                .rounded(RADIUS_SM)
-                .border_1()
-                .border_color(theme.border_subtle())
-                .bg(theme.bg_code())
-                .overflow_hidden()
-                .child(
-                    img(ImageSource::Render(thumb_img))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(58.0))
-                .child(entry_glyph(entry, native_icon, px(42.0), theme))
-        })
-        .child(name_el.child(entry.name.clone()))
-        .child(
+        .child(media_box)
+        .child(name_el.child(entry.name.clone()));
+
+    if grid_size.show_sub_label() {
+        tile = tile.child(
             div()
                 .w_full()
                 .text_center()
@@ -1775,5 +2000,8 @@ fn render_grid_card(
                 .text_size(px(11.0))
                 .text_color(theme.text_muted())
                 .child(sub_label),
-        )
+        );
+    }
+
+    tile
 }

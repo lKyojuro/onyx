@@ -191,6 +191,7 @@ mod tests {
             excluded_index_dirs: vec![PathBuf::from(r"C:\Windows")],
             indexed_search: true,
             recent_locations: vec![PathBuf::from(r"D:\Onyx")],
+            ..AppConfig::default()
         };
 
         store.save_config(&cfg).unwrap();
@@ -243,6 +244,7 @@ mod tests {
                 crate::model::SIDEBAR_GROUP_DRIVES.to_string(),
             ],
             preview_side: crate::model::PreviewSide::Left,
+            ..SessionState::default()
         };
 
         store.save_session(&session).unwrap();
@@ -358,6 +360,7 @@ mod tests {
             pane_split_ratio: 0.7,
             collapsed_sidebar_groups: vec!["quick_access".to_string()],
             preview_side: crate::model::PreviewSide::Left,
+            ..SessionState::default()
         };
 
         session.reset_layout();
@@ -488,18 +491,35 @@ excluded_index_dirs = ['C:\Windows']
     }
 
     #[test]
-    fn celestial_theme_modes_roundtrip_cleanly() {
+    fn umbra_theme_grid_size_and_column_widths_roundtrip_cleanly() {
         let dir = TempDir::new().unwrap();
         let store = ConfigStore::with_dir(dir.path().to_path_buf());
-        let mut cfg = AppConfig {
-            theme: onyx_core::ThemeMode::Orbit,
+        let cfg = AppConfig {
+            theme: onyx_core::ThemeMode::Umbra,
+            grid_size: onyx_core::GridSize::Large,
             ..AppConfig::default()
         };
         store.save_config(&cfg).unwrap();
-        assert_eq!(store.load_config().theme, onyx_core::ThemeMode::Orbit);
+        let loaded = store.load_config();
+        assert_eq!(loaded.theme, onyx_core::ThemeMode::Umbra);
+        assert_eq!(loaded.grid_size, onyx_core::GridSize::Large);
 
-        cfg.theme = onyx_core::ThemeMode::Halo;
-        store.save_config(&cfg).unwrap();
-        assert_eq!(store.load_config().theme, onyx_core::ThemeMode::Halo);
+        // Legacy removed theme names in existing config files fall back gracefully to Dark.
+        let legacy_path = dir.path().join("config.toml");
+        std::fs::write(&legacy_path, "theme = \"Orbit\"\n").unwrap();
+        assert_eq!(store.load_config().theme, onyx_core::ThemeMode::Dark);
+
+        // Session column widths are sanitized and roundtrip cleanly.
+        let session = SessionState {
+            col_date_width: 188.0,
+            col_type_width: 152.0,
+            col_size_width: 110.0,
+            ..SessionState::default()
+        };
+        store.save_session(&session).unwrap();
+        let reloaded_session = store.load_session();
+        assert!((reloaded_session.col_date_width - 188.0).abs() < 0.01);
+        assert!((reloaded_session.col_type_width - 152.0).abs() < 0.01);
+        assert!((reloaded_session.col_size_width - 110.0).abs() < 0.01);
     }
 }

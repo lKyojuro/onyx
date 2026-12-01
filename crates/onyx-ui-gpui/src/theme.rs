@@ -100,16 +100,10 @@ pub fn resolve_accent_rgb(accent_hex: Option<&str>) -> u32 {
 pub enum ThemePalette {
     #[default]
     Standard,
-    Orbit,
-    Comet,
-    Parallax,
-    Redshift,
-    Supernova,
-    Halo,
     Umbra,
 }
 
-/// Metadata and swatch colors for a designer Celestial gradient theme.
+/// Metadata and swatch colors for the curated Umbra gradient theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CelestialThemeInfo {
     pub mode: OnyxThemeMode,
@@ -122,79 +116,17 @@ pub struct CelestialThemeInfo {
     pub preview_to: u32,
 }
 
-/// Seven designer-crafted Celestial gradient themes.
-pub const CELESTIAL_THEMES: &[CelestialThemeInfo] = &[
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Orbit,
-        palette: ThemePalette::Orbit,
-        name: "Orbit",
-        tagline: "Everything falling, and never quite landing.",
-        is_dark: true,
-        preview_from: 0x0b1a5a,
-        preview_mid: 0x2a4bff,
-        preview_to: 0x9a7bff,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Comet,
-        palette: ThemePalette::Comet,
-        name: "Comet",
-        tagline: "A frozen traveller with a tail of light.",
-        is_dark: true,
-        preview_from: 0x0e1240,
-        preview_mid: 0x2e8bff,
-        preview_to: 0xe8f7ff,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Parallax,
-        palette: ThemePalette::Parallax,
-        name: "Parallax",
-        tagline: "How far a star is, measured by moving.",
-        is_dark: true,
-        preview_from: 0x1b0b3a,
-        preview_mid: 0x5b2bd6,
-        preview_to: 0xff7ac8,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Redshift,
-        palette: ThemePalette::Redshift,
-        name: "Redshift",
-        tagline: "Light stretching as the universe pulls away.",
-        is_dark: true,
-        preview_from: 0x6a5a7a,
-        preview_mid: 0xff6a8a,
-        preview_to: 0xff1a7a,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Supernova,
-        palette: ThemePalette::Supernova,
-        name: "Supernova",
-        tagline: "A star burning through everything it has, all at once.",
-        is_dark: true,
-        preview_from: 0x5a0820,
-        preview_mid: 0xe8001c,
-        preview_to: 0xff8a00,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Halo,
-        palette: ThemePalette::Halo,
-        name: "Halo",
-        tagline: "A thin ring of ice light circling the moon.",
-        is_dark: false,
-        preview_from: 0x5bb8ff,
-        preview_mid: 0xfff2d6,
-        preview_to: 0x6e73f5,
-    },
-    CelestialThemeInfo {
-        mode: OnyxThemeMode::Umbra,
-        palette: ThemePalette::Umbra,
-        name: "Umbra",
-        tagline: "The darkest part of a shadow, where no light reaches.",
-        is_dark: true,
-        preview_from: 0x0b0f1a,
-        preview_mid: 0x9fb3c8,
-        preview_to: 0xe8a0a0,
-    },
-];
+/// Curated gradient theme retained alongside Standard (`Umbra`).
+pub const CELESTIAL_THEMES: &[CelestialThemeInfo] = &[CelestialThemeInfo {
+    mode: OnyxThemeMode::Umbra,
+    palette: ThemePalette::Umbra,
+    name: "Umbra",
+    tagline: "The darkest part of a shadow, where no light reaches.",
+    is_dark: true,
+    preview_from: 0x0b0f1a,
+    preview_mid: 0x9fb3c8,
+    preview_to: 0xe8a0a0,
+}];
 
 #[derive(Debug, Clone, Copy)]
 struct CelestialSpec {
@@ -231,186 +163,6 @@ struct CelestialSpec {
 const fn celestial_spec(palette: ThemePalette) -> Option<CelestialSpec> {
     match palette {
         ThemePalette::Standard => None,
-        ThemePalette::Orbit => Some(CelestialSpec {
-            is_dark: true,
-            bg_base: 0x0e1842,
-            bg_chrome: 0x10215e,
-            bg_sidebar: 0x12266e,
-            bg_surface: 0x0c101c,
-            bg_surface_alt: 0x101524,
-            bg_elevated: 0x171e33,
-            bg_hover: 0x192447,
-            bg_pressed: 0x223261,
-            bg_selected: 0x1b2957,
-            bg_input: 0x090d1a,
-            bg_code: 0x080b14,
-            bg_badge: 0x1e2c59,
-            bg_led_pill: 0x080b16,
-            border_subtle: 0x263566,
-            border_strong: 0x4b69cc,
-            text_primary: 0xf4f6ff,
-            text_secondary: 0xc2d0f2,
-            text_muted: 0x8899c9,
-            folder_tint: 0x8fb8ff,
-            file_tint: 0xc2d0f2,
-            default_accent: 0x6ea4ff,
-            grad_tab_strip: (0x10246e, 0x2c1d73),
-            grad_sidebar: (0x122a7a, 0x2d1b70),
-            grad_chrome: (0x0e1f5e, 0x231a5e),
-            grad_status_bar: (0x102163, 0x281966),
-            grad_accent: (0x2a4bff, 0x9a7bff),
-            grad_preview_hero: (0x101d4a, 0x231754),
-        }),
-        ThemePalette::Comet => Some(CelestialSpec {
-            is_dark: true,
-            bg_base: 0x0b2642,
-            bg_chrome: 0x0c304f,
-            bg_sidebar: 0x0e3a5c,
-            bg_surface: 0x091119,
-            bg_surface_alt: 0x0d1722,
-            bg_elevated: 0x132233,
-            bg_hover: 0x122940,
-            bg_pressed: 0x183857,
-            bg_selected: 0x12324f,
-            bg_input: 0x070e16,
-            bg_code: 0x060c12,
-            bg_badge: 0x16334f,
-            bg_led_pill: 0x060b12,
-            border_subtle: 0x1c3e5e,
-            border_strong: 0x3895d3,
-            text_primary: 0xf0faff,
-            text_secondary: 0xb8dcf5,
-            text_muted: 0x7aa4c9,
-            folder_tint: 0x5cd1ff,
-            file_tint: 0xb8dcf5,
-            default_accent: 0x4cd4ff,
-            grad_tab_strip: (0x0d3a5c, 0x0b1c4d),
-            grad_sidebar: (0x0f4266, 0x0b1947),
-            grad_chrome: (0x0c3252, 0x0b1a45),
-            grad_status_bar: (0x0c3354, 0x0b1947),
-            grad_accent: (0x38d9ff, 0x2e8bff),
-            grad_preview_hero: (0x0d2d4a, 0x0c1b47),
-        }),
-        ThemePalette::Parallax => Some(CelestialSpec {
-            is_dark: true,
-            bg_base: 0x261257,
-            bg_chrome: 0x29135c,
-            bg_sidebar: 0x2e1569,
-            bg_surface: 0x110d1a,
-            bg_surface_alt: 0x161122,
-            bg_elevated: 0x1f1730,
-            bg_hover: 0x281840,
-            bg_pressed: 0x382059,
-            bg_selected: 0x341a52,
-            bg_input: 0x0c0914,
-            bg_code: 0x0a0710,
-            bg_badge: 0x321c52,
-            bg_led_pill: 0x0b0812,
-            border_subtle: 0x432666,
-            border_strong: 0x9a4ec7,
-            text_primary: 0xfff2fb,
-            text_secondary: 0xe0c8f7,
-            text_muted: 0xa98cc9,
-            folder_tint: 0xc2a3ff,
-            file_tint: 0xe0c8f7,
-            default_accent: 0xff7ac8,
-            grad_tab_strip: (0x2c1469, 0x631c66),
-            grad_sidebar: (0x311773, 0x6e1e6b),
-            grad_chrome: (0x251257, 0x521857),
-            grad_status_bar: (0x28135e, 0x5c1961),
-            grad_accent: (0x7c4dff, 0xff7ac8),
-            grad_preview_hero: (0x261354, 0x521854),
-        }),
-        ThemePalette::Redshift => Some(CelestialSpec {
-            is_dark: true,
-            bg_base: 0x291e36,
-            bg_chrome: 0x2a2038,
-            bg_sidebar: 0x322742,
-            bg_surface: 0x121017,
-            bg_surface_alt: 0x18151f,
-            bg_elevated: 0x211c2b,
-            bg_hover: 0x301c33,
-            bg_pressed: 0x452245,
-            bg_selected: 0x421b38,
-            bg_input: 0x0d0b12,
-            bg_code: 0x0b090f,
-            bg_badge: 0x36243d,
-            bg_led_pill: 0x0c0a10,
-            border_subtle: 0x4a2e4d,
-            border_strong: 0xb83b72,
-            text_primary: 0xf7f4fa,
-            text_secondary: 0xd9cfe6,
-            text_muted: 0xa397b5,
-            folder_tint: 0xff6a8a,
-            file_tint: 0xcbc2d9,
-            default_accent: 0xff4f8b,
-            grad_tab_strip: (0x2d253d, 0x6e1646),
-            grad_sidebar: (0x352c47, 0x731447),
-            grad_chrome: (0x261f33, 0x59143a),
-            grad_status_bar: (0x282136, 0x61143e),
-            grad_accent: (0xff6a8a, 0xff1a7a),
-            grad_preview_hero: (0x261f33, 0x59143a),
-        }),
-        ThemePalette::Supernova => Some(CelestialSpec {
-            is_dark: true,
-            bg_base: 0x450d1a,
-            bg_chrome: 0x4d0e1c,
-            bg_sidebar: 0x5c1020,
-            bg_surface: 0x120e10,
-            bg_surface_alt: 0x181315,
-            bg_elevated: 0x23191c,
-            bg_hover: 0x331717,
-            bg_pressed: 0x471e1b,
-            bg_selected: 0x471c19,
-            bg_input: 0x0d0a0b,
-            bg_code: 0x0a0809,
-            bg_badge: 0x3d1a1c,
-            bg_led_pill: 0x0c090a,
-            border_subtle: 0x592424,
-            border_strong: 0xc44d2b,
-            text_primary: 0xfff1e6,
-            text_secondary: 0xf2cab8,
-            text_muted: 0xbd8d7e,
-            folder_tint: 0xff9429,
-            file_tint: 0xf2cab8,
-            default_accent: 0xff7a29,
-            grad_tab_strip: (0x5e1022, 0x7a2b0c),
-            grad_sidebar: (0x691124, 0x80300a),
-            grad_chrome: (0x4c0d1c, 0x63220a),
-            grad_status_bar: (0x520e1e, 0x6e260b),
-            grad_accent: (0xff3b1f, 0xff9900),
-            grad_preview_hero: (0x450d1a, 0x63240c),
-        }),
-        ThemePalette::Halo => Some(CelestialSpec {
-            is_dark: false,
-            bg_base: 0xdaf0ff,
-            bg_chrome: 0xd6eeff,
-            bg_sidebar: 0xd2ecff,
-            bg_surface: 0xffffff,
-            bg_surface_alt: 0xf6f9fc,
-            bg_elevated: 0xffffff,
-            bg_hover: 0xe3efff,
-            bg_pressed: 0xcce2fa,
-            bg_selected: 0xdce8ff,
-            bg_input: 0xffffff,
-            bg_code: 0xf0f6fa,
-            bg_badge: 0xdfebf7,
-            bg_led_pill: 0xffffff,
-            border_subtle: 0xbdd4eb,
-            border_strong: 0x7ea3d9,
-            text_primary: 0x131d33,
-            text_secondary: 0x344666,
-            text_muted: 0x5b6f91,
-            folder_tint: 0x3d7ec2,
-            file_tint: 0x5b6f91,
-            default_accent: 0x4f7cf7,
-            grad_tab_strip: (0xc9e8ff, 0xdcd6ff),
-            grad_sidebar: (0xcceaff, 0xfff1d4),
-            grad_chrome: (0xd6eeff, 0xe5e0ff),
-            grad_status_bar: (0xd4ecff, 0xe1dcff),
-            grad_accent: (0x3ea8ff, 0x6e73f5),
-            grad_preview_hero: (0xdcf0ff, 0xf2ecff),
-        }),
         ThemePalette::Umbra => Some(CelestialSpec {
             is_dark: true,
             bg_base: 0x192233,
@@ -452,12 +204,6 @@ pub const fn palette_for_mode(mode: OnyxThemeMode) -> ThemePalette {
         | OnyxThemeMode::Oled
         | OnyxThemeMode::Light
         | OnyxThemeMode::System => ThemePalette::Standard,
-        OnyxThemeMode::Orbit => ThemePalette::Orbit,
-        OnyxThemeMode::Comet => ThemePalette::Comet,
-        OnyxThemeMode::Parallax => ThemePalette::Parallax,
-        OnyxThemeMode::Redshift => ThemePalette::Redshift,
-        OnyxThemeMode::Supernova => ThemePalette::Supernova,
-        OnyxThemeMode::Halo => ThemePalette::Halo,
         OnyxThemeMode::Umbra => ThemePalette::Umbra,
     }
 }
@@ -1235,44 +981,37 @@ mod tests {
     }
 
     #[test]
-    fn celestial_themes_cover_all_palettes_with_gradients() {
-        assert_eq!(CELESTIAL_THEMES.len(), 7);
-        for info in CELESTIAL_THEMES {
-            let theme = OnyxTheme::from_palette(info.palette);
-            assert!(theme.is_celestial());
-            assert_eq!(theme.dark_mode, info.is_dark);
-            assert_eq!(palette_for_mode(info.mode), info.palette);
-            assert_ne!(theme.bg_base(), theme.text_primary());
-            assert_eq!(resolve_theme_accent_rgb(info.mode, None), theme.accent_rgb);
-            let _ = theme.bg_tab_strip_fill();
-            let _ = theme.bg_sidebar_fill();
-            let _ = theme.bg_workspace_frame_fill();
-            let _ = theme.bg_nav_bar_fill();
-            let _ = theme.bg_toolbar_fill();
-            let _ = theme.bg_status_bar_fill();
-            let _ = theme.accent_bar_vertical();
-            let _ = theme.accent_bar_horizontal();
-            let _ = theme.preview_hero_fill();
-        }
-        assert!(!OnyxTheme::from_palette(ThemePalette::Halo).dark_mode);
-        assert!(OnyxTheme::from_palette(ThemePalette::Orbit).dark_mode);
+    fn umbra_theme_provides_gradient_fills() {
+        assert_eq!(CELESTIAL_THEMES.len(), 1);
+        let info = CELESTIAL_THEMES[0];
+        assert_eq!(info.palette, ThemePalette::Umbra);
+        let theme = OnyxTheme::from_palette(info.palette);
+        assert!(theme.is_celestial());
+        assert_eq!(theme.dark_mode, info.is_dark);
+        assert_eq!(palette_for_mode(info.mode), info.palette);
+        assert_ne!(theme.bg_base(), theme.text_primary());
+        assert_eq!(resolve_theme_accent_rgb(info.mode, None), theme.accent_rgb);
+        let _ = theme.bg_tab_strip_fill();
+        let _ = theme.bg_sidebar_fill();
+        let _ = theme.bg_workspace_frame_fill();
+        let _ = theme.bg_nav_bar_fill();
+        let _ = theme.bg_toolbar_fill();
+        let _ = theme.bg_status_bar_fill();
+        let _ = theme.accent_bar_vertical();
+        let _ = theme.accent_bar_horizontal();
+        let _ = theme.preview_hero_fill();
+        assert!(theme.dark_mode);
     }
 
     #[test]
-    fn light_and_halo_use_light_led_pill_and_distinct_led_dots() {
-        let halo = OnyxTheme::from_palette(ThemePalette::Halo);
+    fn light_uses_light_led_pill_and_distinct_led_dots() {
         let light = OnyxTheme::new(false);
-        assert!(halo.bg_led_pill().l > 0.8);
         assert!(light.bg_led_pill().l > 0.8);
         assert_ne!(led_color_for_theme(0, true), led_color_for_theme(0, false));
-        // Each Celestial palette uses its own distinct gradient framing.
-        let (Some(orbit), Some(comet)) = (
-            celestial_spec(ThemePalette::Orbit),
-            celestial_spec(ThemePalette::Comet),
-        ) else {
-            panic!("celestial palettes must exist");
+        let Some(umbra) = celestial_spec(ThemePalette::Umbra) else {
+            panic!("umbra palette must exist");
         };
-        assert_ne!(orbit.grad_tab_strip, comet.grad_tab_strip);
-        assert_ne!(orbit.grad_sidebar, comet.grad_sidebar);
+        assert_ne!(umbra.grad_tab_strip.0, umbra.grad_tab_strip.1);
+        assert_ne!(umbra.grad_sidebar.0, umbra.grad_sidebar.1);
     }
 }

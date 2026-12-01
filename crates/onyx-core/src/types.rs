@@ -164,19 +164,210 @@ pub enum ViewMode {
     Grid,
 }
 
-/// Application visual theme mode.
+/// Grid tile icon/thumbnail size preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum GridSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl GridSize {
+    /// All presets ordered from smallest to largest.
+    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::ExtraLarge];
+
+    /// Steps up to the next larger tile preset, saturating at [`Self::ExtraLarge`].
+    #[must_use]
+    pub const fn step_up(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large | Self::ExtraLarge => Self::ExtraLarge,
+        }
+    }
+
+    /// Steps down to the next smaller tile preset, saturating at [`Self::Small`].
+    #[must_use]
+    pub const fn step_down(self) -> Self {
+        match self {
+            Self::Small | Self::Medium => Self::Small,
+            Self::Large => Self::Medium,
+            Self::ExtraLarge => Self::Large,
+        }
+    }
+
+    /// Full display label used in Settings and tooltips.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+            Self::ExtraLarge => "Extra Large",
+        }
+    }
+
+    /// Compact toolbar button label (`S` / `M` / `L` / `XL`).
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+            Self::ExtraLarge => "XL",
+        }
+    }
+
+    /// Minimum tile width used to calculate responsive Grid column count.
+    #[must_use]
+    pub const fn tile_min_width(self) -> f32 {
+        match self {
+            Self::Small => 96.0,
+            Self::Medium => 124.0,
+            Self::Large => 164.0,
+            Self::ExtraLarge => 212.0,
+        }
+    }
+
+    /// Card height in logical pixels.
+    #[must_use]
+    pub const fn card_height(self) -> f32 {
+        match self {
+            Self::Small => 96.0,
+            Self::Medium => 118.0,
+            Self::Large => 154.0,
+            Self::ExtraLarge => 196.0,
+        }
+    }
+
+    /// Row stride in logical pixels (card height + vertical row padding).
+    #[must_use]
+    pub const fn row_height(self) -> f32 {
+        match self {
+            Self::Small => 106.0,
+            Self::Medium => 128.0,
+            Self::Large => 164.0,
+            Self::ExtraLarge => 208.0,
+        }
+    }
+
+    /// Folder/file icon glyph size in logical pixels.
+    #[must_use]
+    pub const fn icon_size(self) -> f32 {
+        match self {
+            Self::Small => 32.0,
+            Self::Medium => 44.0,
+            Self::Large => 64.0,
+            Self::ExtraLarge => 88.0,
+        }
+    }
+
+    /// Maximum thumbnail frame width in logical pixels.
+    #[must_use]
+    pub const fn thumb_width(self) -> f32 {
+        match self {
+            Self::Small => 68.0,
+            Self::Medium => 88.0,
+            Self::Large => 128.0,
+            Self::ExtraLarge => 176.0,
+        }
+    }
+
+    /// Maximum thumbnail frame / icon slot height in logical pixels.
+    #[must_use]
+    pub const fn thumb_height(self) -> f32 {
+        match self {
+            Self::Small => 44.0,
+            Self::Medium => 58.0,
+            Self::Large => 88.0,
+            Self::ExtraLarge => 124.0,
+        }
+    }
+
+    /// Raster decode resolution requested from the Shell thumbnail engine.
+    #[must_use]
+    pub const fn thumbnail_px(self) -> u32 {
+        match self {
+            Self::Small => 96,
+            Self::Medium => 128,
+            Self::Large => 192,
+            Self::ExtraLarge => 256,
+        }
+    }
+
+    /// Whether the secondary size/type caption is shown under tile names.
+    #[must_use]
+    pub const fn show_sub_label(self) -> bool {
+        !matches!(self, Self::Small)
+    }
+}
+
+/// Application visual theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 pub enum ThemeMode {
     #[default]
     Dark,
     Oled,
     Light,
     System,
-    Orbit,
-    Comet,
-    Parallax,
-    Redshift,
-    Supernova,
-    Halo,
     Umbra,
+}
+
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "oled" => Self::Oled,
+            "light" => Self::Light,
+            "system" => Self::System,
+            "umbra" => Self::Umbra,
+            // Legacy/removed palette names fall back gracefully to Dark.
+            _ => Self::Dark,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_deserializes_known_and_falls_back_from_removed_palettes() {
+        use serde::de::IntoDeserializer;
+        let parsed: ThemeMode = ThemeMode::deserialize("Umbra".into_deserializer())
+            .unwrap_or_else(|e: serde::de::value::Error| panic!("{e}"));
+        assert_eq!(parsed, ThemeMode::Umbra);
+
+        for legacy in [
+            "Orbit",
+            "Comet",
+            "Parallax",
+            "Redshift",
+            "Supernova",
+            "Halo",
+        ] {
+            let fallback: ThemeMode = ThemeMode::deserialize(legacy.into_deserializer())
+                .unwrap_or_else(|e: serde::de::value::Error| panic!("{e}"));
+            assert_eq!(fallback, ThemeMode::Dark);
+        }
+    }
+
+    #[test]
+    fn grid_size_stepping_and_metrics_scale_monotonically() {
+        assert_eq!(GridSize::Small.step_down(), GridSize::Small);
+        assert_eq!(GridSize::Small.step_up(), GridSize::Medium);
+        assert_eq!(GridSize::Medium.step_up(), GridSize::Large);
+        assert_eq!(GridSize::Large.step_up(), GridSize::ExtraLarge);
+        assert_eq!(GridSize::ExtraLarge.step_up(), GridSize::ExtraLarge);
+        assert!(!GridSize::Small.show_sub_label());
+        assert!(GridSize::Medium.show_sub_label());
+        assert!(GridSize::ExtraLarge.icon_size() > GridSize::Large.icon_size());
+        assert!(GridSize::Large.icon_size() > GridSize::Medium.icon_size());
+        assert!(GridSize::Medium.icon_size() > GridSize::Small.icon_size());
+    }
 }

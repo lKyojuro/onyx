@@ -1,4 +1,4 @@
-use onyx_core::{FavoriteItem, ThemeMode, ViewMode};
+use onyx_core::{FavoriteItem, GridSize, ThemeMode, ViewMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub show_hidden: bool,
     pub show_system: bool,
     pub default_view: ViewMode,
+    #[serde(default)]
+    pub grid_size: GridSize,
     pub dual_pane_default: bool,
     pub show_preview_pane: bool,
     #[serde(default = "default_true")]
@@ -49,6 +51,7 @@ impl Default for AppConfig {
             show_hidden: false,
             show_system: false,
             default_view: ViewMode::default(),
+            grid_size: GridSize::default(),
             dual_pane_default: false,
             show_preview_pane: true,
             calculate_folder_sizes: true,
@@ -229,6 +232,51 @@ pub fn clamp_pane_split_ratio(ratio: f32) -> f32 {
     }
 }
 
+/// Default logical width of the Details `Date modified` column in pixels.
+pub const DEFAULT_COL_DATE_WIDTH: f32 = 144.0;
+pub const MIN_COL_DATE_WIDTH: f32 = 96.0;
+pub const MAX_COL_DATE_WIDTH: f32 = 260.0;
+
+/// Default logical width of the Details `Type` column in pixels.
+pub const DEFAULT_COL_TYPE_WIDTH: f32 = 120.0;
+pub const MIN_COL_TYPE_WIDTH: f32 = 76.0;
+pub const MAX_COL_TYPE_WIDTH: f32 = 240.0;
+
+/// Default logical width of the Details `Size` column in pixels.
+pub const DEFAULT_COL_SIZE_WIDTH: f32 = 92.0;
+pub const MIN_COL_SIZE_WIDTH: f32 = 68.0;
+pub const MAX_COL_SIZE_WIDTH: f32 = 180.0;
+
+/// Clamps the Details `Date modified` column width.
+#[must_use]
+pub fn clamp_col_date_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_COL_DATE_WIDTH, MAX_COL_DATE_WIDTH)
+    } else {
+        DEFAULT_COL_DATE_WIDTH
+    }
+}
+
+/// Clamps the Details `Type` column width.
+#[must_use]
+pub fn clamp_col_type_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_COL_TYPE_WIDTH, MAX_COL_TYPE_WIDTH)
+    } else {
+        DEFAULT_COL_TYPE_WIDTH
+    }
+}
+
+/// Clamps the Details `Size` column width.
+#[must_use]
+pub fn clamp_col_size_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_COL_SIZE_WIDTH, MAX_COL_SIZE_WIDTH)
+    } else {
+        DEFAULT_COL_SIZE_WIDTH
+    }
+}
+
 /// Filters `groups` to known [`VALID_SIDEBAR_GROUPS`] identifiers, deduplicating in order.
 #[must_use]
 pub fn sanitize_collapsed_sidebar_groups(groups: Vec<String>) -> Vec<String> {
@@ -257,6 +305,9 @@ pub struct SessionState {
     pub pane_split_ratio: f32,
     pub collapsed_sidebar_groups: Vec<String>,
     pub preview_side: PreviewSide,
+    pub col_date_width: f32,
+    pub col_type_width: f32,
+    pub col_size_width: f32,
 }
 
 impl Default for SessionState {
@@ -274,6 +325,9 @@ impl Default for SessionState {
             pane_split_ratio: DEFAULT_PANE_SPLIT_RATIO,
             collapsed_sidebar_groups: Vec::new(),
             preview_side: PreviewSide::Right,
+            col_date_width: DEFAULT_COL_DATE_WIDTH,
+            col_type_width: DEFAULT_COL_TYPE_WIDTH,
+            col_size_width: DEFAULT_COL_SIZE_WIDTH,
         }
     }
 }
@@ -284,6 +338,9 @@ impl SessionState {
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         self.preview_width = clamp_preview_width(self.preview_width);
         self.pane_split_ratio = clamp_pane_split_ratio(self.pane_split_ratio);
+        self.col_date_width = clamp_col_date_width(self.col_date_width);
+        self.col_type_width = clamp_col_type_width(self.col_type_width);
+        self.col_size_width = clamp_col_size_width(self.col_size_width);
         self.collapsed_sidebar_groups =
             sanitize_collapsed_sidebar_groups(std::mem::take(&mut self.collapsed_sidebar_groups));
     }
@@ -297,6 +354,9 @@ impl SessionState {
         self.pane_split_ratio = DEFAULT_PANE_SPLIT_RATIO;
         self.collapsed_sidebar_groups.clear();
         self.preview_side = PreviewSide::Right;
+        self.col_date_width = DEFAULT_COL_DATE_WIDTH;
+        self.col_type_width = DEFAULT_COL_TYPE_WIDTH;
+        self.col_size_width = DEFAULT_COL_SIZE_WIDTH;
     }
 
     /// Returns the preferred preview width, falling back to the single- or dual-pane default.

@@ -17,7 +17,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
     linear_gradient, px, rgb,
 };
-use onyx_core::{ThemeMode, ViewMode};
+use onyx_core::{GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
 const CARD_WIDTH: f32 = 640.0;
@@ -54,15 +54,8 @@ pub fn next_terminal(current: &str) -> &'static str {
 #[must_use]
 pub fn resolve_dark_mode(mode: ThemeMode) -> bool {
     match mode {
-        ThemeMode::Dark
-        | ThemeMode::Oled
-        | ThemeMode::Orbit
-        | ThemeMode::Comet
-        | ThemeMode::Parallax
-        | ThemeMode::Redshift
-        | ThemeMode::Supernova
-        | ThemeMode::Umbra => true,
-        ThemeMode::Light | ThemeMode::Halo => false,
+        ThemeMode::Dark | ThemeMode::Oled | ThemeMode::Umbra => true,
+        ThemeMode::Light => false,
         ThemeMode::System => onyx_windows::detect_system_theme() == ThemeMode::Dark,
     }
 }
@@ -73,7 +66,7 @@ pub const fn resolve_oled_mode(mode: ThemeMode) -> bool {
     matches!(mode, ThemeMode::Oled)
 }
 
-/// Short label of a theme mode for the segmented control and Celestial gallery.
+/// Short label of a theme mode for the segmented control.
 #[must_use]
 pub const fn theme_label(mode: ThemeMode) -> &'static str {
     match mode {
@@ -81,12 +74,6 @@ pub const fn theme_label(mode: ThemeMode) -> &'static str {
         ThemeMode::Oled => "OLED",
         ThemeMode::Light => "Light",
         ThemeMode::System => "System",
-        ThemeMode::Orbit => "Orbit",
-        ThemeMode::Comet => "Comet",
-        ThemeMode::Parallax => "Parallax",
-        ThemeMode::Redshift => "Redshift",
-        ThemeMode::Supernova => "Supernova",
-        ThemeMode::Halo => "Halo",
         ThemeMode::Umbra => "Umbra",
     }
 }
@@ -216,7 +203,7 @@ pub fn render_settings_overlay(
     let esc_focus = ring.slot();
     let close_focus = ring.slot();
 
-    let theme_controls: Vec<AnyElement> = [
+    let mut theme_controls: Vec<AnyElement> = [
         ThemeMode::Dark,
         ThemeMode::Oled,
         ThemeMode::Light,
@@ -244,138 +231,86 @@ pub fn render_settings_overlay(
     })
     .collect();
 
-    let mut celestial_grid = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .w_full()
-        .gap(px(6.0));
-    for info in CELESTIAL_THEMES {
+    if let Some(umbra) = CELESTIAL_THEMES.first().copied() {
         let handle = ring.slot();
-        let is_active = theme_mode == info.mode;
-        let mode = info.mode;
+        let is_active = theme_mode == umbra.mode;
+        let mode = umbra.mode;
         let swatch = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(26.0))
-            .h(px(16.0))
-            .rounded(px(4.0))
+            .w(px(14.0))
+            .h(px(14.0))
+            .rounded_full()
             .border_1()
             .border_color(if theme.dark_mode {
-                gpui_kit::rgba(0xffffff26)
+                gpui_kit::rgba(0xffffff2e)
             } else {
-                gpui_kit::rgba(0x0000001e)
+                gpui_kit::rgba(0x00000024)
             })
             .bg(linear_gradient(
                 135.0,
-                linear_color_stop(rgb(info.preview_from), 0.0),
-                linear_color_stop(rgb(info.preview_to), 1.0),
-            ))
-            .child(
+                linear_color_stop(rgb(umbra.preview_from), 0.0),
+                linear_color_stop(rgb(umbra.preview_to), 1.0),
+            ));
+        theme_controls.push(
+            with_tooltip(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(info.preview_mid)),
-            );
-
-        let card = with_tooltip(
-            div()
-                .id(format!("settings-celestial-{}", info.name))
-                .role(Role::RadioButton)
-                .aria_label(format!("Celestial theme: {}", info.name))
-                .aria_selected(is_active)
-                .track_focus(&handle)
-                .focus_visible(move |style| a11y::focus_ring_style(theme, style))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.0))
-                .h(px(30.0))
-                .pl(px(6.0))
-                .pr(px(10.0))
-                .rounded(RADIUS_SM)
-                .border_1()
-                .border_color(if is_active {
-                    theme.accent_bright()
-                } else {
-                    theme.border_subtle()
-                })
-                .bg(if is_active {
-                    theme.bg_selected()
-                } else {
-                    theme.bg_surface()
-                })
-                .cursor_pointer()
-                .hover(move |s| {
-                    if !is_active {
-                        s.bg(theme.bg_hover()).border_color(theme.border_strong())
+                    .id("settings-theme-Umbra")
+                    .role(Role::RadioButton)
+                    .aria_label("Theme: Umbra")
+                    .aria_selected(is_active)
+                    .track_focus(&handle)
+                    .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(RADIUS_SM)
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.accent_bright()
                     } else {
-                        s
-                    }
-                })
-                .on_click(cx.listener(move |explorer, _, window, cx| {
-                    explorer.set_theme_mode(mode, window, cx);
-                }))
-                .child(swatch)
-                .child(
-                    div()
-                        .text_size(FONT_XS)
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
+                        theme.border_subtle()
+                    })
+                    .bg(if is_active {
+                        theme.bg_selected()
+                    } else {
+                        theme.bg_surface()
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if !is_active {
+                            s.bg(theme.bg_hover()).border_color(theme.border_strong())
                         } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_active {
-                            theme.text_primary()
-                        } else {
-                            theme.text_secondary()
-                        })
-                        .child(info.name),
-                ),
-            format!("{} — {}", info.name, info.tagline),
-            None,
-            theme,
+                            s
+                        }
+                    })
+                    .on_click(cx.listener(move |explorer, _, window, cx| {
+                        explorer.set_theme_mode(mode, window, cx);
+                    }))
+                    .child(swatch)
+                    .child(
+                        div()
+                            .text_size(FONT_XS)
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                theme.text_primary()
+                            } else {
+                                theme.text_secondary()
+                            })
+                            .child(umbra.name),
+                    ),
+                umbra.tagline,
+                None,
+                theme,
+            )
+            .into_any_element(),
         );
-        celestial_grid = celestial_grid.child(card);
     }
-
-    let celestial_gallery_row = div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .gap(px(8.0))
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(theme.border_subtle())
-        .bg(theme.bg_surface_alt())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(
-                    div()
-                        .text_size(FONT_SM)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary())
-                        .child("Celestial gradient themes"),
-                )
-                .child(
-                    div()
-                        .text_size(FONT_XS)
-                        .text_color(theme.text_muted())
-                        .child("7 curated atmospheric palettes"),
-                ),
-        )
-        .child(celestial_grid);
 
     let mut accent_controls: Vec<AnyElement> = Vec::with_capacity(ACCENT_PRESETS.len());
     let sys_handle = ring.slot();
@@ -444,6 +379,31 @@ pub fn render_settings_overlay(
                 .into_any_element(),
         );
     }
+
+    let grid_size = view.grid_size;
+    let grid_size_controls: Vec<AnyElement> = GridSize::ALL
+        .into_iter()
+        .map(|size| {
+            let handle = ring.slot();
+            let is_active = grid_size == size;
+            fluent_chip(
+                format!("settings-grid-size-{}", size.short_label()).into(),
+                size.label(),
+                is_active,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_grid_size(size, cx);
+                }))),
+            )
+            .role(Role::RadioButton)
+            .aria_label(format!("Grid icon size: {}", size.label()))
+            .aria_selected(is_active)
+            .track_focus(&handle)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+            .into_any_element()
+        })
+        .collect();
 
     let view_controls: Vec<AnyElement> = [ViewMode::Details, ViewMode::Grid]
         .into_iter()
@@ -650,11 +610,10 @@ pub fn render_settings_overlay(
         .child(section("APPEARANCE", theme))
         .child(settings_row(
             "Theme",
-            "Choose Dark, OLED, Light, or follow the Windows app theme.",
+            "Choose Dark, OLED, Light, Umbra, or follow the Windows app theme.",
             theme,
             theme_controls,
         ))
-        .child(celestial_gallery_row)
         .child(settings_row(
             "Accent color",
             "Follow Windows accent or pick a highlight color.",
@@ -666,6 +625,12 @@ pub fn render_settings_overlay(
             "Layout used when a folder opens.",
             theme,
             view_controls,
+        ))
+        .child(settings_row(
+            "Grid icon size",
+            "Adjust folder and thumbnail size in Grid view (or Ctrl + Wheel).",
+            theme,
+            grid_size_controls,
         ))
         .child(section("BROWSING", theme))
         .child(settings_row(
@@ -989,14 +954,8 @@ mod tests {
     fn dark_mode_resolution_covers_explicit_modes() {
         assert!(resolve_dark_mode(ThemeMode::Dark));
         assert!(resolve_dark_mode(ThemeMode::Oled));
-        assert!(resolve_dark_mode(ThemeMode::Orbit));
-        assert!(resolve_dark_mode(ThemeMode::Comet));
-        assert!(resolve_dark_mode(ThemeMode::Parallax));
-        assert!(resolve_dark_mode(ThemeMode::Redshift));
-        assert!(resolve_dark_mode(ThemeMode::Supernova));
         assert!(resolve_dark_mode(ThemeMode::Umbra));
         assert!(!resolve_dark_mode(ThemeMode::Light));
-        assert!(!resolve_dark_mode(ThemeMode::Halo));
         assert!(resolve_oled_mode(ThemeMode::Oled));
         assert!(!resolve_oled_mode(ThemeMode::Dark));
         assert!(!resolve_oled_mode(ThemeMode::Light));
@@ -1008,12 +967,6 @@ mod tests {
         assert_eq!(theme_label(ThemeMode::Oled), "OLED");
         assert_eq!(theme_label(ThemeMode::Light), "Light");
         assert_eq!(theme_label(ThemeMode::System), "System");
-        assert_eq!(theme_label(ThemeMode::Orbit), "Orbit");
-        assert_eq!(theme_label(ThemeMode::Comet), "Comet");
-        assert_eq!(theme_label(ThemeMode::Parallax), "Parallax");
-        assert_eq!(theme_label(ThemeMode::Redshift), "Redshift");
-        assert_eq!(theme_label(ThemeMode::Supernova), "Supernova");
-        assert_eq!(theme_label(ThemeMode::Halo), "Halo");
         assert_eq!(theme_label(ThemeMode::Umbra), "Umbra");
         assert_eq!(view_label(ViewMode::Details), "Details");
         assert_eq!(view_label(ViewMode::List), "Details");
