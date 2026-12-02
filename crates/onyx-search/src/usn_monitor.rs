@@ -127,6 +127,11 @@ impl UsnVolumePool {
         !self.volumes.is_empty()
     }
 
+    #[must_use]
+    pub(crate) fn is_volume_active(&self, root: &Path) -> bool {
+        extract_volume_letter(root).is_some_and(|letter| self.volumes.contains_key(&letter))
+    }
+
     /// Synchronizes attached NTFS USN volume readers with the active `watched_roots`.
     ///
     /// Returns `true` if at least one volume has an active USN reader.
@@ -435,5 +440,13 @@ mod tests {
 
         std::fs::write(dir.path().join("live_probe.txt"), "ok").unwrap();
         indexer.shutdown();
+    }
+
+    #[test]
+    fn usn_volume_pool_reports_inactive_by_default() {
+        let pool = UsnVolumePool::default();
+        assert!(!pool.has_active_volumes());
+        assert!(!pool.is_volume_active(Path::new(r"C:\Users")));
+        assert!(!pool.is_volume_active(Path::new(r"\\server\share")));
     }
 }

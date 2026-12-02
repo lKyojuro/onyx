@@ -4,10 +4,13 @@
 use crate::path_guard::{path_exists_any, validate_item_name};
 use crate::types::OperationReport;
 use crate::undo::UndoAction;
+use chrono::{DateTime, Local};
 use onyx_core::{OnyxError, OnyxResult};
+use regex::RegexBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Case transformation applied during batch rename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +28,7 @@ pub struct BatchRenameRule {
     pub find: String,
     pub replace: String,
     pub case_sensitive: bool,
+    pub use_regex: bool,
     pub prefix: String,
     pub suffix: String,
     pub numbering_start: Option<u32>,
@@ -140,6 +144,89 @@ fn split_stem_and_ext(name: &str, is_dir: bool, include_extension: bool) -> (&st
     }
 }
 
+/// Values available when expanding `{token}` placeholders in a batch rename rule.
+#[derive(Debug, Clone)]
+pub struct RenameTokenContext<'a> {
+    pub name: &'a str,
+    pub ext: &'a str,
+    pub parent: &'a str,
+    pub date: &'a str,
+    pub time: &'a str,
+    pub mtime: &'a str,
+    pub seq: u32,
+    pub default_pad: usize,
+    pub short_uuid: &'a str,
+}
+
+fn short_fnv1a_hex(source: &Path, idx: usize) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in source.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for byte in idx.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:08x}", (hash >> 32) ^ (hash & 0xffff_ffff))
+}
+
+fn format_local_date(ts: SystemTime) -> String {
+    let dt: DateTime<Local> = DateTime::from(ts);
+    dt.format("%Y-%m-%d").to_string()
+}
+
+/// Expands `{name}`, `{ext}`, `{parent}`, `{date}`, `{time}`, `{mtime}`, `{seq}`, `{seq:N}`,
+/// and `{uuid}` tokens inside `input`.
+#[must_use]
+pub fn expand_rename_tokens(input: &str, ctx: &RenameTokenContext<'_>) -> String {
+    if !input.contains('{') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let token = &after_open[..close];
+        match token {
+            "name" => out.push_str(ctx.name),
+            "ext" => out.push_str(ctx.ext),
+            "parent" => out.push_str(ctx.parent),
+            "date" => out.push_str(ctx.date),
+            "time" => out.push_str(ctx.time),
+            "mtime" => out.push_str(ctx.mtime),
+            "uuid" => out.push_str(ctx.short_uuid),
+            "seq" => {
+                let pad = ctx.default_pad.clamp(1, 8);
+                let num = ctx.seq;
+                out.push_str(&format!("{num:0pad$}"));
+            }
+            _ => {
+                if let Some(width_str) = token.strip_prefix("seq:")
+                    && let Ok(width) = width_str.parse::<usize>()
+                {
+                    let pad = width.clamp(1, 8);
+                    let num = ctx.seq;
+                    out.push_str(&format!("{num:0pad$}"));
+                } else {
+                    out.push('{');
+                    out.push_str(token);
+                    out.push('}');
+                }
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Computes a live preview of renamed names for `sources` under `rule`, validating
 /// filenames, intra-batch duplicate collisions, and existing-file collisions.
 #[must_use]
@@ -149,6 +236,22 @@ pub fn preview_batch_rename(
 ) -> Vec<BatchRenamePreviewItem> {
     let source_set: HashSet<String> = sources.iter().map(|p| normalize_cmp_path(p)).collect();
     let pad = rule.numbering_pad.clamp(1, 8);
+    let now = Local::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let now_time = now.format("%H-%M-%S").to_string();
+    let explicit_seq_token = rule.replace.contains("{seq")
+        || rule.prefix.contains("{seq")
+        || rule.suffix.contains("{seq");
+
+    let compiled_regex = if rule.use_regex && !rule.find.is_empty() {
+        Some(
+            RegexBuilder::new(&rule.find)
+                .case_insensitive(!rule.case_sensitive)
+                .build(),
+        )
+    } else {
+        None
+    };
 
     let mut items: Vec<BatchRenamePreviewItem> = sources
         .iter()
@@ -168,20 +271,68 @@ pub fn preview_batch_rename(
                 };
             }
 
-            let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+            if let Some(Err(err)) = &compiled_regex {
+                return BatchRenamePreviewItem {
+                    source: src.clone(),
+                    old_name,
+                    new_name: String::new(),
+                    changed: false,
+                    error: Some(format!("Invalid regex: {err}")),
+                };
+            }
+
+            let meta = fs::symlink_metadata(src).ok();
+            let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
             let (base, ext) = split_stem_and_ext(&old_name, is_dir, rule.include_extension);
+            let raw_ext = if is_dir {
+                ""
+            } else {
+                src.extension().and_then(|e| e.to_str()).unwrap_or_default()
+            };
+            let parent_name = src
+                .parent()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mtime_str = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map_or_else(|| today.clone(), format_local_date);
+            let short_uuid = short_fnv1a_hex(src, idx);
+            let seq_num = rule
+                .numbering_start
+                .unwrap_or(1)
+                .saturating_add(u32::try_from(idx).unwrap_or(0));
+
+            let token_ctx = RenameTokenContext {
+                name: base,
+                ext: raw_ext,
+                parent: &parent_name,
+                date: &today,
+                time: &now_time,
+                mtime: &mtime_str,
+                seq: seq_num,
+                default_pad: pad,
+                short_uuid: &short_uuid,
+            };
+
+            let expanded_replace = expand_rename_tokens(&rule.replace, &token_ctx);
+            let expanded_prefix = expand_rename_tokens(&rule.prefix, &token_ctx);
+            let expanded_suffix = expand_rename_tokens(&rule.suffix, &token_ctx);
 
             let replaced = if rule.find.is_empty() {
                 base.to_string()
+            } else if let Some(Ok(re)) = &compiled_regex {
+                re.replace_all(base, expanded_replace.as_str()).into_owned()
             } else if rule.case_sensitive {
-                base.replace(&rule.find, &rule.replace)
+                base.replace(&rule.find, &expanded_replace)
             } else {
-                replace_case_insensitive(base, &rule.find, &rule.replace)
+                replace_case_insensitive(base, &rule.find, &expanded_replace)
             };
 
             let transformed = apply_case_transform(&replaced, rule.case_transform);
-            let mut stem_out = format!("{}{}{}", rule.prefix, transformed, rule.suffix);
-            if let Some(start) = rule.numbering_start {
+            let mut stem_out = format!("{expanded_prefix}{transformed}{expanded_suffix}");
+            if !explicit_seq_token && let Some(start) = rule.numbering_start {
                 let num = start.saturating_add(u32::try_from(idx).unwrap_or(0));
                 if !stem_out.is_empty() && !stem_out.ends_with(['_', '-', ' ']) {
                     stem_out.push('_');
@@ -385,6 +536,7 @@ mod tests {
             find: "img_".to_string(),
             replace: String::new(),
             case_sensitive: false,
+            use_regex: false,
             prefix: "2026_".to_string(),
             suffix: String::new(),
             numbering_start: Some(1),
@@ -473,5 +625,63 @@ mod tests {
             report.undo_action,
             Some(UndoAction::ReverseMoves(_))
         ));
+    }
+
+    #[test]
+    fn preview_supports_regex_captures_and_invalid_regex_error() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("photo_2026_01.jpg");
+        let b = tmp.path().join("photo_2026_02.jpg");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        let regex_rule = BatchRenameRule {
+            find: r"^photo_(\d+)_(\d+)$".to_string(),
+            replace: "shot_$2-$1".to_string(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let preview = preview_batch_rename(&[a.clone(), b], &regex_rule);
+        assert_eq!(preview[0].new_name, "shot_01-2026.jpg");
+        assert_eq!(preview[1].new_name, "shot_02-2026.jpg");
+        assert!(preview.iter().all(|p| p.error.is_none()));
+
+        let invalid_rule = BatchRenameRule {
+            find: "[unclosed".to_string(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let invalid = preview_batch_rename(&[a], &invalid_rule);
+        assert!(
+            invalid[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Invalid regex:"))
+        );
+    }
+
+    #[test]
+    fn preview_expands_tokens_deterministically_without_double_seq() {
+        let tmp = TempDir::new().unwrap();
+        let sub = tmp.path().join("vacation");
+        fs::create_dir_all(&sub).unwrap();
+        let a = sub.join("clip.mp4");
+        let b = sub.join("raw.mp4");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        let rule = BatchRenameRule {
+            prefix: "{parent}_{seq:03}_".to_string(),
+            suffix: "_{uuid}_{date}_{mtime}_{ext}".to_string(),
+            numbering_start: Some(5),
+            ..Default::default()
+        };
+        let p1 = preview_batch_rename(&[a.clone(), b.clone()], &rule);
+        let p2 = preview_batch_rename(&[a, b], &rule);
+        assert_eq!(p1, p2);
+        assert!(p1[0].new_name.starts_with("vacation_005_clip_"));
+        assert!(p1[1].new_name.starts_with("vacation_006_raw_"));
+        assert!(p1[0].new_name.ends_with("_mp4.mp4"));
+        assert!(!p1[0].new_name.contains("_005_mp4_5"));
     }
 }

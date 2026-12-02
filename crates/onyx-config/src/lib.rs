@@ -1,8 +1,12 @@
 //! Persistent atomic configuration and session recovery for Onyx.
 
+mod keybindings;
 mod model;
 mod store;
 
+pub use keybindings::{
+    DEFAULT_KEYBINDINGS, KeyBindingsConfig, KeyChord, KeyMatch, KeySequence, is_modifier_key_name,
+};
 pub use model::{
     AppConfig, ColumnConfig, ColumnSpec, DEFAULT_COL_DATE_WIDTH, DEFAULT_COL_SIZE_WIDTH,
     DEFAULT_COL_TYPE_WIDTH, DEFAULT_PANE_SPLIT_RATIO, DEFAULT_PREVIEW_WIDTH_DUAL,

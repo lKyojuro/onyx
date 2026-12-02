@@ -5,7 +5,9 @@ mod folder_size;
 mod git;
 mod watcher;
 
-pub use engine::{DirBatch, EnumerationOptions, FsEngine};
+pub use engine::{
+    DEFAULT_FLATTEN_MAX_DEPTH, DEFAULT_FLATTEN_MAX_ENTRIES, DirBatch, EnumerationOptions, FsEngine,
+};
 pub use folder_size::{
     DEFAULT_MAX_FOLDER_SIZE_ENTRIES, FolderSizeResult, FolderSizeScanOutput, SubtreeFolderSize,
     compute_folder_size, compute_folder_size_with_subtrees,

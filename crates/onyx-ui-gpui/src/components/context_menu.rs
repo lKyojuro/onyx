@@ -71,6 +71,7 @@ pub enum ContextMenuAction {
     Restore,
     EmptyRecycleBin,
     NewFolder,
+    CalculateFolderSizes,
     Refresh,
     ShowMoreOptions,
     ToggleColumn(PaneId, FileColumn),
@@ -289,6 +290,16 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                 enabled: true,
                 danger: false,
             }));
+            if *is_dir {
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::CalculateFolderSizes,
+                    label: "Calculate folder sizes",
+                    glyph: OnyxGlyph::Folder,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }));
+            }
             entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::Properties,
                 label: "Properties",
@@ -353,6 +364,14 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                     label: "Refresh",
                     glyph: OnyxGlyph::Refresh,
                     shortcut: Some("F5"),
+                    enabled: true,
+                    danger: false,
+                }),
+                MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::CalculateFolderSizes,
+                    label: "Calculate folder sizes",
+                    glyph: OnyxGlyph::Folder,
+                    shortcut: None,
                     enabled: true,
                     danger: false,
                 }),

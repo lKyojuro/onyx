@@ -7,7 +7,7 @@ use crate::components::smooth_scroll::{
     DETAILS_ROW_HEIGHT, VIEWPORT_FALLBACK_PX, content_height, visible_rows,
 };
 use crate::components::tooltip::with_tooltip;
-use crate::components::{FluentButtonProps, fluent_button};
+use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, entry_icon_key, render_glyph};
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
@@ -727,6 +727,126 @@ pub fn render_file_pane(
         );
     }
 
+    // Compact Flatten + Extension Filter chip strip for primary Browse panes
+    if pane_id == PaneId::Primary
+        && view.list_mode == crate::search_index::ListMode::Browse
+        && !view.is_recycle_bin_mode()
+        && error_message.is_none()
+    {
+        let ext_chips = view.available_extension_chips(PaneId::Primary);
+        let has_dirs = view.all_entries.iter().any(|e| e.is_dir());
+        let show_strip = view.flatten_mode
+            || view.extension_filter.is_some()
+            || !view.search_query.trim().is_empty()
+            || ext_chips.len() >= 2;
+        if show_strip {
+            let mut strip = div()
+                .id("filter-flatten-strip")
+                .role(Role::Toolbar)
+                .aria_label("Flatten and extension filters")
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .h(px(30.0))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .gap(px(5.0))
+                .overflow_hidden()
+                .bg(theme.bg_surface_alt())
+                .border_b_1()
+                .border_color(theme.border_subtle())
+                .child(with_tooltip(
+                    fluent_chip(
+                        "chip-toggle-flatten".into(),
+                        if view.flatten_truncated {
+                            "Flatten (25k cap)"
+                        } else if view.flatten_mode {
+                            "Flattened"
+                        } else {
+                            "Flatten"
+                        },
+                        view.flatten_mode,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                            cx.stop_propagation();
+                            explorer.toggle_flatten_mode(cx);
+                        }))),
+                    ),
+                    format!(
+                        "Flatten subfolder hierarchy ({})",
+                        view.config
+                            .keybindings
+                            .effective_label("toggle-flatten")
+                            .as_deref()
+                            .unwrap_or("unbound")
+                    ),
+                    None,
+                    theme,
+                ));
+
+            if ext_chips.len() >= 2 || view.extension_filter.is_some() {
+                strip = strip.child(fluent_chip(
+                    "chip-ext-all".into(),
+                    "All",
+                    view.extension_filter.is_none(),
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        cx.stop_propagation();
+                        explorer.set_extension_filter(None, cx);
+                    }))),
+                ));
+
+                if has_dirs || view.extension_filter.as_deref() == Some("__dir__") {
+                    let dirs_active = view.extension_filter.as_deref() == Some("__dir__");
+                    strip = strip.child(fluent_chip(
+                        "chip-ext-dirs".into(),
+                        "Folders",
+                        dirs_active,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                            cx.stop_propagation();
+                            let next = if explorer.extension_filter.as_deref() == Some("__dir__") {
+                                None
+                            } else {
+                                Some("__dir__".to_string())
+                            };
+                            explorer.set_extension_filter(next, cx);
+                        }))),
+                    ));
+                }
+
+                for (ext, ext_count) in ext_chips {
+                    let active = view.extension_filter.as_deref() == Some(ext.as_str());
+                    let ext_click = ext.clone();
+                    strip = strip.child(fluent_chip(
+                        format!("chip-ext-{ext}").into(),
+                        &format!(".{ext} · {ext_count}"),
+                        active,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                            cx.stop_propagation();
+                            let next = if explorer.extension_filter.as_deref()
+                                == Some(ext_click.as_str())
+                            {
+                                None
+                            } else {
+                                Some(ext_click.clone())
+                            };
+                            explorer.set_extension_filter(next, cx);
+                        }))),
+                    ));
+                }
+            }
+
+            pane = pane.child(strip);
+        }
+    }
+
     // Details column header row
     if pane_view_mode != ViewMode::Grid && error_message.is_none() {
         let mut header_row = div()
@@ -1132,6 +1252,7 @@ pub fn render_file_pane(
                 let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                 let git_status = view.entry_git_status(pane_id, &entry.path);
                 let tags = view.tags_for_entry(&entry.path);
+                let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
                 let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                 els.push(
                     render_details_row(
@@ -1148,6 +1269,7 @@ pub fn render_file_pane(
                         native_icon,
                         git_status,
                         tags,
+                        flattened_rel_dir,
                         size_label,
                         &layout_cols,
                         view.theme,
@@ -1272,6 +1394,7 @@ pub fn render_file_pane(
                         let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                         let git_status = view.entry_git_status(pane_id, &entry.path);
                         let tags = view.tags_for_entry(&entry.path);
+                        let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
                         let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                         els.push(
                             render_details_row(
@@ -1288,6 +1411,7 @@ pub fn render_file_pane(
                                 native_icon,
                                 git_status,
                                 tags,
+                                flattened_rel_dir,
                                 size_label,
                                 &layout_cols,
                                 view.theme,
@@ -1690,6 +1814,7 @@ fn render_details_row(
     native_icon: Option<Arc<RenderImage>>,
     git_status: Option<GitFileStatus>,
     tags: &[FileTag],
+    flattened_rel_dir: Option<String>,
     size_label: String,
     layout_cols: &[LayoutColumn],
     theme: OnyxTheme,
@@ -1940,6 +2065,23 @@ fn render_details_row(
     name_row = name_row
         .child(entry_glyph(entry, native_icon, px(22.0), theme))
         .child(name_content);
+
+    if let Some(rel_dir) = flattened_rel_dir {
+        name_row = name_row.child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(170.0))
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(RADIUS_SM)
+                .bg(theme.bg_badge())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(FONT_XS)
+                .text_color(theme.text_muted())
+                .child(rel_dir),
+        );
+    }
 
     if !tags.is_empty() {
         name_row = name_row.child(file_tag_dots_el(tags, theme));

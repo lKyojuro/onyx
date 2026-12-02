@@ -5066,6 +5066,7 @@ dependencies = [
  "flate2",
  "onyx-core",
  "onyx-windows",
+ "regex",
  "sevenz-rust2",
  "tar",
  "tempfile",

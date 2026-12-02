@@ -3,6 +3,7 @@ use onyx_core::{
     infer_type_label, sort::compare_entries, sort_entries, to_extended_length_path,
 };
 use rayon::slice::ParallelSliceMut;
+use std::collections::VecDeque;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,10 @@ use tracing::warn;
 
 const PARALLEL_SORT_THRESHOLD: usize = 2048;
 const DEFAULT_BATCH_SIZE: usize = 256;
+/// Default maximum subfolder traversal depth for [`FsEngine::enumerate_dir_flattened`].
+pub const DEFAULT_FLATTEN_MAX_DEPTH: usize = 8;
+/// Default entry cap for [`FsEngine::enumerate_dir_flattened`].
+pub const DEFAULT_FLATTEN_MAX_ENTRIES: usize = 25_000;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -110,6 +115,136 @@ impl FsEngine {
             message: format!("batched enumeration worker join error: {err}"),
         })?
     }
+
+    /// Walks subdirectories under `root` up to `max_depth` and `max_entries`,
+    /// skipping symlinks/reparse points to prevent cycles.
+    ///
+    /// Returns `(entries, truncated)` where `truncated` is `true` when `max_entries` was reached.
+    pub async fn enumerate_dir_flattened(
+        root: PathBuf,
+        show_hidden: bool,
+        show_system: bool,
+        max_depth: usize,
+        max_entries: usize,
+        cancel: CancellationToken,
+    ) -> OnyxResult<(Vec<FileEntry>, bool)> {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+
+        tokio::task::spawn_blocking(move || {
+            enumerate_dir_flattened_blocking(
+                &root,
+                show_hidden,
+                show_system,
+                max_depth,
+                max_entries,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(|err| OnyxError::OperationFailed {
+            message: format!("flattened enumeration worker join error: {err}"),
+        })?
+    }
+}
+
+fn enumerate_dir_flattened_blocking(
+    root: &Path,
+    show_hidden: bool,
+    show_system: bool,
+    max_depth: usize,
+    max_entries: usize,
+    cancel: &CancellationToken,
+) -> OnyxResult<(Vec<FileEntry>, bool)> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+
+    let options = EnumerationOptions {
+        show_hidden,
+        show_system,
+        ..EnumerationOptions::default()
+    };
+
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    while let Some((dir_path, depth)) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+
+        let extended_dir = to_extended_length_path(&dir_path);
+        let read_dir = match fs::read_dir(&extended_dir) {
+            Ok(rd) => rd,
+            Err(err) if depth == 0 => return Err(map_dir_error(err, &dir_path)),
+            Err(err) => {
+                warn!(
+                    path = %dir_path.display(),
+                    error = %err,
+                    "Skipping unreadable subdirectory during flattened enumeration"
+                );
+                continue;
+            }
+        };
+
+        for entry_res in read_dir {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+
+            let dir_entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    warn!(
+                        path = %dir_path.display(),
+                        error = %err,
+                        "Skipping unreadable directory entry"
+                    );
+                    continue;
+                }
+            };
+
+            let Some(file_entry) = build_file_entry(&dir_path, &dir_entry, options) else {
+                continue;
+            };
+
+            let should_descend = depth < max_depth
+                && file_entry.kind == FileKind::Directory
+                && !file_entry.is_symlink
+                && !file_entry.attributes.reparse_point;
+
+            if entries.len() >= max_entries {
+                truncated = true;
+                break;
+            }
+
+            if should_descend {
+                queue.push_back((file_entry.path.clone(), depth + 1));
+            }
+            entries.push(file_entry);
+
+            if entries.len() >= max_entries {
+                truncated = true;
+                break;
+            }
+        }
+
+        if truncated {
+            break;
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+
+    sort_entries_smart(&mut entries, options.sort);
+    Ok((entries, truncated))
 }
 
 fn enumerate_dir_blocking(
@@ -589,5 +724,75 @@ mod tests {
         assert_eq!(with_hidden.len(), 2);
         let secret_entry = with_hidden.iter().find(|e| e.name == "secret.txt").unwrap();
         assert!(secret_entry.attributes.hidden);
+    }
+
+    #[tokio::test]
+    async fn flattened_enumeration_collects_nested_respects_caps_and_cancel() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("alpha/nested")).unwrap();
+        fs::create_dir_all(tmp.path().join("beta")).unwrap();
+        fs::write(tmp.path().join("root.rs"), b"fn main() {}").unwrap();
+        fs::write(tmp.path().join("alpha/lib.rs"), b"").unwrap();
+        fs::write(tmp.path().join("alpha/nested/deep.txt"), b"hello").unwrap();
+        fs::write(tmp.path().join("beta/other.md"), b"doc").unwrap();
+
+        let (all, truncated) = FsEngine::enumerate_dir_flattened(
+            tmp.path().to_path_buf(),
+            false,
+            false,
+            8,
+            100,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!truncated);
+        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"alpha"));
+        assert!(names.contains(&"nested"));
+        assert!(names.contains(&"root.rs"));
+        assert!(names.contains(&"lib.rs"));
+        assert!(names.contains(&"deep.txt"));
+        assert!(names.contains(&"other.md"));
+
+        let (shallow, _) = FsEngine::enumerate_dir_flattened(
+            tmp.path().to_path_buf(),
+            false,
+            false,
+            1,
+            100,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!shallow.iter().any(|e| e.name == "deep.txt"));
+        assert!(shallow.iter().any(|e| e.name == "lib.rs"));
+
+        let (capped, was_truncated) = FsEngine::enumerate_dir_flattened(
+            tmp.path().to_path_buf(),
+            false,
+            false,
+            8,
+            3,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(was_truncated);
+        assert_eq!(capped.len(), 3);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = FsEngine::enumerate_dir_flattened(
+            tmp.path().to_path_buf(),
+            false,
+            false,
+            8,
+            100,
+            cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OnyxError::Cancelled));
     }
 }

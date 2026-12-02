@@ -1,3 +1,4 @@
+use crate::keybindings::KeyBindingsConfig;
 use onyx_core::{FavoriteItem, GridSize, GroupByMode, SortSpec, ThemeMode, ViewMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,6 +71,9 @@ pub struct AppConfig {
     /// Automatically start Onyx in background tray mode when signing in to Windows.
     #[serde(default)]
     pub launch_at_startup: bool,
+    /// Customizable keyboard shortcuts and multi-key chord overrides.
+    #[serde(default)]
+    pub keybindings: KeyBindingsConfig,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -100,6 +104,7 @@ impl Default for AppConfig {
             indexed_search: false,
             keep_running_in_background: false,
             launch_at_startup: false,
+            keybindings: KeyBindingsConfig::default(),
             recent_locations: Vec::new(),
         }
     }

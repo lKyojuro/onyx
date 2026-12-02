@@ -121,6 +121,42 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Navigation",
     },
     PaletteCommand {
+        id: "go-home",
+        title: "Go to Home Folder",
+        shortcut: "G H",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "go-downloads",
+        title: "Go to Downloads",
+        shortcut: "G D",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "go-desktop",
+        title: "Go to Desktop",
+        shortcut: "G K",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "go-documents",
+        title: "Go to Documents",
+        shortcut: "G O",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "go-top",
+        title: "Jump to First Item",
+        shortcut: "G G",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "go-bottom",
+        title: "Jump to Last Item",
+        shortcut: "Shift+G",
+        category: "Navigation",
+    },
+    PaletteCommand {
         id: "favorite",
         title: "Pin or Unpin Favorite",
         shortcut: "",
@@ -196,6 +232,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         id: "folder-sizes",
         title: "Cycle Folder Sizes Mode (Auto / On Demand / Off)",
         shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "toggle-flatten",
+        title: "Toggle Flattened Subfolder View",
+        shortcut: "Ctrl+Shift+F",
         category: "View",
     },
     PaletteCommand {
@@ -566,6 +608,7 @@ fn empty_row(text: &str, theme: OnyxTheme) -> impl IntoElement {
 /// One command row: category, title and shortcut.
 fn render_command_row(
     command: &PaletteCommand,
+    shortcut_override: Option<String>,
     position: usize,
     size: usize,
     is_selected: bool,
@@ -574,7 +617,7 @@ fn render_command_row(
 ) -> impl IntoElement {
     let id = command.id;
     let title = command.title;
-    let shortcut = command.shortcut;
+    let shortcut = shortcut_override.unwrap_or_else(|| command.shortcut.to_string());
     let category = command.category;
 
     div()
@@ -582,7 +625,7 @@ fn render_command_row(
         .role(Role::Button)
         .aria_label(title.to_string())
         .aria_description(format!("{category} command"))
-        .aria_keyshortcuts(shortcut.to_string())
+        .aria_keyshortcuts(shortcut.clone())
         .aria_selected(is_selected)
         .aria_position_in_set(position + 1)
         .aria_size_of_set(size.max(1))
@@ -814,8 +857,10 @@ pub fn render_command_palette(
                 list = list.child(empty_row("No matching commands", theme));
             }
             for (position, command) in matches.iter().enumerate() {
+                let shortcut_override = view.config.keybindings.effective_label(command.id);
                 list = list.child(render_command_row(
                     command,
+                    shortcut_override,
                     position,
                     count,
                     position == selected,

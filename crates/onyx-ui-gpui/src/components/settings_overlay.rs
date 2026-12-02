@@ -833,6 +833,140 @@ pub fn render_settings_overlay(
         body = body.child(list);
     }
 
+    body = body.child(section("KEYBOARD SHORTCUTS", theme));
+    let shortcut_items: &[(&str, &str, &str)] = &[
+        (
+            "toggle-flatten",
+            "Flattened subfolder view",
+            "Flatten subdirectories into one searchable list",
+        ),
+        (
+            "batch-rename",
+            "Batch rename",
+            "Open multi-file batch rename modal",
+        ),
+        ("dual", "Dual pane split", "Toggle side-by-side file panes"),
+        (
+            "sidebar",
+            "Toggle sidebar",
+            "Show or hide the navigation sidebar",
+        ),
+        (
+            "preview",
+            "Toggle preview pane",
+            "Show or hide the inspector panel",
+        ),
+        (
+            "go-home",
+            "Go Home",
+            "2-key chord or shortcut to Home folder",
+        ),
+        (
+            "go-downloads",
+            "Go Downloads",
+            "2-key chord or shortcut to Downloads",
+        ),
+        (
+            "go-desktop",
+            "Go Desktop",
+            "2-key chord or shortcut to Desktop",
+        ),
+        (
+            "go-documents",
+            "Go Documents",
+            "2-key chord or shortcut to Documents",
+        ),
+        (
+            "go-top",
+            "Jump to top",
+            "Select the first entry in the active pane",
+        ),
+        (
+            "go-bottom",
+            "Jump to bottom",
+            "Select the last entry in the active pane",
+        ),
+    ];
+
+    for (cmd_id, label, desc) in shortcut_items {
+        let cmd_id_str = (*cmd_id).to_string();
+        let is_capturing = view.capturing_hotkey_for.as_deref() == Some(*cmd_id);
+        let has_override = view.config.keybindings.overrides.contains_key(*cmd_id);
+        let key_label = if is_capturing {
+            "Press key… (Esc cancel)".to_string()
+        } else {
+            view.config
+                .keybindings
+                .effective_label(cmd_id)
+                .unwrap_or_else(|| "Unbound".to_string())
+        };
+        let rebind_focus = ring.slot();
+        let cmd_for_capture = cmd_id_str.clone();
+        let mut row_controls: Vec<AnyElement> = vec![
+            fluent_chip(
+                format!("settings-hotkey-{cmd_id}").into(),
+                &key_label,
+                is_capturing,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.start_hotkey_capture(cmd_for_capture.clone(), cx);
+                }))),
+            )
+            .aria_label(format!("Rebind {label} shortcut"))
+            .track_focus(&rebind_focus)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+            .into_any_element(),
+        ];
+        if has_override {
+            let cmd_for_reset = cmd_id_str;
+            row_controls.push(
+                fluent_chip(
+                    format!("settings-hotkey-reset-{cmd_id}").into(),
+                    "Reset",
+                    false,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                        explorer.reset_single_hotkey(&cmd_for_reset, cx);
+                    }))),
+                )
+                .into_any_element(),
+            );
+        }
+        body = body.child(settings_row(label, desc, theme, row_controls));
+    }
+
+    if !view.config.keybindings.overrides.is_empty() {
+        let reset_all_focus = ring.slot();
+        body = body.child(settings_row(
+            "Reset custom shortcuts",
+            "Restore all keyboard shortcuts and chord sequences to defaults.",
+            theme,
+            vec![
+                fluent_action_button(
+                    ActionButtonProps {
+                        id: "settings-hotkey-reset-all".into(),
+                        glyph: None,
+                        trailing_glyph: None,
+                        label: Some("Reset Defaults"),
+                        active: false,
+                        primary: false,
+                        danger: true,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(96.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| explorer.reset_all_hotkeys(cx)),
+                )
+                .track_focus(&reset_all_focus)
+                .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                .into_any_element(),
+            ],
+        ));
+    }
+
     let header = div()
         .flex()
         .flex_row()

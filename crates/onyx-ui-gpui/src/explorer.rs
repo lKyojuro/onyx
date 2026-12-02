@@ -51,20 +51,21 @@ use onyx_cache::{
     RgbaImageData, SidebarIconStore, dir_mtime_secs,
 };
 use onyx_config::{
-    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderSizeMode, FolderViewOverride,
-    PreviewSide, SessionState, normalize_folder_key,
+    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderSizeMode, FolderViewOverride, KeyChord,
+    KeyMatch, PreviewSide, SessionState, is_modifier_key_name, normalize_folder_key,
 };
 use onyx_core::{
     DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
-    GroupByMode, KnownFolder, NavHistory, OnyxError, OnyxResult, SortColumn, SortDirection,
-    SortSpec, TabManager, TabState, ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode,
-    expand_env_vars, format_bytes, fuzzy_match, group_entries, natural_cmp, normalize_display_path,
-    parent_row_index, sort_entries, split_autocomplete_prefix,
+    GroupByMode, KnownFolder, KnownFolderKind, NavHistory, OnyxError, OnyxResult, SortColumn,
+    SortDirection, SortSpec, TabManager, TabState, ThemeMode, TreeRow, TreeState, TreeToggleAction,
+    ViewMode, expand_env_vars, format_bytes, fuzzy_match, group_entries, natural_cmp,
+    normalize_display_path, parent_row_index, sort_entries, split_autocomplete_prefix,
 };
 use onyx_fs::{
-    DEFAULT_MAX_FOLDER_SIZE_ENTRIES, DirectoryWatcher, EnumerationOptions, FolderSizeResult,
-    FolderSizeScanOutput, FsEngine, GitDirStatus, GitFileStatus, WatchEvent,
-    compute_folder_size_with_subtrees, query_git_dir_status,
+    DEFAULT_FLATTEN_MAX_DEPTH, DEFAULT_FLATTEN_MAX_ENTRIES, DEFAULT_MAX_FOLDER_SIZE_ENTRIES,
+    DirectoryWatcher, EnumerationOptions, FolderSizeResult, FolderSizeScanOutput, FsEngine,
+    GitDirStatus, GitFileStatus, WatchEvent, compute_folder_size_with_subtrees,
+    query_git_dir_status,
 };
 use onyx_operations::{
     BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
@@ -868,7 +869,6 @@ pub struct OnyxExplorer {
     pub(crate) group_by: GroupByMode,
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) show_hidden: bool,
-    pub(crate) calculate_folder_sizes: bool,
     pub(crate) folder_size_mode: FolderSizeMode,
     pub(crate) sort_spec: SortSpec,
     pub(crate) all_entries: Vec<FileEntry>,
@@ -912,6 +912,9 @@ pub struct OnyxExplorer {
     pub(crate) suggestion_index: Option<usize>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: String,
+    pub(crate) flatten_mode: bool,
+    pub(crate) flatten_truncated: bool,
+    pub(crate) extension_filter: Option<String>,
     pub(crate) indexed_search: bool,
     /// Which source feeds the primary pane's list.
     pub(crate) list_mode: ListMode,
@@ -984,6 +987,8 @@ pub struct OnyxExplorer {
     pub(crate) git_status: Option<GitDirStatus>,
     pub(crate) command_palette: Option<CommandPaletteState>,
     pub(crate) settings_open: bool,
+    pub(crate) pending_key_chord: Option<(KeyChord, Instant)>,
+    pub(crate) capturing_hotkey_for: Option<String>,
     pub(crate) batch_rename: Option<BatchRenameState>,
     pub(crate) archive: Option<ArchiveViewState>,
     pub(crate) network_connect_dialog: Option<NetworkConnectDialogState>,
@@ -1228,8 +1233,6 @@ impl OnyxExplorer {
             group_by: initial_group_by,
             collapsed_groups: HashSet::new(),
             show_hidden: initial_config.show_hidden,
-            calculate_folder_sizes: initial_config.effective_folder_size_mode()
-                != FolderSizeMode::Off,
             folder_size_mode: initial_config.effective_folder_size_mode(),
             sort_spec: initial_sort,
             all_entries: Vec::new(),
@@ -1272,6 +1275,9 @@ impl OnyxExplorer {
             suggestion_index: None,
             search_input,
             search_query: String::new(),
+            flatten_mode: false,
+            flatten_truncated: false,
+            extension_filter: None,
             indexed_search: false,
             list_mode: ListMode::Browse,
             search_run: SearchRun::default(),
@@ -1326,6 +1332,8 @@ impl OnyxExplorer {
             git_status: None,
             command_palette: None,
             settings_open: false,
+            pending_key_chord: None,
+            capturing_hotkey_for: None,
             batch_rename: None,
             archive: None,
             network_connect_dialog: None,
@@ -2447,6 +2455,7 @@ impl OnyxExplorer {
         if self.pane_view_mode(pane) == ViewMode::Grid
             || self.pane_group_by(pane) != GroupByMode::None
             || !self.search_query.trim().is_empty()
+            || (pane == PaneId::Primary && (self.flatten_mode || self.extension_filter.is_some()))
         {
             return false;
         }
@@ -3956,6 +3965,9 @@ impl OnyxExplorer {
             self.context_menu = None;
             self.reset_list_scroll(PaneId::Primary);
             self.cancel_all_tree_loads(PaneId::Primary);
+            self.flatten_mode = false;
+            self.flatten_truncated = false;
+            self.extension_filter = None;
         }
         if self
             .watched_path
@@ -4014,7 +4026,10 @@ impl OnyxExplorer {
             cx,
         );
 
-        if use_cache && let Some(mut cached) = self.directories.get(&path) {
+        if use_cache
+            && !self.flatten_mode
+            && let Some(mut cached) = self.directories.get(&path)
+        {
             sort_entries(&mut cached, self.sort_spec);
             if same_root {
                 self.tree_state.update_root_entries(cached.clone());
@@ -4048,18 +4063,39 @@ impl OnyxExplorer {
 
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let flatten_active = self.flatten_mode;
+        let show_hidden = self.show_hidden;
+        let show_system = self.config.show_system;
+        let (tx, rx) = tokio::sync::oneshot::channel::<OnyxResult<(Vec<FileEntry>, bool)>>();
         if let Some(server) = bare_server {
             runtime.spawn_blocking(move || {
-                let result = enumerate_server_shares(&server, false)
-                    .map(|shares| shares.into_iter().map(remote_share_to_entry).collect());
+                let result = enumerate_server_shares(&server, false).map(|shares| {
+                    (
+                        shares.into_iter().map(remote_share_to_entry).collect(),
+                        false,
+                    )
+                });
+                let _ = tx.send(result);
+            });
+        } else if flatten_active {
+            runtime.spawn(async move {
+                let result = FsEngine::enumerate_dir_flattened(
+                    path_for_task,
+                    show_hidden,
+                    show_system,
+                    DEFAULT_FLATTEN_MAX_DEPTH,
+                    DEFAULT_FLATTEN_MAX_ENTRIES,
+                    cancel,
+                )
+                .await;
                 let _ = tx.send(result);
             });
         } else {
             runtime.spawn(async move {
                 let result = FsEngine::new()
                     .enumerate_dir(path_for_task, generation, options, cancel)
-                    .await;
+                    .await
+                    .map(|entries| (entries, false));
                 let _ = tx.send(result);
             });
         }
@@ -4074,9 +4110,12 @@ impl OnyxExplorer {
                 }
                 explorer.is_loading = false;
                 match result {
-                    Ok(mut entries) => {
+                    Ok((mut entries, truncated)) => {
                         sort_entries(&mut entries, explorer.sort_spec);
-                        explorer.directories.put(path.clone(), entries.clone());
+                        explorer.flatten_truncated = truncated;
+                        if !flatten_active {
+                            explorer.directories.put(path.clone(), entries.clone());
+                        }
                         let kept_root = same_path(explorer.tree_state.root(), &path);
                         if kept_root {
                             explorer.tree_state.update_root_entries(entries.clone());
@@ -4085,8 +4124,16 @@ impl OnyxExplorer {
                         }
                         explorer.all_entries = entries;
                         explorer.error_message = None;
+                        if flatten_active {
+                            let total = explorer.all_entries.len();
+                            explorer.status_message = Some(if truncated {
+                                format!("Flattened: {total} items (limit reached)")
+                            } else {
+                                format!("Flattened: {total} items")
+                            });
+                        }
                         explorer.apply_filter_and_sort();
-                        if kept_root && !use_cache {
+                        if kept_root && !use_cache && !flatten_active {
                             explorer.refresh_expanded_tree_subtrees(PaneId::Primary, cx);
                         }
                         explorer.apply_pending_selection(cx);
@@ -4097,6 +4144,7 @@ impl OnyxExplorer {
                         explorer.update_preview(cx);
                     }
                     Err(err) => {
+                        explorer.flatten_truncated = false;
                         explorer.all_entries.clear();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
@@ -5024,11 +5072,14 @@ impl OnyxExplorer {
             return;
         }
         let needle = self.search_query.trim();
+        let flatten_root = self.flatten_mode.then(|| self.current_path());
         let primary_filtered = build_view_entries(
             &self.all_entries,
             self.sort_spec,
             needle,
             &self.folder_sizes,
+            self.extension_filter.as_deref(),
+            flatten_root,
         );
         if self.pane_tree_mode_active(PaneId::Primary) {
             self.tree_state.update_root_entries(primary_filtered);
@@ -5052,6 +5103,8 @@ impl OnyxExplorer {
             self.secondary.sort_spec,
             needle,
             &self.folder_sizes,
+            None,
+            None,
         );
         if self.pane_tree_mode_active(PaneId::Secondary) {
             self.secondary
@@ -6754,7 +6807,77 @@ impl OnyxExplorer {
             cx.notify();
         }
 
-        if pending.is_empty() || (self.folder_size_mode != FolderSizeMode::Auto && !force_scan) {
+        if pending.is_empty() {
+            return;
+        }
+
+        if self.folder_size_mode == FolderSizeMode::OnDemand && !force_scan {
+            let Some(store) = self.folder_size_store.clone() else {
+                return;
+            };
+            let cancel_tok = cancel;
+            let (tx, rx) = tokio::sync::oneshot::channel::<Vec<(PathBuf, CachedFolderSize)>>();
+            self.runtime.spawn(async move {
+                if cancel_tok.is_cancelled() {
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
+                let hits = tokio::task::spawn_blocking(move || {
+                    let mut found = Vec::new();
+                    for (dir_path, entry_modified) in pending {
+                        if cancel_tok.is_cancelled() {
+                            break;
+                        }
+                        let mtime = entry_modified.or_else(|| dir_mtime_secs(&dir_path));
+                        if let Some(cached) =
+                            mtime.and_then(|ts| store.get_if_fresh(&dir_path, ts).ok().flatten())
+                        {
+                            found.push((dir_path, cached));
+                        }
+                    }
+                    found
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx.send(hits);
+            });
+
+            cx.spawn(async move |this, cx| {
+                let Ok(hits) = rx.await else {
+                    return;
+                };
+                if hits.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |explorer, cx| {
+                    let pane_generation = match pane {
+                        PaneId::Primary => explorer.generation,
+                        PaneId::Secondary => explorer.secondary.generation,
+                    };
+                    if pane_generation != generation {
+                        return;
+                    }
+                    let all_entries = match pane {
+                        PaneId::Primary => &mut explorer.all_entries,
+                        PaneId::Secondary => &mut explorer.secondary.all_entries,
+                    };
+                    for (path, cached) in hits {
+                        for entry in all_entries.iter_mut() {
+                            if same_path(&entry.path, &path) {
+                                entry.size = cached.total_bytes;
+                            }
+                        }
+                        explorer.folder_sizes.put(&path, cached);
+                    }
+                    explorer.apply_filter_and_sort();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if self.folder_size_mode != FolderSizeMode::Auto && !force_scan {
             return;
         }
 
@@ -8022,6 +8145,15 @@ impl OnyxExplorer {
             (ContextMenuAction::Refresh, _) => {
                 self.refresh(cx);
             }
+            (ContextMenuAction::CalculateFolderSizes, target) => {
+                let target_pane = match target {
+                    ContextMenuTarget::Background { pane, .. } => pane,
+                    _ => self.active_pane,
+                };
+                self.queue_folder_sizes_for_pane(target_pane, true, cx);
+                self.status_message = Some("Calculating folder sizes...".to_string());
+                cx.notify();
+            }
             (ContextMenuAction::ShowMoreOptions, target) => {
                 let paths = match target {
                     ContextMenuTarget::Item { path, .. } => vec![path],
@@ -9032,11 +9164,25 @@ impl OnyxExplorer {
         match id {
             "settings" => self.open_settings(window, cx),
             "quit" => self.quit_app(cx),
-            "new-tab" => self.new_tab(cx),
-            "close-tab" => self.close_tab(None, cx),
+            "new-tab" => self.new_pane_tab(self.active_pane, cx),
+            "close-tab" => {
+                if self.dual_pane && self.active_pane == PaneId::Secondary {
+                    if let Some(tab) = self.secondary.tabs.active_tab() {
+                        self.close_pane_tab(PaneId::Secondary, tab.id, cx);
+                    }
+                } else {
+                    self.close_tab(None, cx);
+                }
+            }
             "move-tab-pane" => self.move_tab_to_other_pane(None, cx),
             "refresh" => self.refresh(cx),
             "up" => self.go_up(cx),
+            "go-home" => self.navigate_known_folder(KnownFolderKind::Home, cx),
+            "go-downloads" => self.navigate_known_folder(KnownFolderKind::Downloads, cx),
+            "go-desktop" => self.navigate_known_folder(KnownFolderKind::Desktop, cx),
+            "go-documents" => self.navigate_known_folder(KnownFolderKind::Documents, cx),
+            "go-top" => self.jump_selection_edge(false, cx),
+            "go-bottom" => self.jump_selection_edge(true, cx),
             "favorite" => self.toggle_favorite(cx),
             "quick-look" => self.toggle_quick_look(window, cx),
             "theme" => self.toggle_theme(window, cx),
@@ -9057,6 +9203,7 @@ impl OnyxExplorer {
                 };
                 self.set_folder_size_mode(next, cx);
             }
+            "toggle-flatten" => self.toggle_flatten_mode(cx),
             "calculate-folder-sizes" => self.calculate_folder_sizes_now(cx),
             "trim-memory" => {
                 self.trim_idle_memory(true, cx);
@@ -9436,9 +9583,66 @@ impl OnyxExplorer {
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
             self.settings_open = false;
+            self.capturing_hotkey_for = None;
             a11y::close_modal(self, ModalSurface::Settings, window, cx);
             cx.notify();
         }
+    }
+
+    pub fn start_hotkey_capture(&mut self, command_id: String, cx: &mut Context<Self>) {
+        self.capturing_hotkey_for = Some(command_id);
+        cx.notify();
+    }
+
+    pub fn reset_single_hotkey(&mut self, command_id: &str, cx: &mut Context<Self>) {
+        self.capturing_hotkey_for = None;
+        self.config.keybindings.clear_override(command_id);
+        self.persist_config();
+        self.status_message = Some(format!("Reset shortcut for {command_id}."));
+        cx.notify();
+    }
+
+    pub fn reset_all_hotkeys(&mut self, cx: &mut Context<Self>) {
+        self.capturing_hotkey_for = None;
+        self.config.keybindings.reset_all();
+        self.persist_config();
+        self.status_message = Some("Restored default keyboard shortcuts.".to_string());
+        cx.notify();
+    }
+
+    fn navigate_known_folder(&mut self, kind: KnownFolderKind, cx: &mut Context<Self>) {
+        let target = self
+            .known_folders
+            .iter()
+            .find(|kf| kf.kind == kind)
+            .map(|kf| kf.path.clone())
+            .or_else(|| match kind {
+                KnownFolderKind::Home => dirs::home_dir(),
+                KnownFolderKind::Downloads => dirs::download_dir(),
+                KnownFolderKind::Desktop => dirs::desktop_dir(),
+                KnownFolderKind::Documents => dirs::document_dir(),
+                KnownFolderKind::Pictures => dirs::picture_dir(),
+                KnownFolderKind::Music => dirs::audio_dir(),
+                KnownFolderKind::Videos => dirs::video_dir(),
+            });
+        if let Some(path) = target {
+            self.navigate_pane(self.active_pane, path, cx);
+        }
+    }
+
+    fn jump_selection_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        let pane = self.active_pane;
+        let count = self.pane_entries(pane).len();
+        if count == 0 {
+            return;
+        }
+        let idx = if to_bottom { count - 1 } else { 0 };
+        self.set_single_selection(pane, idx);
+        if self.pane_view_mode(pane) != ViewMode::Grid {
+            self.reveal_list_row(pane, idx, cx);
+        }
+        self.update_preview(cx);
+        cx.notify();
     }
 
     pub fn open_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9568,6 +9772,34 @@ impl OnyxExplorer {
             state.preview = preview_batch_rename(&state.sources, &state.rule);
             cx.notify();
         }
+    }
+
+    pub fn toggle_batch_rename_regex(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.batch_rename.as_mut() {
+            state.rule.use_regex = !state.rule.use_regex;
+            state.preview = preview_batch_rename(&state.sources, &state.rule);
+            cx.notify();
+        }
+    }
+
+    pub fn insert_batch_rename_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.batch_rename.as_mut() else {
+            return;
+        };
+        let mut next = state.rule.suffix.clone();
+        next.push_str(token);
+        state.rule.suffix = next.clone();
+        state.preview = preview_batch_rename(&state.sources, &state.rule);
+        let suffix_input = state.suffix_input.clone();
+        suffix_input.update(cx, |input, cx| {
+            input.set_value(next, window, cx);
+        });
+        cx.notify();
     }
 
     pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10213,7 +10445,6 @@ impl OnyxExplorer {
             return;
         }
         self.folder_size_mode = mode;
-        self.calculate_folder_sizes = mode != FolderSizeMode::Off;
         self.config.set_folder_size_mode(mode);
         self.persist_config();
         match mode {
@@ -10235,6 +10466,94 @@ impl OnyxExplorer {
         self.queue_folder_sizes_for_pane(self.active_pane, true, cx);
         self.status_message = Some("Calculating folder sizes...".to_string());
         cx.notify();
+    }
+
+    pub fn toggle_flatten_mode(&mut self, cx: &mut Context<Self>) {
+        if self.list_mode != ListMode::Browse || self.is_recycle_bin_mode() {
+            self.list_mode = ListMode::Browse;
+        }
+        self.flatten_mode = !self.flatten_mode;
+        self.flatten_truncated = false;
+        self.status_message = Some(if self.flatten_mode {
+            "Flattening subfolders...".to_string()
+        } else {
+            "Flattened view off".to_string()
+        });
+        let path = self.current_path().to_path_buf();
+        self.load_directory(path, false, !self.flatten_mode, cx);
+    }
+
+    pub fn set_extension_filter(&mut self, ext: Option<String>, cx: &mut Context<Self>) {
+        let normalized = ext.and_then(|raw| {
+            let trimmed = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        if self.extension_filter == normalized {
+            return;
+        }
+        self.extension_filter = normalized;
+        self.apply_filter_and_sort_preserving_selection();
+        cx.notify();
+    }
+
+    #[must_use]
+    pub(crate) fn available_extension_chips(&self, pane: PaneId) -> Vec<(String, usize)> {
+        let source = match pane {
+            PaneId::Primary => &self.all_entries,
+            PaneId::Secondary => &self.secondary.all_entries,
+        };
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for entry in source {
+            if entry.is_dir() {
+                continue;
+            }
+            if let Some(ext) = entry.extension.as_deref().map(str::trim)
+                && !ext.is_empty()
+            {
+                *counts.entry(ext.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(8);
+        ranked
+    }
+
+    #[must_use]
+    pub(crate) fn entry_flattened_rel_dir(
+        &self,
+        pane: PaneId,
+        entry: &FileEntry,
+    ) -> Option<String> {
+        if pane != PaneId::Primary || !self.flatten_mode {
+            return None;
+        }
+        let root = self.current_path();
+        let parent = entry.path.parent()?;
+        if same_path(parent, root) {
+            return None;
+        }
+        if let Ok(rel) = parent.strip_prefix(root) {
+            let display = rel.to_string_lossy().into_owned();
+            if !display.is_empty() {
+                return Some(display);
+            }
+        }
+        let root_norm = normalize_display_path(root);
+        let parent_norm = normalize_display_path(parent);
+        if parent_norm.len() > root_norm.len()
+            && parent_norm[..root_norm.len()].eq_ignore_ascii_case(&root_norm)
+        {
+            let trimmed = parent_norm[root_norm.len()..].trim_start_matches(['\\', '/']);
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
     }
 
     pub fn trim_idle_memory(&mut self, aggressive: bool, cx: &mut Context<Self>) {
@@ -10546,6 +10865,28 @@ impl OnyxExplorer {
         }
 
         if self.settings_open {
+            if let Some(cmd_id) = self.capturing_hotkey_for.clone() {
+                if key == "escape" {
+                    self.capturing_hotkey_for = None;
+                    self.status_message = Some("Shortcut capture cancelled.".to_string());
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if !is_modifier_key_name(key) {
+                    let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
+                    let spec = chord.to_spec();
+                    if self.config.keybindings.set_override(cmd_id, &spec) {
+                        self.persist_config();
+                        self.status_message =
+                            Some(format!("Shortcut set to {}", chord.display_label()));
+                    }
+                    self.capturing_hotkey_for = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
             if key == "escape" || (mods.control && key == ",") {
                 self.close_settings(window, cx);
                 cx.stop_propagation();
@@ -10620,55 +10961,58 @@ impl OnyxExplorer {
             self.end_column_reorder(cx);
         }
 
+        if let Some((_, ts)) = self.pending_key_chord
+            && ts.elapsed() > Duration::from_millis(1500)
+        {
+            self.pending_key_chord = None;
+        }
+
+        let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
+        if !is_modifier_key_name(key) && (chord.ctrl || chord.alt || chord.is_function_key()) {
+            let pending_first = self.pending_key_chord.as_ref().map(|(c, _)| c).cloned();
+            let resolved = match self
+                .config
+                .keybindings
+                .resolve(pending_first.as_ref(), &chord)
+            {
+                KeyMatch::NoMatch if pending_first.is_some() => {
+                    self.pending_key_chord = None;
+                    self.config.keybindings.resolve(None, &chord)
+                }
+                other => other,
+            };
+            match resolved {
+                KeyMatch::Matched(cmd_id) => {
+                    self.pending_key_chord = None;
+                    self.run_palette_command(&cmd_id, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                KeyMatch::PrefixPending => {
+                    let label = chord.display_label();
+                    self.pending_key_chord = Some((chord, Instant::now()));
+                    self.status_message = Some(format!("Chord: {label} …"));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                KeyMatch::NoMatch => {}
+            }
+        }
+
         if mods.control && key == "l" {
             self.begin_address_edit(window, cx);
             cx.stop_propagation();
             return;
         }
-        if mods.control && key == "f" {
+        if mods.control && key == "f" && !mods.shift {
             self.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
             cx.stop_propagation();
             return;
         }
-        if mods.control && key == "t" {
-            self.new_pane_tab(self.active_pane, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && key == "w" {
-            if self.dual_pane && self.active_pane == PaneId::Secondary {
-                if let Some(tab) = self.secondary.tabs.active_tab() {
-                    self.close_pane_tab(PaneId::Secondary, tab.id, cx);
-                }
-            } else {
-                self.close_tab(None, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && key == "b" {
-            self.toggle_sidebar(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.alt && key == "p" {
-            self.toggle_preview_pane(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && key == "`" {
-            self.open_terminal(cx);
-            cx.stop_propagation();
-            return;
-        }
         if mods.alt && key == "enter" {
             self.show_properties(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key == "f5" {
-            self.refresh(cx);
             cx.stop_propagation();
             return;
         }
@@ -10748,6 +11092,40 @@ impl OnyxExplorer {
             return;
         }
 
+        if !(is_modifier_key_name(key) || chord.ctrl || chord.alt || chord.is_function_key()) {
+            let pending_first = self.pending_key_chord.as_ref().map(|(c, _)| c).cloned();
+            match self
+                .config
+                .keybindings
+                .resolve(pending_first.as_ref(), &chord)
+            {
+                KeyMatch::Matched(cmd_id) => {
+                    self.pending_key_chord = None;
+                    self.run_palette_command(&cmd_id, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                KeyMatch::PrefixPending => {
+                    let label = chord.display_label();
+                    self.pending_key_chord = Some((chord, Instant::now()));
+                    self.status_message = Some(format!("Chord: {label} …"));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                KeyMatch::NoMatch => {
+                    if self.pending_key_chord.take().is_some()
+                        && let KeyMatch::Matched(cmd_id) =
+                            self.config.keybindings.resolve(None, &chord)
+                    {
+                        self.run_palette_command(&cmd_id, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+        }
+
         if !mods.control && !mods.alt && (key == "space" || key == " ") {
             self.toggle_quick_look(window, cx);
             cx.stop_propagation();
@@ -10756,11 +11134,6 @@ impl OnyxExplorer {
 
         if key == "f2" {
             self.prompt_rename(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && mods.shift && key == "r" {
-            self.open_batch_rename(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -11665,17 +12038,42 @@ fn recycle_bin_row(item: &RecycleBinItem) -> FileEntry {
     }
 }
 
-/// Filters `all_entries` by `needle`, overlays cached folder sizes and sorts the
-/// result for one pane.
+/// Filters `all_entries` by optional `extension_filter` and `needle`, overlays
+/// cached folder sizes, and sorts the result for one pane.
 fn build_view_entries(
     all_entries: &[FileEntry],
     sort_spec: SortSpec,
     needle: &str,
     folder_sizes: &FolderSizeCache,
+    extension_filter: Option<&str>,
+    flatten_root: Option<&Path>,
 ) -> Vec<FileEntry> {
+    let ext_filter = extension_filter
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('.'))
+        .filter(|s| !s.is_empty());
+    let matches_ext = |entry: &FileEntry| -> bool {
+        let Some(ext) = ext_filter else {
+            return true;
+        };
+        if ext == "__dir__" {
+            entry.is_dir()
+        } else {
+            !entry.is_dir()
+                && entry
+                    .extension
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        }
+    };
+
     let query = needle.trim();
     if query.is_empty() {
-        let mut entries = all_entries.to_vec();
+        let mut entries: Vec<FileEntry> = all_entries
+            .iter()
+            .filter(|entry| matches_ext(entry))
+            .cloned()
+            .collect();
         for entry in &mut entries {
             if entry.is_dir()
                 && let Some(cached) = folder_sizes.get(&entry.path)
@@ -11687,19 +12085,44 @@ fn build_view_entries(
         return entries;
     }
 
-    // Inline fuzzy filter: matches filename or type label using `onyx_core::fuzzy_match`
-    // and ranks stronger hits (exact / prefix / CamelCase / word-boundary) first.
+    let query_slash = query.replace('\\', "/");
+    let flatten_root_norm = flatten_root.map(normalize_display_path);
+
+    // Inline fuzzy filter: matches filename, type label, or relative flattened path
+    // using `onyx_core::fuzzy_match`, ranking stronger hits first.
     let mut scored: Vec<(i64, FileEntry)> = all_entries
         .iter()
+        .filter(|entry| matches_ext(entry))
         .filter_map(|entry| {
             let name_score = fuzzy_match(query, &entry.name).map(|m| m.score);
             let type_score = fuzzy_match(query, &entry.type_label).map(|m| m.score - 20);
-            let best = match (name_score, type_score) {
-                (Some(a), Some(b)) => a.max(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return None,
-            };
+            let rel_score = flatten_root.and_then(|root| {
+                let rel_opt = entry
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        let root_norm = flatten_root_norm.as_deref()?;
+                        let p_norm = normalize_display_path(&entry.path);
+                        (p_norm.len() > root_norm.len()
+                            && p_norm[..root_norm.len()].eq_ignore_ascii_case(root_norm))
+                        .then(|| {
+                            p_norm[root_norm.len()..]
+                                .trim_start_matches(['\\', '/'])
+                                .to_string()
+                        })
+                    });
+                let rel = rel_opt?;
+                let rel_slash = rel.replace('\\', "/");
+                fuzzy_match(&query_slash, &rel_slash)
+                    .or_else(|| fuzzy_match(query, &rel))
+                    .map(|m| m.score - 5)
+            });
+            let best = [name_score, type_score, rel_score]
+                .into_iter()
+                .flatten()
+                .max()?;
             let mut cloned = entry.clone();
             if cloned.is_dir()
                 && let Some(cached) = folder_sizes.get(&cloned.path)
@@ -12207,14 +12630,15 @@ mod tests {
             test_entry("report.txt", FileKind::File, 128),
         ];
 
-        let filtered = build_view_entries(&all_entries, SortSpec::default(), "rep", &sizes);
+        let filtered =
+            build_view_entries(&all_entries, SortSpec::default(), "rep", &sizes, None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(
             filtered.first().map(|entry| entry.name.as_str()),
             Some("report.txt")
         );
 
-        let full = build_view_entries(&all_entries, SortSpec::default(), "", &sizes);
+        let full = build_view_entries(&all_entries, SortSpec::default(), "", &sizes, None, None);
         assert_eq!(full.len(), 2);
         assert_eq!(
             full.iter()
@@ -12228,6 +12652,53 @@ mod tests {
                 .map(|e| e.size),
             Some(128)
         );
+    }
+
+    #[test]
+    fn build_view_entries_filters_extensions_and_matches_flattened_relative_paths() {
+        let sizes = FolderSizeCache::default();
+        let root = PathBuf::from(r"C:\repo");
+        let mut rs_entry = test_entry("explorer.rs", FileKind::File, 256);
+        rs_entry.path = root.join(r"src\explorer.rs");
+        rs_entry.extension = Some("rs".to_string());
+        let mut md_entry = test_entry("README.md", FileKind::File, 64);
+        md_entry.path = root.join(r"docs\README.md");
+        md_entry.extension = Some("md".to_string());
+        let dir_entry = test_entry("src", FileKind::Directory, 0);
+
+        let all = vec![rs_entry, md_entry, dir_entry];
+        let ext_only = build_view_entries(
+            &all,
+            SortSpec::default(),
+            "",
+            &sizes,
+            Some("RS"),
+            Some(&root),
+        );
+        assert_eq!(ext_only.len(), 1);
+        assert_eq!(ext_only[0].name, "explorer.rs");
+
+        let dirs_only = build_view_entries(
+            &all,
+            SortSpec::default(),
+            "",
+            &sizes,
+            Some("__dir__"),
+            Some(&root),
+        );
+        assert_eq!(dirs_only.len(), 1);
+        assert_eq!(dirs_only[0].kind, FileKind::Directory);
+
+        let rel_hit = build_view_entries(
+            &all,
+            SortSpec::default(),
+            "src/exp",
+            &sizes,
+            None,
+            Some(&root),
+        );
+        assert_eq!(rel_hit.len(), 1);
+        assert_eq!(rel_hit[0].name, "explorer.rs");
     }
 
     #[test]

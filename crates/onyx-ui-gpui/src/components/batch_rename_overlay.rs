@@ -223,7 +223,60 @@ pub fn render_batch_rename_overlay(
             Some(Box::new(cx.listener(|explorer, _, _, cx| {
                 explorer.toggle_batch_rename_case_sensitive(cx);
             }))),
+        ))
+        .child(fluent_chip(
+            "batch-use-regex".into(),
+            "Regex",
+            state.rule.use_regex,
+            true,
+            theme,
+            Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_batch_rename_regex(cx);
+            }))),
         ));
+
+    let tokens_bar = [
+        ("{date}", "Today's date (YYYY-MM-DD)"),
+        ("{mtime}", "File modified date (YYYY-MM-DD)"),
+        ("{seq:03}", "Zero-padded 3-digit counter"),
+        ("{uuid}", "Deterministic 8-char item ID"),
+        ("{parent}", "Parent folder name"),
+        ("{name}", "Original item name"),
+    ]
+    .into_iter()
+    .fold(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(FONT_XS)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_muted())
+                    .child("Tokens:"),
+            ),
+        |bar, (tok, tip)| {
+            bar.child(with_tooltip(
+                fluent_chip(
+                    format!("batch-tok-{tok}").into(),
+                    tok,
+                    false,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(move |explorer, _, window, cx| {
+                        explorer.insert_batch_rename_token(tok, window, cx);
+                    }))),
+                ),
+                tip,
+                None,
+                theme,
+            ))
+        },
+    );
 
     let mut preview_list = div()
         .id("batch-rename-preview-list")
@@ -348,6 +401,7 @@ pub fn render_batch_rename_overlay(
                 .child(labeled_input("Suffix", &state.suffix_input, theme)),
         )
         .child(controls_bar)
+        .child(tokens_bar)
         .child(preview_list);
 
     let summary_text = if has_errors {

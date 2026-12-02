@@ -50,8 +50,9 @@ enum IndexerCommand {
 pub struct IncrementalIndexer {
     index: Arc<Mutex<SearchIndex>>,
     excluded_dirs: Vec<PathBuf>,
-    watcher: Mutex<Option<RecommendedWatcher>>,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    notify_watched: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     usn_active: Arc<AtomicBool>,
     backend_callback: Arc<Mutex<Option<BackendCallback>>>,
     cmd_tx: Mutex<Option<std_mpsc::Sender<IndexerCommand>>>,
@@ -121,10 +122,14 @@ impl IncrementalIndexer {
         })?;
 
         let watched_roots = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let notify_watched = Arc::new(Mutex::new(HashMap::<PathBuf, PathBuf>::new()));
+        let watcher = Arc::new(Mutex::new(Some(watcher)));
         let usn_active = Arc::new(AtomicBool::new(false));
         let backend_callback: Arc<Mutex<Option<BackendCallback>>> = Arc::new(Mutex::new(None));
         let worker_index = Arc::clone(&index);
         let worker_roots = Arc::clone(&watched_roots);
+        let worker_watcher = Arc::clone(&watcher);
+        let worker_notify_watched = Arc::clone(&notify_watched);
         let worker_usn_active = Arc::clone(&usn_active);
         let worker_backend_cb = Arc::clone(&backend_callback);
         let worker_excluded = excluded_dirs.clone();
@@ -137,6 +142,8 @@ impl IncrementalIndexer {
                     cmd_rx,
                     worker_index,
                     worker_roots,
+                    worker_watcher,
+                    worker_notify_watched,
                     worker_usn_active,
                     worker_backend_cb,
                     worker_excluded,
@@ -151,8 +158,9 @@ impl IncrementalIndexer {
         Ok(Self {
             index,
             excluded_dirs,
-            watcher: Mutex::new(Some(watcher)),
+            watcher,
             watched_roots,
+            notify_watched,
             usn_active,
             backend_callback,
             cmd_tx: Mutex::new(Some(cmd_tx)),
@@ -205,8 +213,12 @@ impl IncrementalIndexer {
         }
 
         let mut roots_guard = lock_unpoisoned(&self.watched_roots);
-        roots_guard.insert(canonical_key);
+        roots_guard.insert(canonical_key.clone());
         drop(roots_guard);
+
+        let mut notify_guard = lock_unpoisoned(&self.notify_watched);
+        notify_guard.insert(canonical_key, root);
+        drop(notify_guard);
 
         let tx_guard = lock_unpoisoned(&self.cmd_tx);
         if let Some(tx) = tx_guard.as_ref() {
@@ -226,12 +238,19 @@ impl IncrementalIndexer {
             return;
         }
 
-        {
+        let unwatch_target = {
+            let mut notify_guard = lock_unpoisoned(&self.notify_watched);
+            notify_guard
+                .remove(&canonical_key)
+                .or_else(|| notify_guard.remove(root))
+        };
+
+        if let Some(target) = unwatch_target {
             let mut watcher_guard = lock_unpoisoned(&self.watcher);
             if let Some(watcher) = watcher_guard.as_mut()
-                && let Err(err) = watcher.unwatch(root)
+                && let Err(err) = watcher.unwatch(&target)
             {
-                tracing::debug!(root = %root.display(), error = %err, "unwatch_root ignored error");
+                tracing::debug!(root = %target.display(), error = %err, "unwatch_root ignored error");
             }
         }
 
@@ -291,15 +310,19 @@ impl IncrementalIndexer {
     fn shutdown_inner(&mut self) {
         self.cancel.cancel();
 
-        // Unwatch all roots and drop the OS watcher first so no new notify events are queued.
-        let roots: Vec<PathBuf> = {
+        // Unwatch all active notify roots and drop the OS watcher first so no new events queue.
+        {
             let mut guard = lock_unpoisoned(&self.watched_roots);
-            guard.drain().collect()
+            guard.clear();
+        }
+        let notify_targets: Vec<PathBuf> = {
+            let mut guard = lock_unpoisoned(&self.notify_watched);
+            guard.drain().map(|(_, path)| path).collect()
         };
         {
             let mut watcher_guard = lock_unpoisoned(&self.watcher);
             if let Some(mut watcher) = watcher_guard.take() {
-                for root in roots {
+                for root in notify_targets {
                     let _ = watcher.unwatch(&root);
                 }
             }
@@ -369,11 +392,59 @@ fn set_usn_active_and_notify(
     }
 }
 
+fn sync_notify_watcher(
+    watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
+    notify_watched: &Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    watched_roots: &[PathBuf],
+    usn_pool: &UsnVolumePool,
+) {
+    let active_keys: HashSet<PathBuf> = watched_roots.iter().cloned().collect();
+    let (to_unwatch, to_watch): (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) = {
+        let notify_guard = lock_unpoisoned(notify_watched);
+        let to_unwatch = notify_guard
+            .iter()
+            .filter(|(canon, orig)| {
+                !active_keys.contains(*canon) || usn_pool.is_volume_active(orig)
+            })
+            .map(|(canon, orig)| (canon.clone(), orig.clone()))
+            .collect();
+        let to_watch = watched_roots
+            .iter()
+            .filter(|root| !usn_pool.is_volume_active(root) && !notify_guard.contains_key(*root))
+            .cloned()
+            .collect();
+        (to_unwatch, to_watch)
+    };
+
+    if to_unwatch.is_empty() && to_watch.is_empty() {
+        return;
+    }
+
+    let mut watcher_guard = lock_unpoisoned(watcher);
+    let Some(watcher_ref) = watcher_guard.as_mut() else {
+        return;
+    };
+    let mut notify_guard = lock_unpoisoned(notify_watched);
+    for (canon, orig) in to_unwatch {
+        let _ = watcher_ref.unwatch(&orig);
+        notify_guard.remove(&canon);
+    }
+    for root in to_watch {
+        if let Err(err) = watcher_ref.watch(&root, RecursiveMode::Recursive) {
+            tracing::debug!(root = %root.display(), error = %err, "Failed to re-attach notify fallback watch");
+        } else {
+            notify_guard.insert(root.clone(), root);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_indexer_loop(
     cmd_rx: std_mpsc::Receiver<IndexerCommand>,
     index: Arc<Mutex<SearchIndex>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
+    notify_watched: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     usn_active: Arc<AtomicBool>,
     backend_callback: Arc<Mutex<Option<BackendCallback>>>,
     excluded_dirs: Vec<PathBuf>,
@@ -478,12 +549,14 @@ fn run_indexer_loop(
 
         if need_usn_sync {
             let active = usn_pool.sync_volumes(&roots_vec, &index);
+            sync_notify_watcher(&watcher, &notify_watched, &roots_vec, &usn_pool);
             set_usn_active_and_notify(&usn_active, &backend_callback, active);
             need_usn_sync = false;
         }
 
         if usn_pool.has_active_volumes() && (timed_out_for_usn || !pending_paths.is_empty()) {
             let outcome = usn_pool.poll_all(&index, &roots_vec, &excluded_dirs, &cancel);
+            sync_notify_watcher(&watcher, &notify_watched, &roots_vec, &usn_pool);
             set_usn_active_and_notify(
                 &usn_active,
                 &backend_callback,
