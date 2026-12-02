@@ -18,6 +18,7 @@ pub mod icons;
 pub mod known_folders;
 pub mod media;
 pub mod mouse_nav;
+pub mod network;
 pub mod recycle_bin;
 pub mod shell;
 pub mod single_instance;
@@ -58,6 +59,12 @@ pub use known_folders::enumerate_known_folders;
 pub use media::{MediaMetadata, extract_media_metadata};
 pub use mouse_nav::{
     MouseNavDirection, MouseNavHook, install_mouse_nav_hook, uninstall_mouse_nav_hook,
+};
+pub use network::{
+    ConnectShareRequest, NetworkConnection, NetworkShareKind, RemoteShareInfo,
+    connect_network_share, disconnect_network_share, enumerate_network_connections,
+    enumerate_server_shares, format_wnet_error, merge_network_connections, normalize_drive_letter,
+    validate_unc_path, validate_unc_server,
 };
 pub use recycle_bin::{
     RecycleBinItem, empty_recycle_bin, enumerate_recycle_bin, restore_recycle_bin_item,

@@ -538,5 +538,74 @@ excluded_index_dirs = ['C:\Windows']
         assert!((reloaded_session.col_date_width - 188.0).abs() < 0.01);
         assert!((reloaded_session.col_type_width - 152.0).abs() < 0.01);
         assert!((reloaded_session.col_size_width - 110.0).abs() < 0.01);
+        assert!(
+            (reloaded_session
+                .columns
+                .width_for(crate::model::FileColumn::Modified)
+                - 188.0)
+                .abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn legacy_session_column_widths_and_folder_views_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(dir.path().to_path_buf());
+
+        let legacy_json = r#"{
+            "tabs": ["D:\\Onyx"],
+            "active_tab": 0,
+            "col_date_width": 204.0,
+            "col_type_width": 164.0,
+            "col_size_width": 118.0,
+            "collapsed_sidebar_groups": ["network", "favorites"]
+        }"#;
+        fs::write(store.session_path(), legacy_json).unwrap();
+
+        let mut loaded = store.load_session();
+        assert!(
+            (loaded.columns.width_for(crate::model::FileColumn::Modified) - 204.0).abs() < 0.01
+        );
+        assert!((loaded.columns.width_for(crate::model::FileColumn::Kind) - 164.0).abs() < 0.01);
+        assert!((loaded.columns.width_for(crate::model::FileColumn::Size) - 118.0).abs() < 0.01);
+        assert!(loaded.is_sidebar_group_collapsed(crate::model::SIDEBAR_GROUP_NETWORK));
+
+        // Modify columns and add a folder view override, then save and reload.
+        assert!(
+            loaded
+                .columns
+                .toggle_visible(crate::model::FileColumn::Size)
+        );
+        assert!(loaded.columns.move_left(crate::model::FileColumn::Kind));
+        loaded
+            .columns
+            .set_width(crate::model::FileColumn::Modified, 232.0);
+        loaded.set_folder_view(
+            Path::new(r"\\?\D:\Onyx\Docs\"),
+            crate::model::FolderViewOverride {
+                view_mode: Some(ViewMode::Grid),
+                grid_size: Some(onyx_core::GridSize::Large),
+                sort: Some(onyx_core::SortSpec {
+                    column: onyx_core::SortColumn::Size,
+                    direction: onyx_core::SortDirection::Descending,
+                    folders_first: false,
+                }),
+                group_by: Some(onyx_core::GroupByMode::ModifiedDate),
+                columns: Some(loaded.columns.clone()),
+                last_used_secs: 42,
+            },
+        );
+        store.save_session(&loaded).unwrap();
+
+        let reloaded = store.load_session();
+        assert_eq!(reloaded.columns, loaded.columns);
+        assert!((reloaded.col_date_width - 232.0).abs() < 0.01);
+        let ov = reloaded.get_folder_view(Path::new("d:/onyx/docs")).unwrap();
+        assert_eq!(ov.view_mode, Some(ViewMode::Grid));
+        assert_eq!(ov.grid_size, Some(onyx_core::GridSize::Large));
+        assert_eq!(ov.group_by, Some(onyx_core::GroupByMode::ModifiedDate));
+        assert_eq!(ov.columns.as_ref(), Some(&loaded.columns));
+        assert_eq!(ov.last_used_secs, 42);
     }
 }

@@ -6,6 +6,7 @@ pub mod group;
 pub mod navigation;
 pub mod path;
 pub mod sort;
+pub mod tree;
 pub mod types;
 
 pub use error::{OnyxError, OnyxResult};
@@ -23,6 +24,9 @@ pub use path::{
     infer_type_label, normalize_display_path, split_autocomplete_prefix, to_extended_length_path,
 };
 pub use sort::{SortColumn, SortDirection, SortSpec, natural_cmp, sort_entries};
+pub use tree::{
+    ChildLoadState, DEFAULT_MAX_TREE_DEPTH, TreeRow, TreeState, TreeToggleAction, parent_row_index,
+};
 pub use types::{
     DriveInfo, DriveKind, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId,
     GridSize, KnownFolder, KnownFolderKind, PaneId, ThemeMode, ViewMode,

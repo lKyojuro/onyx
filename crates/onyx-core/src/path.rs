@@ -260,6 +260,20 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumbs_split_unc_path_without_double_slashes() {
+        let crumbs = build_breadcrumbs(Path::new(r"\\server\share\docs"));
+        assert_eq!(crumbs.len(), 2);
+        assert_eq!(crumbs[0].label, r"\\server\share");
+        assert_eq!(crumbs[0].path, PathBuf::from(r"\\server\share\"));
+        assert_eq!(crumbs[1].label, "docs");
+        assert_eq!(crumbs[1].path, PathBuf::from(r"\\server\share\docs"));
+
+        // Extended UNC prefix is stripped and produces identical clean segments.
+        let ext_crumbs = build_breadcrumbs(Path::new(r"\\?\UNC\server\share\docs"));
+        assert_eq!(ext_crumbs, crumbs);
+    }
+
+    #[test]
     fn format_bytes_human_readable() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.50 KB");

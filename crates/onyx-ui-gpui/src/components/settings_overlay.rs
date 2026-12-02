@@ -380,7 +380,7 @@ pub fn render_settings_overlay(
         );
     }
 
-    let grid_size = view.grid_size;
+    let grid_size = view.config.grid_size;
     let grid_size_controls: Vec<AnyElement> = GridSize::ALL
         .into_iter()
         .map(|size| {
@@ -393,7 +393,7 @@ pub fn render_settings_overlay(
                 true,
                 theme,
                 Some(Box::new(cx.listener(move |explorer, _, _, cx| {
-                    explorer.set_grid_size(size, cx);
+                    explorer.set_default_grid_size(size, cx);
                 }))),
             )
             .role(Role::RadioButton)

@@ -271,6 +271,24 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "View",
     },
     PaletteCommand {
+        id: "reset-folder-view",
+        title: "Reset Folder View",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "collapse-all-tree",
+        title: "Collapse All Folders",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "connect-network",
+        title: "Connect Network Share / Map Drive",
+        shortcut: "",
+        category: "Network",
+    },
+    PaletteCommand {
         id: "compress-zip",
         title: "Compress to ZIP",
         shortcut: "",

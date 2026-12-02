@@ -483,7 +483,7 @@ pub fn render_archive_overlay(
                 .child(if is_extracting {
                     "An operation is running…"
                 } else {
-                    "Enter on a .zip, .tar.gz or .tgz opens this browser"
+                    "Enter on a .zip, .tar.gz, .tgz or .7z opens this browser"
                 }),
         )
         .child(

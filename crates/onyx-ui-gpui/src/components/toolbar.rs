@@ -430,8 +430,10 @@ pub fn render_toolbar(
                     id: "tb-group-by".into(),
                     glyph: Some(OnyxGlyph::List),
                     trailing_glyph: None,
-                    label: Some(OnyxExplorer::group_by_label(view.group_by)),
-                    active: view.group_by != GroupByMode::None,
+                    label: Some(OnyxExplorer::group_by_label(
+                        view.pane_group_by(view.active_pane),
+                    )),
+                    active: view.pane_group_by(view.active_pane) != GroupByMode::None,
                     primary: false,
                     danger: false,
                     enabled: true,
@@ -444,7 +446,7 @@ pub fn render_toolbar(
             .aria_label("Cycle group by mode"),
         );
 
-    let is_grid = view.view_mode == ViewMode::Grid;
+    let is_grid = view.pane_view_mode(view.active_pane) == ViewMode::Grid;
     let mut right_group = div()
         .id("tb-view-actions")
         .role(Role::Toolbar)
@@ -492,8 +494,9 @@ pub fn render_toolbar(
         ));
 
     if is_grid {
+        let active_grid_size = view.pane_grid_size(view.active_pane);
         for size in GridSize::ALL {
-            let is_size_active = view.grid_size == size;
+            let is_size_active = active_grid_size == size;
             right_group = right_group.child(with_tooltip(
                 fluent_action_button(
                     ActionButtonProps {

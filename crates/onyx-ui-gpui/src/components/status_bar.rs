@@ -75,7 +75,7 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
     let summary = format!(
         "{items_text}, {}, {display_path}, {} view{}",
         selection_text.as_deref().unwrap_or("nothing selected"),
-        a11y::view_mode_label(view.view_mode),
+        a11y::view_mode_label(view.pane_view_mode(view.active_pane)),
         if view.dual_pane { ", dual pane" } else { "" },
     );
 

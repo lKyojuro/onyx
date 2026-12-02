@@ -26,6 +26,9 @@ const MENU_SLOTS: usize = 1;
 const ARCHIVE_SLOTS: usize = 4;
 /// Focus slots reserved for Quick Look: open, close.
 const QUICK_LOOK_SLOTS: usize = 2;
+/// Focus slots reserved for Connect Network Share modal:
+/// drive letter selector, persistent checkbox, Cancel, Connect.
+const NETWORK_CONNECT_SLOTS: usize = 5;
 
 /// One focusable stop inside a modal surface.
 ///
@@ -127,6 +130,7 @@ pub(crate) struct Modals {
     pub(crate) menu: FocusRing,
     pub(crate) archive: FocusRing,
     pub(crate) quick_look: FocusRing,
+    pub(crate) network_connect: FocusRing,
 }
 
 impl Modals {
@@ -139,6 +143,7 @@ impl Modals {
             menu: FocusRing::new(MENU_SLOTS, cx),
             archive: FocusRing::new(ARCHIVE_SLOTS, cx),
             quick_look: FocusRing::new(QUICK_LOOK_SLOTS, cx),
+            network_connect: FocusRing::new(NETWORK_CONNECT_SLOTS, cx),
         }
     }
 }
@@ -154,6 +159,7 @@ impl Modals {
             ModalSurface::Archive => &self.archive,
             ModalSurface::Settings => &self.settings,
             ModalSurface::QuickLook => &self.quick_look,
+            ModalSurface::NetworkConnect => &self.network_connect,
         }
     }
 
@@ -166,6 +172,7 @@ impl Modals {
             ModalSurface::Archive => &mut self.archive,
             ModalSurface::Settings => &mut self.settings,
             ModalSurface::QuickLook => &mut self.quick_look,
+            ModalSurface::NetworkConnect => &mut self.network_connect,
         }
     }
 }
@@ -180,6 +187,7 @@ pub(crate) enum ModalSurface {
     Archive,
     Settings,
     QuickLook,
+    NetworkConnect,
 }
 
 /// Focus ring styling for keyboard-driven stops inside a modal.

@@ -10,6 +10,7 @@ pub mod drag_drop;
 pub mod file_pane;
 pub mod markdown;
 pub mod nav_bar;
+pub mod network_dialog;
 pub mod overlays;
 pub mod preview_pane;
 pub mod selection;

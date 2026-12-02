@@ -1,6 +1,8 @@
-use onyx_core::{FavoriteItem, GridSize, ThemeMode, ViewMode};
+use onyx_core::{FavoriteItem, GridSize, GroupByMode, SortSpec, ThemeMode, ViewMode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of recent locations retained in [`AppConfig::recent_locations`].
 pub const MAX_RECENT_LOCATIONS: usize = 20;
@@ -180,6 +182,8 @@ pub const SIDEBAR_GROUP_DRIVES: &str = "drives";
 pub const SIDEBAR_GROUP_CLOUD: &str = "cloud";
 /// Stable sidebar group identifier for Linux / WSL distributions.
 pub const SIDEBAR_GROUP_LINUX: &str = "linux";
+/// Stable sidebar group identifier for Network locations / shares.
+pub const SIDEBAR_GROUP_NETWORK: &str = "network";
 /// All valid sidebar group identifiers.
 pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_FAVORITES,
@@ -187,7 +191,11 @@ pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_DRIVES,
     SIDEBAR_GROUP_CLOUD,
     SIDEBAR_GROUP_LINUX,
+    SIDEBAR_GROUP_NETWORK,
 ];
+
+/// Maximum number of per-folder view overrides retained in [`SessionState::folder_views`].
+pub const MAX_FOLDER_VIEW_OVERRIDES: usize = 256;
 
 /// Dock side for the preview pane relative to the file panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -285,6 +293,299 @@ pub fn clamp_col_size_width(width: f32) -> f32 {
     }
 }
 
+/// File list column identifiers for Details view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileColumn {
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+impl FileColumn {
+    /// Returns all supported columns in default display order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Name, Self::Modified, Self::Kind, Self::Size]
+    }
+
+    /// Returns `true` if this column is mandatory and anchored at index 0.
+    #[must_use]
+    pub const fn is_required(self) -> bool {
+        matches!(self, Self::Name)
+    }
+
+    /// Returns the default pixel width for resizable metadata columns, or `None` for `Name`.
+    #[must_use]
+    pub const fn default_width(self) -> Option<f32> {
+        match self {
+            Self::Name => None,
+            Self::Modified => Some(DEFAULT_COL_DATE_WIDTH),
+            Self::Kind => Some(DEFAULT_COL_TYPE_WIDTH),
+            Self::Size => Some(DEFAULT_COL_SIZE_WIDTH),
+        }
+    }
+
+    /// Clamps `width` to the valid bounds for this column.
+    #[must_use]
+    pub fn clamp_width(self, width: f32) -> f32 {
+        match self {
+            Self::Name => 200.0,
+            Self::Modified => clamp_col_date_width(width),
+            Self::Kind => clamp_col_type_width(width),
+            Self::Size => clamp_col_size_width(width),
+        }
+    }
+
+    /// Returns the human-readable header label for this column.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Modified => "Date modified",
+            Self::Kind => "Type",
+            Self::Size => "Size",
+        }
+    }
+}
+
+/// Visibility and width configuration for a single Details view column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnSpec {
+    pub id: FileColumn,
+    pub visible: bool,
+    pub width: Option<f32>,
+}
+
+impl Default for ColumnSpec {
+    fn default() -> Self {
+        Self {
+            id: FileColumn::Name,
+            visible: true,
+            width: None,
+        }
+    }
+}
+
+/// Ordered column layout configuration for Details view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnConfig {
+    pub columns: Vec<ColumnSpec>,
+}
+
+impl Default for ColumnConfig {
+    fn default() -> Self {
+        Self {
+            columns: vec![
+                ColumnSpec {
+                    id: FileColumn::Name,
+                    visible: true,
+                    width: None,
+                },
+                ColumnSpec {
+                    id: FileColumn::Modified,
+                    visible: true,
+                    width: Some(DEFAULT_COL_DATE_WIDTH),
+                },
+                ColumnSpec {
+                    id: FileColumn::Kind,
+                    visible: true,
+                    width: Some(DEFAULT_COL_TYPE_WIDTH),
+                },
+                ColumnSpec {
+                    id: FileColumn::Size,
+                    visible: true,
+                    width: Some(DEFAULT_COL_SIZE_WIDTH),
+                },
+            ],
+        }
+    }
+}
+
+impl ColumnConfig {
+    /// Deduplicates columns, anchors `Name` at index 0 (`visible = true`, `width = None`),
+    /// appends any missing columns with defaults, and clamps finite non-`Name` widths.
+    pub fn sanitize(&mut self) {
+        let raw = std::mem::take(&mut self.columns);
+        let mut sanitized = Vec::with_capacity(FileColumn::all().len());
+        sanitized.push(ColumnSpec {
+            id: FileColumn::Name,
+            visible: true,
+            width: None,
+        });
+
+        for spec in raw {
+            if spec.id.is_required() || sanitized.iter().any(|existing| existing.id == spec.id) {
+                continue;
+            }
+            let width = match spec.width {
+                Some(w) if w.is_finite() => Some(spec.id.clamp_width(w)),
+                _ => spec.id.default_width(),
+            };
+            sanitized.push(ColumnSpec {
+                id: spec.id,
+                visible: spec.visible,
+                width,
+            });
+        }
+
+        for &col in FileColumn::all() {
+            if !sanitized.iter().any(|existing| existing.id == col) {
+                sanitized.push(ColumnSpec {
+                    id: col,
+                    visible: true,
+                    width: col.default_width(),
+                });
+            }
+        }
+
+        self.columns = sanitized;
+    }
+
+    /// Returns the effective clamped width for `col`.
+    #[must_use]
+    pub fn width_for(&self, col: FileColumn) -> f32 {
+        if col.is_required() {
+            return col.clamp_width(200.0);
+        }
+        self.columns
+            .iter()
+            .find(|spec| spec.id == col)
+            .and_then(|spec| spec.width)
+            .map(|w| col.clamp_width(w))
+            .unwrap_or_else(|| col.default_width().unwrap_or(200.0))
+    }
+
+    /// Sets and clamps the width for a non-`Name` column.
+    pub fn set_width(&mut self, col: FileColumn, width: f32) {
+        if col.is_required() {
+            return;
+        }
+        if !self.columns.iter().any(|spec| spec.id == col) {
+            self.sanitize();
+        }
+        if let Some(spec) = self.columns.iter_mut().find(|spec| spec.id == col) {
+            spec.width = Some(col.clamp_width(width));
+        }
+    }
+
+    /// Returns `true` if `col` is visible (`Name` is always visible).
+    #[must_use]
+    pub fn is_visible(&self, col: FileColumn) -> bool {
+        if col.is_required() {
+            return true;
+        }
+        self.columns
+            .iter()
+            .find(|spec| spec.id == col)
+            .is_none_or(|spec| spec.visible)
+    }
+
+    /// Toggles visibility for metadata columns (`false` for `Name`, `true` otherwise).
+    pub fn toggle_visible(&mut self, col: FileColumn) -> bool {
+        if col.is_required() {
+            return false;
+        }
+        if !self.columns.iter().any(|spec| spec.id == col) {
+            self.sanitize();
+        }
+        if let Some(spec) = self.columns.iter_mut().find(|spec| spec.id == col) {
+            spec.visible = !spec.visible;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves a metadata column one slot to the left without crossing `Name` at index 0.
+    pub fn move_left(&mut self, col: FileColumn) -> bool {
+        if col.is_required() {
+            return false;
+        }
+        if let Some(idx) = self.columns.iter().position(|spec| spec.id == col)
+            && idx > 1
+        {
+            self.columns.swap(idx, idx - 1);
+            return true;
+        }
+        false
+    }
+
+    /// Moves a metadata column one slot to the right without moving past the end.
+    pub fn move_right(&mut self, col: FileColumn) -> bool {
+        if col.is_required() {
+            return false;
+        }
+        if let Some(idx) = self.columns.iter().position(|spec| spec.id == col)
+            && idx >= 1
+            && idx + 1 < self.columns.len()
+        {
+            self.columns.swap(idx, idx + 1);
+            return true;
+        }
+        false
+    }
+}
+
+/// Per-folder view customization overrides persisted in [`SessionState`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderViewOverride {
+    pub view_mode: Option<ViewMode>,
+    pub grid_size: Option<GridSize>,
+    pub sort: Option<SortSpec>,
+    pub group_by: Option<GroupByMode>,
+    pub columns: Option<ColumnConfig>,
+    pub last_used_secs: u64,
+}
+
+impl FolderViewOverride {
+    /// Returns `true` when no view override fields are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.view_mode.is_none()
+            && self.grid_size.is_none()
+            && self.sort.is_none()
+            && self.group_by.is_none()
+            && self.columns.is_none()
+    }
+
+    /// Sanitizes nested override configuration (such as [`ColumnConfig`]).
+    pub fn sanitize(&mut self) {
+        if let Some(columns) = &mut self.columns {
+            columns.sanitize();
+        }
+    }
+}
+
+/// Normalizes a filesystem path into a canonical lookup key for per-folder view overrides.
+#[must_use]
+pub fn normalize_folder_key(path: &Path) -> String {
+    let display = onyx_core::normalize_display_path(path);
+    let mut normalized = display.trim().replace('/', "\\");
+    while normalized.ends_with('\\') {
+        if normalized.len() == 1 {
+            break;
+        }
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
 /// Filters `groups` to known [`VALID_SIDEBAR_GROUPS`] identifiers, deduplicating in order.
 #[must_use]
 pub fn sanitize_collapsed_sidebar_groups(groups: Vec<String>) -> Vec<String> {
@@ -316,6 +617,10 @@ pub struct SessionState {
     pub col_date_width: f32,
     pub col_type_width: f32,
     pub col_size_width: f32,
+    #[serde(default)]
+    pub columns: ColumnConfig,
+    #[serde(default)]
+    pub folder_views: BTreeMap<String, FolderViewOverride>,
 }
 
 impl Default for SessionState {
@@ -336,6 +641,8 @@ impl Default for SessionState {
             col_date_width: DEFAULT_COL_DATE_WIDTH,
             col_type_width: DEFAULT_COL_TYPE_WIDTH,
             col_size_width: DEFAULT_COL_SIZE_WIDTH,
+            columns: ColumnConfig::default(),
+            folder_views: BTreeMap::new(),
         }
     }
 }
@@ -349,12 +656,38 @@ impl SessionState {
         self.col_date_width = clamp_col_date_width(self.col_date_width);
         self.col_type_width = clamp_col_type_width(self.col_type_width);
         self.col_size_width = clamp_col_size_width(self.col_size_width);
+
+        let legacy_differs = (self.col_date_width - DEFAULT_COL_DATE_WIDTH).abs() > f32::EPSILON
+            || (self.col_type_width - DEFAULT_COL_TYPE_WIDTH).abs() > f32::EPSILON
+            || (self.col_size_width - DEFAULT_COL_SIZE_WIDTH).abs() > f32::EPSILON;
+
+        if self.columns == ColumnConfig::default() && legacy_differs {
+            self.columns
+                .set_width(FileColumn::Modified, self.col_date_width);
+            self.columns
+                .set_width(FileColumn::Kind, self.col_type_width);
+            self.columns
+                .set_width(FileColumn::Size, self.col_size_width);
+            self.columns.sanitize();
+        } else {
+            self.columns.sanitize();
+            self.col_date_width = self.columns.width_for(FileColumn::Modified);
+            self.col_type_width = self.columns.width_for(FileColumn::Kind);
+            self.col_size_width = self.columns.width_for(FileColumn::Size);
+        }
+
         self.collapsed_sidebar_groups =
             sanitize_collapsed_sidebar_groups(std::mem::take(&mut self.collapsed_sidebar_groups));
+
+        self.folder_views.retain(|_, ov| !ov.is_empty());
+        for ov in self.folder_views.values_mut() {
+            ov.sanitize();
+        }
+        self.evict_oldest_folder_views();
     }
 
     /// Resets layout preferences to defaults while preserving tabs, active tab,
-    /// dual-pane mode, secondary path, and window dimensions.
+    /// dual-pane mode, secondary path, window dimensions, and per-folder overrides.
     pub fn reset_layout(&mut self) {
         self.sidebar_visible = true;
         self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
@@ -365,6 +698,54 @@ impl SessionState {
         self.col_date_width = DEFAULT_COL_DATE_WIDTH;
         self.col_type_width = DEFAULT_COL_TYPE_WIDTH;
         self.col_size_width = DEFAULT_COL_SIZE_WIDTH;
+        self.columns = ColumnConfig::default();
+    }
+
+    /// Returns the stored per-folder view override for `path`, if any.
+    #[must_use]
+    pub fn get_folder_view(&self, path: &Path) -> Option<&FolderViewOverride> {
+        self.folder_views.get(&normalize_folder_key(path))
+    }
+
+    /// Stores or removes the per-folder view override for `path`, enforcing LRU capacity.
+    pub fn set_folder_view(&mut self, path: &Path, mut ov: FolderViewOverride) {
+        let key = normalize_folder_key(path);
+        if ov.is_empty() {
+            self.folder_views.remove(&key);
+            return;
+        }
+        ov.sanitize();
+        if ov.last_used_secs == 0 {
+            ov.last_used_secs = current_unix_epoch_secs();
+        }
+        self.folder_views.insert(key, ov);
+        self.evict_oldest_folder_views();
+    }
+
+    /// Removes the per-folder view override for `path`, returning `true` if one existed.
+    pub fn reset_folder_view(&mut self, path: &Path) -> bool {
+        self.folder_views
+            .remove(&normalize_folder_key(path))
+            .is_some()
+    }
+
+    fn evict_oldest_folder_views(&mut self) {
+        let excess = self
+            .folder_views
+            .len()
+            .saturating_sub(MAX_FOLDER_VIEW_OVERRIDES);
+        if excess == 0 {
+            return;
+        }
+        let mut entries: Vec<(u64, String)> = self
+            .folder_views
+            .iter()
+            .map(|(key, ov)| (ov.last_used_secs, key.clone()))
+            .collect();
+        entries.sort_unstable();
+        for (_, key) in entries.into_iter().take(excess) {
+            self.folder_views.remove(&key);
+        }
     }
 
     /// Returns the preferred preview width, falling back to the single- or dual-pane default.
@@ -407,6 +788,12 @@ impl SessionState {
     }
 }
 
+fn current_unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 fn normalize_for_cmp(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let trimmed = if raw.len() > 3 {
@@ -426,4 +813,226 @@ fn normalize_for_cmp(path: &Path) -> String {
 
 fn paths_equal(a: &Path, b: &Path) -> bool {
     normalize_for_cmp(a) == normalize_for_cmp(b)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use onyx_core::{GroupByMode, SortColumn, SortDirection, SortSpec};
+
+    #[test]
+    fn normalize_folder_key_handles_verbatim_unc_roots_and_slashes() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_folder_key(Path::new(r"\\?\C:\Users\Alice\Docs\")),
+                r"c:\users\alice\docs"
+            );
+            assert_eq!(
+                normalize_folder_key(Path::new("C:/Users/Alice/Docs/")),
+                r"c:\users\alice\docs"
+            );
+            assert_eq!(normalize_folder_key(Path::new(r"C:\")), r"c:\");
+            assert_eq!(normalize_folder_key(Path::new(r"\\?\C:\")), r"c:\");
+            assert_eq!(normalize_folder_key(Path::new("C:///")), r"c:\");
+            assert_eq!(
+                normalize_folder_key(Path::new(r"\\?\UNC\Server\Share\Folder\")),
+                r"\\server\share\folder"
+            );
+            assert_eq!(
+                normalize_folder_key(Path::new(r"\\Server\Share\")),
+                r"\\server\share"
+            );
+            assert_eq!(
+                normalize_folder_key(Path::new("//server/share")),
+                r"\\server\share"
+            );
+            assert_eq!(normalize_folder_key(Path::new(r"\")), r"\");
+            assert_eq!(normalize_folder_key(Path::new("/")), r"\");
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_folder_key(Path::new("/home/alice/Docs/")),
+                r"\home\alice\Docs"
+            );
+            assert_eq!(normalize_folder_key(Path::new("/")), r"\");
+        }
+    }
+
+    #[test]
+    fn file_column_metadata_and_column_config_operations() {
+        assert_eq!(
+            FileColumn::all(),
+            &[
+                FileColumn::Name,
+                FileColumn::Modified,
+                FileColumn::Kind,
+                FileColumn::Size
+            ]
+        );
+        assert!(FileColumn::Name.is_required());
+        assert!(!FileColumn::Modified.is_required());
+        assert_eq!(FileColumn::Name.label(), "Name");
+        assert_eq!(FileColumn::Modified.label(), "Date modified");
+        assert_eq!(FileColumn::Kind.label(), "Type");
+        assert_eq!(FileColumn::Size.label(), "Size");
+        assert_eq!(FileColumn::Name.default_width(), None);
+        assert_eq!(
+            FileColumn::Modified.default_width(),
+            Some(DEFAULT_COL_DATE_WIDTH)
+        );
+        assert!((FileColumn::Name.clamp_width(999.0) - 200.0).abs() < f32::EPSILON);
+
+        let mut cfg = ColumnConfig::default();
+        assert!(cfg.is_visible(FileColumn::Name));
+        assert!(!cfg.toggle_visible(FileColumn::Name));
+        assert!(cfg.is_visible(FileColumn::Name));
+
+        assert!(cfg.toggle_visible(FileColumn::Kind));
+        assert!(!cfg.is_visible(FileColumn::Kind));
+        assert!(cfg.toggle_visible(FileColumn::Kind));
+        assert!(cfg.is_visible(FileColumn::Kind));
+
+        // Cannot move Name or move anything into index 0 or past the end.
+        assert!(!cfg.move_left(FileColumn::Name));
+        assert!(!cfg.move_right(FileColumn::Name));
+        assert!(!cfg.move_left(FileColumn::Modified));
+        assert!(!cfg.move_right(FileColumn::Size));
+
+        // Move Kind left past Modified -> [Name, Kind, Modified, Size].
+        assert!(cfg.move_left(FileColumn::Kind));
+        assert_eq!(
+            cfg.columns.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![
+                FileColumn::Name,
+                FileColumn::Kind,
+                FileColumn::Modified,
+                FileColumn::Size,
+            ]
+        );
+        // Move Kind right back -> [Name, Modified, Kind, Size].
+        assert!(cfg.move_right(FileColumn::Kind));
+        assert_eq!(cfg, ColumnConfig::default());
+
+        // Set and clamp widths.
+        cfg.set_width(FileColumn::Name, 500.0);
+        assert!((cfg.width_for(FileColumn::Name) - 200.0).abs() < f32::EPSILON);
+        cfg.set_width(FileColumn::Modified, 999.0);
+        assert!((cfg.width_for(FileColumn::Modified) - MAX_COL_DATE_WIDTH).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn column_config_sanitize_dedups_anchors_name_and_fills_missing() {
+        let mut cfg = ColumnConfig {
+            columns: vec![
+                ColumnSpec {
+                    id: FileColumn::Size,
+                    visible: false,
+                    width: Some(999.0),
+                },
+                ColumnSpec {
+                    id: FileColumn::Name,
+                    visible: false,
+                    width: Some(321.0),
+                },
+                ColumnSpec {
+                    id: FileColumn::Size,
+                    visible: true,
+                    width: Some(80.0),
+                },
+                ColumnSpec {
+                    id: FileColumn::Modified,
+                    visible: true,
+                    width: Some(f32::NAN),
+                },
+            ],
+        };
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.columns.len(), 4);
+        assert_eq!(cfg.columns[0].id, FileColumn::Name);
+        assert!(cfg.columns[0].visible);
+        assert_eq!(cfg.columns[0].width, None);
+
+        assert_eq!(cfg.columns[1].id, FileColumn::Size);
+        assert!(!cfg.columns[1].visible);
+        assert_eq!(cfg.columns[1].width, Some(MAX_COL_SIZE_WIDTH));
+
+        assert_eq!(cfg.columns[2].id, FileColumn::Modified);
+        assert!(cfg.columns[2].visible);
+        assert_eq!(cfg.columns[2].width, Some(DEFAULT_COL_DATE_WIDTH));
+
+        assert_eq!(cfg.columns[3].id, FileColumn::Kind);
+        assert!(cfg.columns[3].visible);
+        assert_eq!(cfg.columns[3].width, Some(DEFAULT_COL_TYPE_WIDTH));
+    }
+
+    #[test]
+    fn folder_view_override_and_lru_eviction() {
+        let empty = FolderViewOverride::default();
+        assert!(empty.is_empty());
+
+        let mut session = SessionState::default();
+        let folder = Path::new(r"D:\Projects\Onyx");
+
+        // Setting an empty override removes any existing entry.
+        session.set_folder_view(
+            folder,
+            FolderViewOverride {
+                view_mode: Some(ViewMode::Grid),
+                grid_size: Some(GridSize::Large),
+                sort: Some(SortSpec {
+                    column: SortColumn::Modified,
+                    direction: SortDirection::Descending,
+                    folders_first: true,
+                }),
+                group_by: Some(GroupByMode::Kind),
+                columns: None,
+                last_used_secs: 0,
+            },
+        );
+        let stored = session
+            .get_folder_view(Path::new("d:/projects/onyx/"))
+            .unwrap();
+        assert_eq!(stored.view_mode, Some(ViewMode::Grid));
+        assert!(stored.last_used_secs > 0);
+
+        session.set_folder_view(folder, FolderViewOverride::default());
+        assert!(session.get_folder_view(folder).is_none());
+
+        // Populate MAX + 5 overrides and verify oldest timestamps are evicted.
+        for idx in 0..(MAX_FOLDER_VIEW_OVERRIDES + 5) {
+            let path_str = format!(r"C:\Folder_{idx:03}");
+            session.set_folder_view(
+                Path::new(&path_str),
+                FolderViewOverride {
+                    view_mode: Some(ViewMode::Details),
+                    last_used_secs: (idx as u64) + 100,
+                    ..FolderViewOverride::default()
+                },
+            );
+        }
+        assert_eq!(session.folder_views.len(), MAX_FOLDER_VIEW_OVERRIDES);
+        for evicted in 0..5 {
+            let path_str = format!(r"C:\Folder_{evicted:03}");
+            assert!(session.get_folder_view(Path::new(&path_str)).is_none());
+        }
+        assert!(
+            session
+                .get_folder_view(Path::new(r"C:\Folder_005"))
+                .is_some()
+        );
+
+        // reset_layout resets columns but preserves folder_views.
+        session.columns.set_width(FileColumn::Modified, 220.0);
+        session.reset_layout();
+        assert_eq!(session.columns, ColumnConfig::default());
+        assert_eq!(session.folder_views.len(), MAX_FOLDER_VIEW_OVERRIDES);
+        assert!(session.reset_folder_view(Path::new(r"C:\Folder_005")));
+        assert!(!session.reset_folder_view(Path::new(r"C:\Folder_005")));
+    }
 }

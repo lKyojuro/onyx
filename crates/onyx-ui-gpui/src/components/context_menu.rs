@@ -2,13 +2,14 @@
 //! matching `crates/onyx-ui/ui/components/context_menu.slint` with a bridge
 //! to the native Windows Shell menu (`onyx_windows::show_context_menu`).
 
-use crate::explorer::OnyxExplorer;
+use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, deferred, div, prelude::FluentBuilder, px,
 };
+use onyx_config::{ColumnConfig, FileColumn};
 use std::path::PathBuf;
 
 const MENU_WIDTH: f32 = 248.0;
@@ -17,8 +18,8 @@ const SEPARATOR_HEIGHT: f32 = 9.0;
 const MENU_PADDING: f32 = 10.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
 
-/// Target of an open context menu (file/folder item, Recycle Bin item, or pane background).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Target of an open context menu (item, pane background, Recycle Bin, or Details column header).
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContextMenuTarget {
     Item {
         index: usize,
@@ -27,6 +28,14 @@ pub enum ContextMenuTarget {
     },
     Background {
         dir_path: PathBuf,
+        pane: PaneId,
+        has_folder_override: bool,
+    },
+    ColumnHeader {
+        pane: PaneId,
+        column: Option<FileColumn>,
+        columns: ColumnConfig,
+        has_folder_override: bool,
     },
     RecycleItem {
         index: usize,
@@ -58,6 +67,11 @@ pub enum ContextMenuAction {
     NewFolder,
     Refresh,
     ShowMoreOptions,
+    ToggleColumn(PaneId, FileColumn),
+    MoveColumnLeft(PaneId, FileColumn),
+    MoveColumnRight(PaneId, FileColumn),
+    ResetColumnWidths(PaneId),
+    ResetFolderView(PaneId),
 }
 
 /// Runtime state for the currently displayed context menu overlay.
@@ -277,49 +291,136 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
             }));
             entries
         }
-        ContextMenuTarget::Background { .. } => vec![
-            MenuEntry::Item(MenuItemSpec {
-                action: ContextMenuAction::Paste,
-                label: "Paste",
-                glyph: OnyxGlyph::Paste,
-                shortcut: Some("Ctrl+V"),
-                enabled: can_paste,
-                danger: false,
-            }),
-            MenuEntry::Item(MenuItemSpec {
-                action: ContextMenuAction::NewFolder,
-                label: "New Folder",
-                glyph: OnyxGlyph::FolderPlus,
-                shortcut: None,
-                enabled: true,
-                danger: false,
-            }),
-            MenuEntry::Item(MenuItemSpec {
-                action: ContextMenuAction::OpenInTerminal,
-                label: "Open in Terminal",
-                glyph: OnyxGlyph::Terminal,
-                shortcut: None,
-                enabled: true,
-                danger: false,
-            }),
-            MenuEntry::Item(MenuItemSpec {
-                action: ContextMenuAction::Refresh,
-                label: "Refresh",
-                glyph: OnyxGlyph::Refresh,
-                shortcut: Some("F5"),
-                enabled: true,
-                danger: false,
-            }),
-            MenuEntry::Separator,
-            MenuEntry::Item(MenuItemSpec {
+        ContextMenuTarget::Background {
+            pane,
+            has_folder_override,
+            ..
+        } => {
+            let mut entries = vec![
+                MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::Paste,
+                    label: "Paste",
+                    glyph: OnyxGlyph::Paste,
+                    shortcut: Some("Ctrl+V"),
+                    enabled: can_paste,
+                    danger: false,
+                }),
+                MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::NewFolder,
+                    label: "New Folder",
+                    glyph: OnyxGlyph::FolderPlus,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }),
+                MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::OpenInTerminal,
+                    label: "Open in Terminal",
+                    glyph: OnyxGlyph::Terminal,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }),
+                MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::Refresh,
+                    label: "Refresh",
+                    glyph: OnyxGlyph::Refresh,
+                    shortcut: Some("F5"),
+                    enabled: true,
+                    danger: false,
+                }),
+            ];
+            if *has_folder_override {
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::ResetFolderView(*pane),
+                    label: "Reset folder view",
+                    glyph: OnyxGlyph::Undo,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }));
+            }
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::ShowMoreOptions,
                 label: "Show more options",
                 glyph: OnyxGlyph::ChevronRight,
                 shortcut: None,
                 enabled: true,
                 danger: false,
-            }),
-        ],
+            }));
+            entries
+        }
+        ContextMenuTarget::ColumnHeader {
+            pane,
+            column,
+            columns,
+            has_folder_override,
+        } => {
+            let mut entries = Vec::with_capacity(10);
+            for col in [FileColumn::Modified, FileColumn::Kind, FileColumn::Size] {
+                let visible = columns.is_visible(col);
+                let label = match (col, visible) {
+                    (FileColumn::Modified, true) => "Hide Date modified",
+                    (FileColumn::Modified, false) => "Show Date modified",
+                    (FileColumn::Kind, true) => "Hide Type",
+                    (FileColumn::Kind, false) => "Show Type",
+                    (FileColumn::Size, true) => "Hide Size",
+                    (FileColumn::Size, false) => "Show Size",
+                    (FileColumn::Name, _) => "Name",
+                };
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::ToggleColumn(*pane, col),
+                    label,
+                    glyph: OnyxGlyph::Eye,
+                    shortcut: if visible { Some("Shown") } else { None },
+                    enabled: true,
+                    danger: false,
+                }));
+            }
+            if let Some(col) = *column
+                && !col.is_required()
+            {
+                let pos = columns.columns.iter().position(|spec| spec.id == col);
+                let can_move_left = pos.is_some_and(|idx| idx > 1);
+                let can_move_right = pos.is_some_and(|idx| idx + 1 < columns.columns.len());
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::MoveColumnLeft(*pane, col),
+                    label: "Move column left",
+                    glyph: OnyxGlyph::Back,
+                    shortcut: None,
+                    enabled: can_move_left,
+                    danger: false,
+                }));
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::MoveColumnRight(*pane, col),
+                    label: "Move column right",
+                    glyph: OnyxGlyph::Forward,
+                    shortcut: None,
+                    enabled: can_move_right,
+                    danger: false,
+                }));
+            }
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item(MenuItemSpec {
+                action: ContextMenuAction::ResetColumnWidths(*pane),
+                label: "Reset column widths",
+                glyph: OnyxGlyph::Columns,
+                shortcut: None,
+                enabled: true,
+                danger: false,
+            }));
+            entries.push(MenuEntry::Item(MenuItemSpec {
+                action: ContextMenuAction::ResetFolderView(*pane),
+                label: "Reset folder view",
+                glyph: OnyxGlyph::Undo,
+                shortcut: None,
+                enabled: *has_folder_override,
+                danger: false,
+            }));
+            entries
+        }
         ContextMenuTarget::RecycleItem { can_restore, .. } => vec![
             MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::Restore,
@@ -671,6 +772,8 @@ mod tests {
         let bg_state = ContextMenuState::new(
             ContextMenuTarget::Background {
                 dir_path: PathBuf::from(r"C:\Temp"),
+                pane: PaneId::Primary,
+                has_folder_override: false,
             },
             40.0,
             40.0,
@@ -685,6 +788,33 @@ mod tests {
         assert!(bg_actions.contains(&ContextMenuAction::NewFolder));
         assert!(bg_actions.contains(&ContextMenuAction::Refresh));
         assert!(bg_actions.contains(&ContextMenuAction::ShowMoreOptions));
+
+        let col_state = ContextMenuState::new(
+            ContextMenuTarget::ColumnHeader {
+                pane: PaneId::Primary,
+                column: Some(FileColumn::Kind),
+                columns: ColumnConfig::default(),
+                has_folder_override: true,
+            },
+            120.0,
+            60.0,
+            false,
+        );
+        let col_actions: Vec<ContextMenuAction> = col_state
+            .actionable_items()
+            .into_iter()
+            .map(|item| item.action)
+            .collect();
+        assert!(col_actions.contains(&ContextMenuAction::ToggleColumn(
+            PaneId::Primary,
+            FileColumn::Modified
+        )));
+        assert!(col_actions.contains(&ContextMenuAction::MoveColumnLeft(
+            PaneId::Primary,
+            FileColumn::Kind
+        )));
+        assert!(col_actions.contains(&ContextMenuAction::ResetColumnWidths(PaneId::Primary)));
+        assert!(col_actions.contains(&ContextMenuAction::ResetFolderView(PaneId::Primary)));
     }
 
     #[test]
@@ -692,6 +822,8 @@ mod tests {
         let mut state = ContextMenuState::new(
             ContextMenuTarget::Background {
                 dir_path: PathBuf::from(r"C:\Temp"),
+                pane: PaneId::Primary,
+                has_folder_override: false,
             },
             10.0,
             10.0,

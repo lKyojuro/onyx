@@ -73,15 +73,15 @@
   - [x] Native Windows Shell thumbnails via `IShellItemImageFactory::GetImage` (videos, PDFs, Office docs, SVG/RAW) with `SIIGBF_INCACHEONLY` cloud-placeholder protection
   - [x] Live USB/removable drive hotplug via `WM_DEVICECHANGE` (`onyx-windows/src/hotplug.rs` + `onyx-ui-gpui`) — volume arrival/removal, including network volumes (`DBTF_NET`); browsing/connecting shares is still manual
 - [x] Recycle Bin shell namespace view with stock icons and native app icon (`onyx-windows` + `onyx-ui-gpui`)
-- [ ] Inline filter & "Group By" view mode (core engine implemented in `onyx-core`; UI wiring & flattened subtree view pending)
-- [ ] Inline collapsible Tree View in the file list (nested folder expansion with chevrons)
-- [ ] Multi-selection polish (marquee/rubber-band selection, `Ctrl+Click` & `Shift+Click` range selection, inline rename)
-- [ ] Resizable & reorderable metadata columns with per-folder view inheritance
-- [ ] Network share discovery & connection UI (hotplug detection is done; enumerating and mounting shares is pending)
-- [ ] Extended archive formats (`.tar.gz`/`.tgz` implemented in `onyx-operations`; `.7z` pending)
+- [x] Inline filter & "Group By" view mode (`onyx-core` engine + GPUI toolbar, collapsible groups, and keyboard/scroll alignment)
+- [x] Inline collapsible Tree View in the file list (`onyx-core::tree` + chevron expand/collapse, arrow-key hierarchy nav, subtree watcher refresh)
+- [x] Multi-selection polish (marquee/rubber-band selection, `Ctrl+Click` & `Shift+Click` range selection, inline rename)
+- [x] Resizable & reorderable metadata columns with per-folder view inheritance (`ColumnConfig` + `FolderViewOverride` + column header context menu)
+- [x] Network share discovery & connection UI (`onyx-windows::network` `WNetAddConnection2W`/`WNetCancelConnection2W`/`NetShareEnum` + Sidebar Network section + Connect modal)
+- [x] Extended archive formats (`.zip`, `.tar.gz`/`.tgz`, and `.7z` list & extract via `sevenz-rust2` with Zip-Slip, symlink, and bomb guards)
 - [ ] Idle memory footprint optimization (stretch target `< 50 MB` working set)
-- [ ] Near-instant startup (post-Frame-1 deferred init, `/DELAYLOAD`, optional single-instance warm background tray mode `< 40 ms`)
-- [ ] Low-overhead fast folder-size scanner (Win32 `FindFirstFileExW`/`NtQueryDirectoryFileEx`, `THREAD_MODE_BACKGROUND_BEGIN` low CPU/I/O priority, bottom-up subtree caching, optional NTFS MFT + USN live sizes)
-- [ ] High-speed file transfer engine (SSD-aware parallel copy for small files, `CopyFile2` / overlapped unbuffered I/O + pre-allocation for large files, ReFS block cloning & SMB server-side copy)
+- [x] Near-instant startup (preflight `FsEngine::enumerate_dir`, sync pre-Window theme/bounds load, post-Frame-1 deferred init, persistent `SidebarIconStore`, `--background` Win32 system tray mode with `< 40 ms` Named-Pipe IPC)
+- [x] Low-overhead fast folder-size scanner (Win32 `FindFirstFileExW`, `THREAD_MODE_BACKGROUND_BEGIN` low CPU/I/O priority, bottom-up SQLite subtree caching; optional NTFS MFT live sizes pending)
+- [x] High-speed file transfer engine (SSD-aware parallel copy for small files, `CopyFile2` + `COPY_FILE_NO_BUFFERING` + pre-allocation for large files, ReFS block cloning & SMB server-side copy)
 - [ ] Full NTFS USN Journal real-time indexing integration
 - [ ] Code-signed MSI/MSIX installers and official GitHub `v0.2.0` / `v1.0.0` release

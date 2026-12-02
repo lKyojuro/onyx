@@ -9,6 +9,7 @@ use crate::components::command_palette::{
 };
 use crate::components::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
 use crate::components::drag_drop::{self, DragState, DropTarget, validate_drop};
+use crate::components::network_dialog::{self, NetworkConnectDialogState};
 use crate::components::overlays::{
     self, ConflictDialogState, ConflictOutcome, ResolvedTransfer, TransferKind,
     conflict_resolution_from_policy, detect_conflicts, operation_kind_title,
@@ -49,13 +50,16 @@ use onyx_cache::{
     CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, RgbaImageData,
     SidebarIconStore, dir_mtime_secs,
 };
-use onyx_config::{AppConfig, ConfigStore, PreviewSide, SessionState};
+use onyx_config::{
+    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderViewOverride, PreviewSide,
+    SessionState, normalize_folder_key,
+};
 use onyx_core::{
     DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId, GridSize,
     GroupByMode, KnownFolder, NavHistory, OnyxError, OnyxResult, SortColumn, SortDirection,
-    SortSpec, TabManager, TabState, ThemeMode, ViewMode, expand_env_vars, format_bytes,
-    fuzzy_match, group_entries, natural_cmp, normalize_display_path, sort_entries,
-    split_autocomplete_prefix,
+    SortSpec, TabManager, TabState, ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode,
+    expand_env_vars, format_bytes, fuzzy_match, group_entries, natural_cmp, normalize_display_path,
+    parent_row_index, sort_entries, split_autocomplete_prefix,
 };
 use onyx_fs::{
     DEFAULT_MAX_FOLDER_SIZE_ENTRIES, DirectoryWatcher, EnumerationOptions, FolderSizeResult,
@@ -73,9 +77,11 @@ use onyx_preview::{
 };
 use onyx_search::{SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
-    DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind, IpcCommand, RecycleBinItem,
-    RgbaIcon, SingleInstanceServer, TerminalProfile, TrayCommand, TrayIcon, VolumeHotplugWatcher,
-    empty_recycle_bin, enumerate_drives, enumerate_known_folders, enumerate_recycle_bin,
+    ConnectShareRequest, DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind,
+    IpcCommand, NetworkConnection, RecycleBinItem, RemoteShareInfo, RgbaIcon, SingleInstanceServer,
+    TerminalProfile, TrayCommand, TrayIcon, VolumeHotplugWatcher, connect_network_share,
+    disconnect_network_share, empty_recycle_bin, enumerate_drives, enumerate_known_folders,
+    enumerate_network_connections, enumerate_recycle_bin, enumerate_server_shares,
     extract_drive_icon_rgba, extract_file_icon_rgba, extract_media_metadata,
     extract_path_icon_rgba, extract_shell_thumbnail_rgba, get_clipboard_files, hide_window,
     launch_terminal_with_profile, open_file, open_with_dialog, recycle_bin_icon_rgba,
@@ -84,7 +90,7 @@ use onyx_windows::{
     start_tray_icon, start_volume_hotplug_watcher,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -270,7 +276,7 @@ impl FileOperation {
             Self::CopyItems { .. } => "Copy",
             Self::MoveItems { .. } => "Move",
             Self::CreateArchive { .. } => "Compress to ZIP",
-            Self::ExtractArchive { .. } => "Extract ZIP",
+            Self::ExtractArchive { .. } => "Extract archive",
             Self::RestoreRecycleItems(_) => "Restore",
             Self::EmptyRecycleBin => "Empty Recycle Bin",
             Self::Undo => "Undo",
@@ -559,7 +565,16 @@ struct SecondaryPane {
     pending_selection: Option<PathBuf>,
     is_loading: bool,
     error_message: Option<String>,
+    view_mode: ViewMode,
+    grid_size: GridSize,
+    group_by: GroupByMode,
+    collapsed_groups: HashSet<String>,
+    columns: ColumnConfig,
     sort_spec: SortSpec,
+    tree_state: TreeState,
+    tree_rows: Vec<TreeRow>,
+    tree_generation: GenerationId,
+    tree_cancel: HashMap<PathBuf, (GenerationId, CancellationToken)>,
     list_scroll_handle: ScrollHandle,
     list_scroll: SmoothScroll,
     grid_scroll_handle: UniformListScrollHandle,
@@ -572,7 +587,7 @@ struct SecondaryPane {
 }
 
 impl SecondaryPane {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, view_mode: ViewMode, grid_size: GridSize, columns: ColumnConfig) -> Self {
         Self {
             history: NavHistory::with_initial(path.clone()),
             tabs: TabManager::new(path.clone()),
@@ -584,7 +599,16 @@ impl SecondaryPane {
             pending_selection: None,
             is_loading: false,
             error_message: None,
+            view_mode,
+            grid_size,
+            group_by: GroupByMode::None,
+            collapsed_groups: HashSet::new(),
+            columns,
             sort_spec: SortSpec::default(),
+            tree_state: TreeState::new(),
+            tree_rows: Vec::new(),
+            tree_generation: GenerationId::new(0),
+            tree_cancel: HashMap::new(),
             list_scroll_handle: ScrollHandle::new(),
             list_scroll: SmoothScroll::new(),
             grid_scroll_handle: UniformListScrollHandle::new(),
@@ -824,6 +848,7 @@ pub struct OnyxExplorer {
     pub(crate) favorites: Vec<FavoriteItem>,
     pub(crate) known_folders: Vec<KnownFolder>,
     pub(crate) drives: Vec<DriveInfo>,
+    pub(crate) network_connections: Vec<NetworkConnection>,
     pub(crate) collapsed_sidebar_groups: HashSet<String>,
     pub(crate) sidebar_visible: bool,
     pub(crate) preview_visible: bool,
@@ -841,6 +866,10 @@ pub struct OnyxExplorer {
     pub(crate) sort_spec: SortSpec,
     pub(crate) all_entries: Vec<FileEntry>,
     pub(crate) entries: Vec<FileEntry>,
+    pub(crate) tree_state: TreeState,
+    pub(crate) tree_rows: Vec<TreeRow>,
+    pub(crate) tree_generation: GenerationId,
+    tree_cancel: HashMap<PathBuf, (GenerationId, CancellationToken)>,
     pub(crate) selected_index: Option<usize>,
     pub(crate) selection: PaneSelection,
     pub(crate) marquee: Option<MarqueeState>,
@@ -932,9 +961,9 @@ pub struct OnyxExplorer {
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_side: PreviewSide,
     pub(crate) pane_split_ratio: f32,
-    pub(crate) col_date_width: f32,
-    pub(crate) col_type_width: f32,
-    pub(crate) col_size_width: f32,
+    pub(crate) columns: ColumnConfig,
+    pub(crate) default_columns: ColumnConfig,
+    pub(crate) folder_views: BTreeMap<String, FolderViewOverride>,
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
     pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
     pub(crate) tab_drag: Option<crate::components::tab_bar::TabDragState>,
@@ -943,6 +972,9 @@ pub struct OnyxExplorer {
     pub(crate) settings_open: bool,
     pub(crate) batch_rename: Option<BatchRenameState>,
     pub(crate) archive: Option<ArchiveViewState>,
+    pub(crate) network_connect_dialog: Option<NetworkConnectDialogState>,
+    network_connect_generation: GenerationId,
+    network_disconnect_generation: GenerationId,
     archive_generation: GenerationId,
     archive_cancel: CancellationToken,
     pub(crate) drag: Option<DragState>,
@@ -1103,16 +1135,34 @@ impl OnyxExplorer {
         let (watch_cmd_tx, watch_cmd_rx) = directory_watcher_channel();
         let (watch_cmd_tx_secondary, watch_cmd_rx_secondary) = directory_watcher_channel();
 
-        let initial_view_mode = if matches!(initial_config.default_view, ViewMode::Grid) {
+        let global_view_mode = if matches!(initial_config.default_view, ViewMode::Grid) {
             ViewMode::Grid
         } else {
             ViewMode::Details
         };
+        let default_columns = initial_session.columns.clone();
+        let initial_folder_views = initial_session.folder_views.clone();
+        let (initial_view_mode, initial_grid_size, initial_sort, initial_group_by, initial_columns) =
+            resolve_folder_view_from(
+                &initial_folder_views,
+                &initial_path,
+                global_view_mode,
+                initial_config.grid_size,
+                &default_columns,
+            );
         let initial_dual_pane = initial_session.dual_pane || initial_config.dual_pane_default;
         let initial_secondary_path = initial_session
             .secondary_path
             .clone()
             .unwrap_or_else(|| initial_path.clone());
+        let (sec_view_mode, sec_grid_size, sec_sort, sec_group_by, sec_columns) =
+            resolve_folder_view_from(
+                &initial_folder_views,
+                &initial_secondary_path,
+                global_view_mode,
+                initial_config.grid_size,
+                &default_columns,
+            );
         let initial_viewport = (
             initial_session.window_width.max(960) as f32,
             initial_session.window_height.max(620) as f32,
@@ -1123,17 +1173,34 @@ impl OnyxExplorer {
             .cloned()
             .collect();
 
+        let mut initial_tabs = TabManager::new(initial_path.clone());
+        if let Some(tab) = initial_tabs.active_tab_mut() {
+            tab.sort = initial_sort;
+        }
+        let mut initial_secondary = SecondaryPane::new(
+            initial_secondary_path.clone(),
+            sec_view_mode,
+            sec_grid_size,
+            sec_columns,
+        );
+        initial_secondary.group_by = sec_group_by;
+        initial_secondary.sort_spec = sec_sort;
+        if let Some(tab) = initial_secondary.tabs.active_tab_mut() {
+            tab.sort = sec_sort;
+        }
+
         let mut explorer = Self {
             runtime,
             theme,
             focus_handle,
             pane_focus,
             modals,
-            tabs: TabManager::new(initial_path.clone()),
+            tabs: initial_tabs,
             home_path,
             favorites: initial_config.favorites.clone(),
             known_folders: Vec::new(),
             drives: Vec::new(),
+            network_connections: Vec::new(),
             collapsed_sidebar_groups: initial_collapsed_groups,
             sidebar_visible: initial_session.sidebar_visible,
             preview_visible: initial_config.show_preview_pane,
@@ -1142,15 +1209,19 @@ impl OnyxExplorer {
             preview_generation: GenerationId::new(0),
             preview_cancel: CancellationToken::new(),
             view_mode: initial_view_mode,
-            grid_size: initial_config.grid_size,
+            grid_size: initial_grid_size,
             markdown_raw: false,
-            group_by: GroupByMode::None,
+            group_by: initial_group_by,
             collapsed_groups: HashSet::new(),
             show_hidden: initial_config.show_hidden,
             calculate_folder_sizes: initial_config.calculate_folder_sizes,
-            sort_spec: SortSpec::default(),
+            sort_spec: initial_sort,
             all_entries: Vec::new(),
             entries: Vec::new(),
+            tree_state: TreeState::new(),
+            tree_rows: Vec::new(),
+            tree_generation: GenerationId::new(0),
+            tree_cancel: HashMap::new(),
             selected_index: None,
             selection: PaneSelection::default(),
             marquee: None,
@@ -1218,14 +1289,14 @@ impl OnyxExplorer {
             context_menu: None,
             dual_pane: initial_dual_pane,
             active_pane: PaneId::Primary,
-            secondary: SecondaryPane::new(initial_secondary_path.clone()),
+            secondary: initial_secondary,
             sidebar_width: initial_session.sidebar_width,
             preview_width: initial_session.preview_width,
             preview_side: initial_session.preview_side,
             pane_split_ratio: initial_session.pane_split_ratio,
-            col_date_width: onyx_config::clamp_col_date_width(initial_session.col_date_width),
-            col_type_width: onyx_config::clamp_col_type_width(initial_session.col_type_width),
-            col_size_width: onyx_config::clamp_col_size_width(initial_session.col_size_width),
+            columns: initial_columns,
+            default_columns,
+            folder_views: initial_folder_views,
             splitter_drag: None,
             column_resize: None,
             tab_drag: None,
@@ -1234,6 +1305,9 @@ impl OnyxExplorer {
             settings_open: false,
             batch_rename: None,
             archive: None,
+            network_connect_dialog: None,
+            network_connect_generation: GenerationId::new(0),
+            network_disconnect_generation: GenerationId::new(0),
             archive_generation: GenerationId::new(0),
             archive_cancel: CancellationToken::new(),
             drag: None,
@@ -1333,7 +1407,8 @@ impl OnyxExplorer {
         match preflight.rx.try_recv() {
             Ok(Ok(mut entries)) => {
                 sort_entries(&mut entries, self.sort_spec);
-                self.directories.put(initial_path, entries.clone());
+                self.directories.put(initial_path.clone(), entries.clone());
+                self.tree_state.set_root(initial_path, entries.clone());
                 self.all_entries = entries;
                 self.error_message = None;
                 self.is_loading = false;
@@ -1361,7 +1436,10 @@ impl OnyxExplorer {
                         match result {
                             Ok(mut entries) => {
                                 sort_entries(&mut entries, explorer.sort_spec);
-                                explorer.directories.put(initial_path, entries.clone());
+                                explorer
+                                    .directories
+                                    .put(initial_path.clone(), entries.clone());
+                                explorer.tree_state.set_root(initial_path, entries.clone());
                                 explorer.all_entries = entries;
                                 explorer.error_message = None;
                                 explorer.apply_filter_and_sort();
@@ -1374,6 +1452,7 @@ impl OnyxExplorer {
                             Err(err) => {
                                 explorer.all_entries.clear();
                                 explorer.entries.clear();
+                                explorer.tree_rows.clear();
                                 explorer.error_message = Some(err.to_string());
                             }
                         }
@@ -1709,7 +1788,8 @@ impl OnyxExplorer {
                 let cache_path = icon_cache_path.clone();
                 runtime.spawn_blocking(move || {
                     let drives = enumerate_drives();
-                    let mut icons = Vec::with_capacity(drives.len());
+                    let network_connections = enumerate_network_connections().unwrap_or_default();
+                    let mut icons = Vec::with_capacity(drives.len() + network_connections.len());
                     let mut disk_cache = SidebarIconStore::load(&cache_path);
                     let mut dirty = false;
                     for drive in &drives {
@@ -1725,17 +1805,32 @@ impl OnyxExplorer {
                         }
                         icons.push((key, icon));
                     }
+                    for conn in &network_connections {
+                        let root = conn.root_path();
+                        let key = path_icon_key(&root);
+                        if !icons.iter().any(|(existing, _)| existing == &key) {
+                            let icon =
+                                extract_drive_icon_rgba(&root, onyx_core::DriveKind::Network);
+                            icons.push((key, icon));
+                        }
+                    }
                     if dirty {
                         let _ = disk_cache.save();
                     }
-                    let _ = drives_tx.send((drives, icons));
+                    let _ = drives_tx.send((drives, network_connections, icons));
                 });
-                let Ok((drives, drive_icons)) = drives_rx.await else {
+                let Ok((drives, network_connections, drive_icons)) = drives_rx.await else {
                     continue;
                 };
                 let alive = this
                     .update(cx, |explorer, cx| {
-                        explorer.handle_drive_change_event(event, drives, drive_icons, cx);
+                        explorer.handle_drive_change_event(
+                            event,
+                            drives,
+                            network_connections,
+                            drive_icons,
+                            cx,
+                        );
                     })
                     .is_ok();
                 if !alive {
@@ -1752,10 +1847,12 @@ impl OnyxExplorer {
         &mut self,
         event: DriveChangeEvent,
         drives: Vec<DriveInfo>,
+        network_connections: Vec<NetworkConnection>,
         drive_icons: Vec<(String, Option<RgbaIcon>)>,
         cx: &mut Context<Self>,
     ) {
         self.drives = drives;
+        self.network_connections = network_connections;
         self.icons.insert_batch(drive_icons);
         self.status_message = Some(drive_change_status_message(&event));
 
@@ -2258,6 +2355,74 @@ impl OnyxExplorer {
     }
 
     #[must_use]
+    pub fn pane_view_mode(&self, pane: PaneId) -> ViewMode {
+        match pane {
+            PaneId::Primary => self.view_mode,
+            PaneId::Secondary => self.secondary.view_mode,
+        }
+    }
+
+    #[must_use]
+    pub fn pane_grid_size(&self, pane: PaneId) -> GridSize {
+        match pane {
+            PaneId::Primary => self.grid_size,
+            PaneId::Secondary => self.secondary.grid_size,
+        }
+    }
+
+    #[must_use]
+    pub fn pane_group_by(&self, pane: PaneId) -> GroupByMode {
+        match pane {
+            PaneId::Primary => self.group_by,
+            PaneId::Secondary => self.secondary.group_by,
+        }
+    }
+
+    #[must_use]
+    pub fn pane_columns(&self, pane: PaneId) -> &ColumnConfig {
+        match pane {
+            PaneId::Primary => &self.columns,
+            PaneId::Secondary => &self.secondary.columns,
+        }
+    }
+
+    fn pane_columns_mut(&mut self, pane: PaneId) -> &mut ColumnConfig {
+        match pane {
+            PaneId::Primary => &mut self.columns,
+            PaneId::Secondary => &mut self.secondary.columns,
+        }
+    }
+
+    #[must_use]
+    pub fn pane_has_folder_override(&self, pane: PaneId) -> bool {
+        let path = self.pane_path(pane);
+        !Self::is_recycle_bin_path(path)
+            && self.folder_views.contains_key(&normalize_folder_key(path))
+    }
+
+    #[must_use]
+    pub fn pane_tree_mode_active(&self, pane: PaneId) -> bool {
+        if self.pane_view_mode(pane) == ViewMode::Grid
+            || self.pane_group_by(pane) != GroupByMode::None
+            || !self.search_query.trim().is_empty()
+        {
+            return false;
+        }
+        match pane {
+            PaneId::Primary => self.list_mode == ListMode::Browse && !self.is_recycle_bin_mode(),
+            PaneId::Secondary => !Self::is_recycle_bin_path(&self.secondary.path),
+        }
+    }
+
+    #[must_use]
+    pub fn pane_tree_rows(&self, pane: PaneId) -> &[TreeRow] {
+        match pane {
+            PaneId::Primary => &self.tree_rows,
+            PaneId::Secondary => &self.secondary.tree_rows,
+        }
+    }
+
+    #[must_use]
     pub fn pane_grid_scroll(&self, pane: PaneId) -> &UniformListScrollHandle {
         match pane {
             PaneId::Primary => &self.grid_scroll_handle,
@@ -2340,7 +2505,7 @@ impl OnyxExplorer {
         line_height: f32,
         cx: &mut Context<Self>,
     ) {
-        if self.view_mode == ViewMode::Grid {
+        if self.pane_view_mode(pane) == ViewMode::Grid {
             return;
         }
         let delta = wheel_pixels(&event.delta, line_height);
@@ -2602,20 +2767,18 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    // ---- Details column resize ----
+    // ---- Details column resize & configuration ----
 
     pub fn begin_column_resize(
         &mut self,
-        column: file_pane::DetailColumn,
+        pane: PaneId,
+        column: FileColumn,
         x: f32,
         cx: &mut Context<Self>,
     ) {
-        let start_width = match column {
-            file_pane::DetailColumn::Date => self.col_date_width,
-            file_pane::DetailColumn::Type => self.col_type_width,
-            file_pane::DetailColumn::Size => self.col_size_width,
-        };
+        let start_width = self.pane_columns(pane).width_for(column);
         self.column_resize = Some(file_pane::ActiveColumnResize {
+            pane,
             column,
             start_x: x,
             start_width,
@@ -2630,22 +2793,18 @@ impl OnyxExplorer {
         // Dragging a right-aligned column's left divider leftward widens the column.
         let candidate = resize.start_width - (x - resize.start_x);
         self.layout_touched = true;
-        match resize.column {
-            file_pane::DetailColumn::Date => {
-                self.col_date_width = onyx_config::clamp_col_date_width(candidate);
-            }
-            file_pane::DetailColumn::Type => {
-                self.col_type_width = onyx_config::clamp_col_type_width(candidate);
-            }
-            file_pane::DetailColumn::Size => {
-                self.col_size_width = onyx_config::clamp_col_size_width(candidate);
-            }
-        }
+        self.pane_columns_mut(resize.pane)
+            .set_width(resize.column, candidate);
         cx.notify();
     }
 
     pub fn end_column_resize(&mut self, cx: &mut Context<Self>) {
-        if self.column_resize.take().is_some() {
+        if let Some(resize) = self.column_resize.take() {
+            if !self.pane_has_folder_override(resize.pane) {
+                self.default_columns = self.pane_columns(resize.pane).clone();
+            } else {
+                self.record_folder_override_in(resize.pane);
+            }
             self.persist_session();
             cx.notify();
         }
@@ -2655,33 +2814,188 @@ impl OnyxExplorer {
         let Some(resize) = self.column_resize.take() else {
             return;
         };
-        match resize.column {
-            file_pane::DetailColumn::Date => self.col_date_width = resize.start_width,
-            file_pane::DetailColumn::Type => self.col_type_width = resize.start_width,
-            file_pane::DetailColumn::Size => self.col_size_width = resize.start_width,
-        }
+        self.pane_columns_mut(resize.pane)
+            .set_width(resize.column, resize.start_width);
         cx.notify();
     }
 
-    pub fn reset_detail_column_width(
+    pub fn reset_detail_column_width_in(
         &mut self,
-        column: file_pane::DetailColumn,
+        pane: PaneId,
+        column: FileColumn,
         cx: &mut Context<Self>,
     ) {
+        let Some(default_w) = column.default_width() else {
+            return;
+        };
         self.layout_touched = true;
-        match column {
-            file_pane::DetailColumn::Date => {
-                self.col_date_width = onyx_config::DEFAULT_COL_DATE_WIDTH;
-            }
-            file_pane::DetailColumn::Type => {
-                self.col_type_width = onyx_config::DEFAULT_COL_TYPE_WIDTH;
-            }
-            file_pane::DetailColumn::Size => {
-                self.col_size_width = onyx_config::DEFAULT_COL_SIZE_WIDTH;
-            }
-        }
+        self.pane_columns_mut(pane).set_width(column, default_w);
+        self.record_folder_override_in(pane);
         self.persist_session();
         cx.notify();
+    }
+
+    pub fn open_column_header_context_menu(
+        &mut self,
+        pane: PaneId,
+        column: Option<FileColumn>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_pane(pane, window, cx);
+        let columns = self.pane_columns(pane).clone();
+        let has_override = self.pane_has_folder_override(pane);
+        self.context_menu = Some(ContextMenuState::new(
+            ContextMenuTarget::ColumnHeader {
+                pane,
+                column,
+                columns,
+                has_folder_override: has_override,
+            },
+            f32::from(position.x),
+            f32::from(position.y),
+            self.can_paste,
+        ));
+        a11y::open_modal(self, ModalSurface::ContextMenu, 0, window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_column_in(&mut self, pane: PaneId, column: FileColumn, cx: &mut Context<Self>) {
+        if !self.pane_columns_mut(pane).toggle_visible(column) {
+            return;
+        }
+        self.layout_touched = true;
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        cx.notify();
+    }
+
+    pub fn move_column_in(
+        &mut self,
+        pane: PaneId,
+        column: FileColumn,
+        left: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if left {
+            self.pane_columns_mut(pane).move_left(column)
+        } else {
+            self.pane_columns_mut(pane).move_right(column)
+        };
+        if !changed {
+            return;
+        }
+        self.layout_touched = true;
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        cx.notify();
+    }
+
+    pub fn reset_column_widths_in(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.layout_touched = true;
+        *self.pane_columns_mut(pane) = ColumnConfig::default();
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        self.status_message = Some("Column layout reset to defaults.".to_string());
+        cx.notify();
+    }
+
+    pub fn reset_folder_view_in(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let path = self.pane_path(pane).to_path_buf();
+        if Self::is_recycle_bin_path(&path) {
+            return;
+        }
+        let key = normalize_folder_key(&path);
+        let removed = self.folder_views.remove(&key).is_some();
+        self.apply_resolved_view_for(pane, &path);
+        self.apply_filter_and_sort();
+        if self.pane_view_mode(pane) == ViewMode::Grid {
+            self.queue_thumbnails(cx);
+        } else {
+            self.thumbnail_cancel.cancel();
+        }
+        if removed {
+            self.persist_session();
+        }
+        self.status_message = Some("Reset folder view to defaults.".to_string());
+        cx.notify();
+    }
+
+    fn global_view_mode(&self) -> ViewMode {
+        if matches!(self.config.default_view, ViewMode::Grid) {
+            ViewMode::Grid
+        } else {
+            ViewMode::Details
+        }
+    }
+
+    fn apply_resolved_view_for(&mut self, pane: PaneId, path: &Path) {
+        let (view_mode, grid_size, sort_spec, group_by, columns) =
+            if Self::is_recycle_bin_path(path) {
+                (
+                    self.global_view_mode(),
+                    self.config.grid_size,
+                    SortSpec::default(),
+                    GroupByMode::None,
+                    self.default_columns.clone(),
+                )
+            } else {
+                resolve_folder_view_from(
+                    &self.folder_views,
+                    path,
+                    self.global_view_mode(),
+                    self.config.grid_size,
+                    &self.default_columns,
+                )
+            };
+        match pane {
+            PaneId::Primary => {
+                self.view_mode = view_mode;
+                self.grid_size = grid_size;
+                self.sort_spec = sort_spec;
+                self.group_by = group_by;
+                self.collapsed_groups.clear();
+                self.columns = columns;
+                if let Some(tab) = self.tabs.active_tab_mut() {
+                    tab.sort = sort_spec;
+                }
+            }
+            PaneId::Secondary => {
+                self.secondary.view_mode = view_mode;
+                self.secondary.grid_size = grid_size;
+                self.secondary.sort_spec = sort_spec;
+                self.secondary.group_by = group_by;
+                self.secondary.collapsed_groups.clear();
+                self.secondary.columns = columns;
+                if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+                    tab.sort = sort_spec;
+                }
+            }
+        }
+    }
+
+    fn record_folder_override_in(&mut self, pane: PaneId) {
+        let path = self.pane_path(pane).to_path_buf();
+        if path.as_os_str().is_empty() || Self::is_recycle_bin_path(&path) {
+            return;
+        }
+        let global_view = self.global_view_mode();
+        let global_grid = self.config.grid_size;
+        let view_mode = self.pane_view_mode(pane);
+        let grid_size = self.pane_grid_size(pane);
+        let sort_spec = self.pane_sort_spec(pane);
+        let group_by = self.pane_group_by(pane);
+        let pane_cols = self.pane_columns(pane).clone();
+        let ov = FolderViewOverride {
+            view_mode: (view_mode != global_view).then_some(view_mode),
+            grid_size: (grid_size != global_grid).then_some(grid_size),
+            sort: (sort_spec != SortSpec::default()).then_some(sort_spec),
+            group_by: (group_by != GroupByMode::None).then_some(group_by),
+            columns: (pane_cols != self.default_columns).then_some(pane_cols),
+            last_used_secs: 0,
+        };
+        set_folder_view_in_map(&mut self.folder_views, &path, ov);
     }
 
     // ---- Tab drag-to-reorder ----
@@ -2843,9 +3157,15 @@ impl OnyxExplorer {
 
             let known_folders = enumerate_known_folders();
             let drives = enumerate_drives();
+            let network_connections = enumerate_network_connections().unwrap_or_default();
 
-            let mut sidebar_icons =
-                Vec::with_capacity(favorites.len() + known_folders.len() + drives.len() + 3);
+            let mut sidebar_icons = Vec::with_capacity(
+                favorites.len()
+                    + known_folders.len()
+                    + drives.len()
+                    + network_connections.len()
+                    + 3,
+            );
             for fav in &favorites {
                 let key = path_icon_key(&fav.path);
                 let path = fav.path.clone();
@@ -2877,6 +3197,18 @@ impl OnyxExplorer {
                     || extract_drive_icon_rgba(&root, kind),
                 ));
             }
+            for conn in &network_connections {
+                let root = conn.root_path();
+                let key = path_icon_key(&root);
+                if !sidebar_icons.iter().any(|(k, _)| k == &key) {
+                    sidebar_icons.push(resolve_cached_sidebar_icon(
+                        key,
+                        &mut icon_disk_cache,
+                        &mut icon_cache_dirty,
+                        || extract_drive_icon_rgba(&root, onyx_core::DriveKind::Network),
+                    ));
+                }
+            }
 
             let home_key = path_icon_key(&home_path);
             if !sidebar_icons.iter().any(|(k, _)| k == &home_key) {
@@ -2907,6 +3239,7 @@ impl OnyxExplorer {
                 size_store,
                 known_folders,
                 drives,
+                network_connections,
                 sidebar_icons,
             ));
         });
@@ -2918,6 +3251,7 @@ impl OnyxExplorer {
                 size_store,
                 known_folders,
                 drives,
+                network_connections,
                 sidebar_icons,
             )) = rx.await
             else {
@@ -2929,6 +3263,7 @@ impl OnyxExplorer {
                 explorer.folder_size_store = size_store;
                 explorer.known_folders = known_folders;
                 explorer.drives = drives;
+                explorer.network_connections = network_connections;
                 explorer.icons.insert_batch(sidebar_icons);
                 explorer.refresh_recycle_bin_icons(cx);
 
@@ -3471,9 +3806,11 @@ impl OnyxExplorer {
             self.load_recycle_bin(record_history, cx);
             return;
         }
-        if !same_path(&path, self.current_path()) {
+        let same_root = same_path(&path, self.current_path());
+        if !same_root {
             self.context_menu = None;
             self.reset_list_scroll(PaneId::Primary);
+            self.cancel_all_tree_loads(PaneId::Primary);
         }
         if self
             .watched_path
@@ -3487,6 +3824,7 @@ impl OnyxExplorer {
         self.cancel_token.cancel();
         self.folder_size_cancel.cancel();
         self.thumbnail_cancel.cancel();
+        self.cancel_all_tree_loads(PaneId::Primary);
         let cancel = CancellationToken::new();
         self.cancel_token = cancel.clone();
         self.folder_size_cancel = cancel.child_token();
@@ -3499,8 +3837,8 @@ impl OnyxExplorer {
 
         if let Some(tab) = self.tabs.active_tab_mut() {
             tab.navigate(path.clone(), record_history);
-            self.sort_spec = tab.sort;
         }
+        self.apply_resolved_view_for(PaneId::Primary, &path);
         // Navigating away ends the search list. The query stays in the box and
         // keeps filtering the new folder, which is what the browse list does.
         if self.list_mode == ListMode::Search {
@@ -3533,19 +3871,29 @@ impl OnyxExplorer {
 
         if use_cache && let Some(mut cached) = self.directories.get(&path) {
             sort_entries(&mut cached, self.sort_spec);
+            if same_root {
+                self.tree_state.update_root_entries(cached.clone());
+            } else {
+                self.tree_state.set_root(path.clone(), cached.clone());
+            }
             self.all_entries = cached;
             self.apply_filter_and_sort();
             self.apply_pending_selection(cx);
             self.queue_entry_icons(cx);
             self.queue_thumbnails(cx);
         } else if use_cache {
+            if !same_root {
+                self.tree_state.set_root(path.clone(), Vec::new());
+            }
             self.all_entries.clear();
             self.entries.clear();
+            self.tree_rows.clear();
         }
 
         self.ensure_led_animation(cx);
         cx.notify();
 
+        let bare_server = bare_unc_server(&path);
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -3556,12 +3904,20 @@ impl OnyxExplorer {
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn(async move {
-            let result = FsEngine::new()
-                .enumerate_dir(path_for_task, generation, options, cancel)
-                .await;
-            let _ = tx.send(result);
-        });
+        if let Some(server) = bare_server {
+            runtime.spawn_blocking(move || {
+                let result = enumerate_server_shares(&server, false)
+                    .map(|shares| shares.into_iter().map(remote_share_to_entry).collect());
+                let _ = tx.send(result);
+            });
+        } else {
+            runtime.spawn(async move {
+                let result = FsEngine::new()
+                    .enumerate_dir(path_for_task, generation, options, cancel)
+                    .await;
+                let _ = tx.send(result);
+            });
+        }
 
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -3575,10 +3931,19 @@ impl OnyxExplorer {
                 match result {
                     Ok(mut entries) => {
                         sort_entries(&mut entries, explorer.sort_spec);
-                        explorer.directories.put(path, entries.clone());
+                        explorer.directories.put(path.clone(), entries.clone());
+                        let kept_root = same_path(explorer.tree_state.root(), &path);
+                        if kept_root {
+                            explorer.tree_state.update_root_entries(entries.clone());
+                        } else {
+                            explorer.tree_state.set_root(path, entries.clone());
+                        }
                         explorer.all_entries = entries;
                         explorer.error_message = None;
                         explorer.apply_filter_and_sort();
+                        if kept_root && !use_cache {
+                            explorer.refresh_expanded_tree_subtrees(PaneId::Primary, cx);
+                        }
                         explorer.apply_pending_selection(cx);
                         explorer.queue_entry_icons(cx);
                         explorer.queue_folder_sizes(cx);
@@ -3588,6 +3953,7 @@ impl OnyxExplorer {
                     Err(err) => {
                         explorer.all_entries.clear();
                         explorer.entries.clear();
+                        explorer.tree_rows.clear();
                         explorer.error_message = Some(err.to_string());
                     }
                 }
@@ -3778,6 +4144,10 @@ impl OnyxExplorer {
         self.cancel_token.cancel();
         self.folder_size_cancel.cancel();
         self.thumbnail_cancel.cancel();
+        self.cancel_all_tree_loads(PaneId::Primary);
+        self.tree_state
+            .set_root(Self::recycle_bin_path(), Vec::new());
+        self.tree_rows.clear();
         let cancel = CancellationToken::new();
         self.cancel_token = cancel.clone();
         self.folder_size_cancel = cancel.child_token();
@@ -3790,8 +4160,8 @@ impl OnyxExplorer {
 
         if let Some(tab) = self.tabs.active_tab_mut() {
             tab.navigate(Self::recycle_bin_path(), record_history);
-            self.sort_spec = tab.sort;
         }
+        self.apply_resolved_view_for(PaneId::Primary, &Self::recycle_bin_path());
         // The bin is a list source of its own: neither a search result nor the browse
         // list of a folder on disk.
         self.cancel_list_search();
@@ -4474,7 +4844,9 @@ impl OnyxExplorer {
                 }
             }
         }
-        self.apply_filter_and_sort();
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        self.apply_filter_and_sort_preserving_selection();
         cx.notify();
     }
 
@@ -4485,30 +4857,437 @@ impl OnyxExplorer {
             return;
         }
         let needle = self.search_query.trim();
-        let mut primary = build_view_entries(
+        let primary_filtered = build_view_entries(
             &self.all_entries,
             self.sort_spec,
             needle,
             &self.folder_sizes,
         );
-        let mut secondary = build_view_entries(
+        if self.pane_tree_mode_active(PaneId::Primary) {
+            self.tree_state.update_root_entries(primary_filtered);
+            let sizes = self.folder_size_snapshot();
+            self.tree_rows = self.tree_state.flatten(self.sort_spec, &sizes);
+            self.entries = self.tree_rows.iter().map(|r| r.entry.clone()).collect();
+        } else {
+            self.tree_rows.clear();
+            self.entries = if self.group_by != GroupByMode::None {
+                group_entries(&primary_filtered, self.group_by)
+                    .into_iter()
+                    .flat_map(|g| g.entries)
+                    .collect()
+            } else {
+                primary_filtered
+            };
+        }
+
+        let secondary_filtered = build_view_entries(
             &self.secondary.all_entries,
             self.secondary.sort_spec,
             needle,
             &self.folder_sizes,
         );
-        if self.group_by != GroupByMode::None {
-            primary = group_entries(&primary, self.group_by)
-                .into_iter()
-                .flat_map(|g| g.entries)
+        if self.pane_tree_mode_active(PaneId::Secondary) {
+            self.secondary
+                .tree_state
+                .update_root_entries(secondary_filtered);
+            let sizes = self.folder_size_snapshot();
+            self.secondary.tree_rows = self
+                .secondary
+                .tree_state
+                .flatten(self.secondary.sort_spec, &sizes);
+            self.secondary.entries = self
+                .secondary
+                .tree_rows
+                .iter()
+                .map(|r| r.entry.clone())
                 .collect();
-            secondary = group_entries(&secondary, self.group_by)
-                .into_iter()
-                .flat_map(|g| g.entries)
-                .collect();
+        } else {
+            self.secondary.tree_rows.clear();
+            self.secondary.entries = if self.secondary.group_by != GroupByMode::None {
+                group_entries(&secondary_filtered, self.secondary.group_by)
+                    .into_iter()
+                    .flat_map(|g| g.entries)
+                    .collect()
+            } else {
+                secondary_filtered
+            };
         }
-        self.entries = primary;
-        self.secondary.entries = secondary;
+    }
+
+    fn apply_filter_and_sort_preserving_selection(&mut self) {
+        let primary_sel = self.capture_pane_selection_paths(PaneId::Primary);
+        let secondary_sel = self.capture_pane_selection_paths(PaneId::Secondary);
+        self.apply_filter_and_sort();
+        self.restore_pane_selection_paths(PaneId::Primary, primary_sel, None);
+        self.restore_pane_selection_paths(PaneId::Secondary, secondary_sel, None);
+    }
+
+    fn folder_size_snapshot(&self) -> HashMap<PathBuf, u64> {
+        let mut sizes = HashMap::new();
+        for entry in &self.all_entries {
+            if entry.is_dir()
+                && let Some(cached) = self.folder_sizes.get(&entry.path)
+            {
+                sizes.insert(entry.path.clone(), cached.total_bytes);
+            }
+        }
+        for row in &self.tree_rows {
+            if row.entry.is_dir()
+                && let Some(cached) = self.folder_sizes.get(&row.entry.path)
+            {
+                sizes.insert(row.entry.path.clone(), cached.total_bytes);
+            }
+        }
+        for entry in &self.secondary.all_entries {
+            if entry.is_dir()
+                && let Some(cached) = self.folder_sizes.get(&entry.path)
+            {
+                sizes.insert(entry.path.clone(), cached.total_bytes);
+            }
+        }
+        for row in &self.secondary.tree_rows {
+            if row.entry.is_dir()
+                && let Some(cached) = self.folder_sizes.get(&row.entry.path)
+            {
+                sizes.insert(row.entry.path.clone(), cached.total_bytes);
+            }
+        }
+        sizes
+    }
+
+    fn capture_pane_selection_paths(&self, pane: PaneId) -> (Vec<PathBuf>, Option<PathBuf>) {
+        let entries = self.pane_entries(pane);
+        let selected_paths: Vec<PathBuf> = self
+            .pane_selection(pane)
+            .indices()
+            .iter()
+            .filter_map(|&idx| entries.get(idx).map(|e| e.path.clone()))
+            .collect();
+        let lead_path = self
+            .pane_selected_index(pane)
+            .and_then(|idx| entries.get(idx).map(|e| e.path.clone()));
+        (selected_paths, lead_path)
+    }
+
+    fn restore_pane_selection_paths(
+        &mut self,
+        pane: PaneId,
+        captured: (Vec<PathBuf>, Option<PathBuf>),
+        fallback_path: Option<&Path>,
+    ) {
+        let (selected_paths, lead_path) = captured;
+        let entries = self.pane_entries(pane);
+        let mut indices = BTreeSet::new();
+        for path in &selected_paths {
+            if let Some(pos) = entries.iter().position(|e| same_path(&e.path, path)) {
+                indices.insert(pos);
+            }
+        }
+        let mut lead_idx = lead_path
+            .as_deref()
+            .and_then(|lp| entries.iter().position(|e| same_path(&e.path, lp)));
+        if indices.is_empty()
+            && let Some(fb) = fallback_path
+            && let Some(pos) = entries.iter().position(|e| same_path(&e.path, fb))
+        {
+            indices.insert(pos);
+            lead_idx = Some(pos);
+        }
+        let next_lead = lead_idx.or_else(|| indices.iter().next().copied());
+        if let Some(anchor) = next_lead {
+            self.pane_selection_mut(pane)
+                .apply_marquee(indices, &BTreeSet::new(), false);
+            match pane {
+                PaneId::Primary => self.selected_index = Some(anchor),
+                PaneId::Secondary => self.secondary.selected_index = Some(anchor),
+            }
+        } else {
+            self.clear_pane_selection(pane);
+        }
+    }
+
+    fn sync_tree_view_in(
+        &mut self,
+        pane: PaneId,
+        captured: (Vec<PathBuf>, Option<PathBuf>),
+        fallback_path: Option<&Path>,
+    ) {
+        let sizes = self.folder_size_snapshot();
+        match pane {
+            PaneId::Primary => {
+                if self.pane_tree_mode_active(PaneId::Primary) {
+                    self.tree_rows = self.tree_state.flatten(self.sort_spec, &sizes);
+                    self.entries = self.tree_rows.iter().map(|r| r.entry.clone()).collect();
+                } else {
+                    self.tree_rows.clear();
+                }
+            }
+            PaneId::Secondary => {
+                if self.pane_tree_mode_active(PaneId::Secondary) {
+                    self.secondary.tree_rows = self
+                        .secondary
+                        .tree_state
+                        .flatten(self.secondary.sort_spec, &sizes);
+                    self.secondary.entries = self
+                        .secondary
+                        .tree_rows
+                        .iter()
+                        .map(|r| r.entry.clone())
+                        .collect();
+                } else {
+                    self.secondary.tree_rows.clear();
+                }
+            }
+        }
+        self.restore_pane_selection_paths(pane, captured, fallback_path);
+    }
+
+    fn cancel_all_tree_loads(&mut self, pane: PaneId) {
+        let map = match pane {
+            PaneId::Primary => &mut self.tree_cancel,
+            PaneId::Secondary => &mut self.secondary.tree_cancel,
+        };
+        let cancelled: Vec<(PathBuf, GenerationId)> = map
+            .drain()
+            .map(|(path, (gen_id, token))| {
+                token.cancel();
+                (path, gen_id)
+            })
+            .collect();
+        let tree_state = match pane {
+            PaneId::Primary => &mut self.tree_state,
+            PaneId::Secondary => &mut self.secondary.tree_state,
+        };
+        for (path, gen_id) in cancelled {
+            tree_state.clear_loading(&path, gen_id);
+        }
+    }
+
+    fn refresh_expanded_tree_subtrees(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        if !self.pane_tree_mode_active(pane) {
+            return;
+        }
+        let expanded = match pane {
+            PaneId::Primary => self.tree_state.expanded_dirs(),
+            PaneId::Secondary => self.secondary.tree_state.expanded_dirs(),
+        };
+        for subdir in expanded {
+            self.directories.invalidate(&subdir);
+            self.refresh_tree_subtree(pane, subdir, cx);
+        }
+    }
+
+    /// Expands or collapses a folder inline inside Details tree view.
+    pub fn toggle_tree_folder(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        depth: usize,
+        recursive: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pane_tree_mode_active(pane) {
+            return;
+        }
+        let captured = self.capture_pane_selection_paths(pane);
+        let expanded = match pane {
+            PaneId::Primary => self.tree_state.is_expanded(&path),
+            PaneId::Secondary => self.secondary.tree_state.is_expanded(&path),
+        };
+        if expanded {
+            let collapsed_paths = match pane {
+                PaneId::Primary => self.tree_state.collapse(&path, recursive),
+                PaneId::Secondary => self.secondary.tree_state.collapse(&path, recursive),
+            };
+            let tree_cancel = match pane {
+                PaneId::Primary => &mut self.tree_cancel,
+                PaneId::Secondary => &mut self.secondary.tree_cancel,
+            };
+            for p in collapsed_paths {
+                if let Some((_, tok)) = tree_cancel.remove(&p) {
+                    tok.cancel();
+                }
+            }
+            self.sync_tree_view_in(pane, captured, Some(&path));
+            self.update_preview(cx);
+            cx.notify();
+            return;
+        }
+
+        let (gen_val, parent_cancel) = match pane {
+            PaneId::Primary => {
+                self.tree_generation = self.tree_generation.next();
+                (self.tree_generation, self.cancel_token.clone())
+            }
+            PaneId::Secondary => {
+                self.secondary.tree_generation = self.secondary.tree_generation.next();
+                (
+                    self.secondary.tree_generation,
+                    self.secondary.cancel_token.clone(),
+                )
+            }
+        };
+        let action = match pane {
+            PaneId::Primary => self.tree_state.expand(&path, depth, gen_val),
+            PaneId::Secondary => self.secondary.tree_state.expand(&path, depth, gen_val),
+        };
+        match action {
+            TreeToggleAction::NeedsLoad {
+                path: target,
+                generation,
+            } => {
+                if let Some(mut cached) = self.directories.get(&target) {
+                    let sort = self.pane_sort_spec(pane);
+                    sort_entries(&mut cached, sort);
+                    let applied = match pane {
+                        PaneId::Primary => {
+                            self.tree_state
+                                .apply_loaded_children(&target, generation, Ok(cached))
+                        }
+                        PaneId::Secondary => self.secondary.tree_state.apply_loaded_children(
+                            &target,
+                            generation,
+                            Ok(cached),
+                        ),
+                    };
+                    if applied {
+                        self.sync_tree_view_in(pane, captured, None);
+                        self.queue_entry_icons(cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+                self.sync_tree_view_in(pane, captured, None);
+                self.spawn_tree_subtree_load(pane, target, generation, parent_cancel, cx);
+                cx.notify();
+            }
+            TreeToggleAction::AlreadyLoaded => {
+                self.sync_tree_view_in(pane, captured, None);
+                self.queue_entry_icons(cx);
+                cx.notify();
+            }
+            TreeToggleAction::Collapsed | TreeToggleAction::Ignored => {}
+        }
+    }
+
+    fn spawn_tree_subtree_load(
+        &mut self,
+        pane: PaneId,
+        target: PathBuf,
+        generation: GenerationId,
+        parent_cancel: CancellationToken,
+        cx: &mut Context<Self>,
+    ) {
+        let child_cancel = parent_cancel.child_token();
+        let tree_cancel = match pane {
+            PaneId::Primary => &mut self.tree_cancel,
+            PaneId::Secondary => &mut self.secondary.tree_cancel,
+        };
+        if let Some((_, prev)) =
+            tree_cancel.insert(target.clone(), (generation, child_cancel.clone()))
+        {
+            prev.cancel();
+        }
+        let sort = self.pane_sort_spec(pane);
+        let options = EnumerationOptions {
+            show_hidden: self.show_hidden,
+            show_system: self.config.show_system,
+            sort,
+            ..EnumerationOptions::default()
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let task_target = target.clone();
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn(async move {
+            let result = FsEngine::new()
+                .enumerate_dir(task_target, generation, options, child_cancel)
+                .await;
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                let remove_token =
+                    |map: &mut HashMap<PathBuf, (GenerationId, CancellationToken)>| {
+                        if map
+                            .get(&target)
+                            .is_some_and(|(pending_gen, _)| *pending_gen == generation)
+                        {
+                            map.remove(&target);
+                        }
+                    };
+                match pane {
+                    PaneId::Primary => remove_token(&mut explorer.tree_cancel),
+                    PaneId::Secondary => remove_token(&mut explorer.secondary.tree_cancel),
+                }
+
+                let captured = explorer.capture_pane_selection_paths(pane);
+                if matches!(&result, Err(OnyxError::Cancelled)) {
+                    let cleared = match pane {
+                        PaneId::Primary => explorer.tree_state.clear_loading(&target, generation),
+                        PaneId::Secondary => explorer
+                            .secondary
+                            .tree_state
+                            .clear_loading(&target, generation),
+                    };
+                    if cleared {
+                        explorer.sync_tree_view_in(pane, captured, None);
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                let sort = explorer.pane_sort_spec(pane);
+                let mapped = match result {
+                    Ok(mut entries) => {
+                        sort_entries(&mut entries, sort);
+                        explorer.directories.put(target.clone(), entries.clone());
+                        Ok(entries)
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                let applied = match pane {
+                    PaneId::Primary => explorer
+                        .tree_state
+                        .apply_loaded_children(&target, generation, mapped),
+                    PaneId::Secondary => explorer
+                        .secondary
+                        .tree_state
+                        .apply_loaded_children(&target, generation, mapped),
+                };
+                if !applied {
+                    return;
+                }
+                explorer.sync_tree_view_in(pane, captured, None);
+                explorer.queue_entry_icons(cx);
+                explorer.update_preview(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn collapse_all_tree_folders(&mut self, cx: &mut Context<Self>) {
+        let pane = self.active_pane;
+        if !self.pane_tree_mode_active(pane) {
+            return;
+        }
+        let captured = self.capture_pane_selection_paths(pane);
+        let cleared = match pane {
+            PaneId::Primary => self.tree_state.clear_expanded(),
+            PaneId::Secondary => self.secondary.tree_state.clear_expanded(),
+        };
+        if cleared.is_empty() {
+            return;
+        }
+        self.cancel_all_tree_loads(pane);
+        self.sync_tree_view_in(pane, captured, None);
+        self.update_preview(cx);
+        self.status_message = Some("Collapsed all expanded folders.".to_string());
+        cx.notify();
     }
 
     /// Short display label for a [`GroupByMode`].
@@ -4525,16 +5304,28 @@ impl OnyxExplorer {
 
     /// Cycles the active Group-By mode (`None -> Kind -> Extension -> ModifiedDate -> Size -> None`).
     pub fn cycle_group_by(&mut self, cx: &mut Context<Self>) {
-        self.group_by = match self.group_by {
+        let pane = self.active_pane;
+        let next = match self.pane_group_by(pane) {
             GroupByMode::None => GroupByMode::Kind,
             GroupByMode::Kind => GroupByMode::Extension,
             GroupByMode::Extension => GroupByMode::ModifiedDate,
             GroupByMode::ModifiedDate => GroupByMode::Size,
             GroupByMode::Size => GroupByMode::None,
         };
-        self.collapsed_groups.clear();
-        self.apply_filter_and_sort();
-        self.status_message = Some(match self.group_by {
+        match pane {
+            PaneId::Primary => {
+                self.group_by = next;
+                self.collapsed_groups.clear();
+            }
+            PaneId::Secondary => {
+                self.secondary.group_by = next;
+                self.secondary.collapsed_groups.clear();
+            }
+        }
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        self.apply_filter_and_sort_preserving_selection();
+        self.status_message = Some(match next {
             GroupByMode::None => "Grouping turned off.".to_string(),
             mode => format!("Grouped by {}.", Self::group_by_label(mode)),
         });
@@ -4542,27 +5333,42 @@ impl OnyxExplorer {
     }
 
     /// Toggles whether a group section header is collapsed in Details view.
-    pub fn toggle_group_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_groups.remove(key) {
-            self.collapsed_groups.insert(key.to_string());
+    pub fn toggle_group_collapsed_in(&mut self, pane: PaneId, key: &str, cx: &mut Context<Self>) {
+        let set = match pane {
+            PaneId::Primary => &mut self.collapsed_groups,
+            PaneId::Secondary => &mut self.secondary.collapsed_groups,
+        };
+        if !set.remove(key) {
+            set.insert(key.to_string());
         }
         cx.notify();
     }
 
     /// Returns whether the given group key is currently collapsed.
     #[must_use]
-    pub fn is_group_collapsed(&self, key: &str) -> bool {
-        self.collapsed_groups.contains(key)
+    pub fn is_group_collapsed_in(&self, pane: PaneId, key: &str) -> bool {
+        match pane {
+            PaneId::Primary => self.collapsed_groups.contains(key),
+            PaneId::Secondary => self.secondary.collapsed_groups.contains(key),
+        }
     }
 
     pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        self.view_mode = match self.view_mode {
+        let pane = self.active_pane;
+        let next = match self.pane_view_mode(pane) {
             ViewMode::Details | ViewMode::List => ViewMode::Grid,
             ViewMode::Grid => ViewMode::Details,
         };
-        self.config.default_view = self.view_mode;
-        self.persist_config();
-        if self.view_mode == ViewMode::Grid {
+        match pane {
+            PaneId::Primary => self.view_mode = next,
+            PaneId::Secondary => self.secondary.view_mode = next,
+        }
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        self.apply_filter_and_sort_preserving_selection();
+        if self.pane_view_mode(PaneId::Primary) == ViewMode::Grid
+            || (self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid)
+        {
             self.queue_thumbnails(cx);
         } else {
             self.thumbnail_cancel.cancel();
@@ -4897,9 +5703,8 @@ impl OnyxExplorer {
             preview_width: self.preview_width,
             preview_side: self.preview_side,
             pane_split_ratio: self.pane_split_ratio,
-            col_date_width: self.col_date_width,
-            col_type_width: self.col_type_width,
-            col_size_width: self.col_size_width,
+            columns: self.default_columns.clone(),
+            folder_views: self.folder_views.clone(),
             collapsed_groups: self.collapsed_sidebar_groups.iter().cloned().collect(),
             viewport_size: self.viewport_size,
         }
@@ -4933,9 +5738,11 @@ impl OnyxExplorer {
         use_cache: bool,
         cx: &mut Context<Self>,
     ) {
+        let same_root = same_path(&path, &self.secondary.path);
         self.reset_list_scroll(PaneId::Secondary);
         self.secondary.cancel_token.cancel();
         self.secondary.folder_size_cancel.cancel();
+        self.cancel_all_tree_loads(PaneId::Secondary);
         let cancel = CancellationToken::new();
         self.secondary.cancel_token = cancel.clone();
         self.secondary.folder_size_cancel = cancel.child_token();
@@ -4947,6 +5754,7 @@ impl OnyxExplorer {
         if record_history {
             self.secondary.history.push(path.clone());
         }
+        self.apply_resolved_view_for(PaneId::Secondary, &path);
         let sec_hist = self.secondary.history.clone();
         let sec_sort = self.secondary.sort_spec;
         if let Some(tab) = self.secondary.tabs.active_tab_mut() {
@@ -4978,18 +5786,32 @@ impl OnyxExplorer {
 
         if use_cache && let Some(mut cached) = self.directories.get(&path) {
             sort_entries(&mut cached, self.secondary.sort_spec);
+            if same_root {
+                self.secondary
+                    .tree_state
+                    .update_root_entries(cached.clone());
+            } else {
+                self.secondary
+                    .tree_state
+                    .set_root(path.clone(), cached.clone());
+            }
             self.secondary.all_entries = cached;
             self.apply_filter_and_sort();
             self.apply_secondary_pending_selection(cx);
             self.queue_entry_icons(cx);
             self.queue_thumbnails(cx);
         } else if use_cache {
+            if !same_root {
+                self.secondary.tree_state.set_root(path.clone(), Vec::new());
+            }
             self.secondary.all_entries.clear();
             self.secondary.entries.clear();
+            self.secondary.tree_rows.clear();
         }
 
         cx.notify();
 
+        let bare_server = bare_unc_server(&path);
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -5000,12 +5822,20 @@ impl OnyxExplorer {
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn(async move {
-            let result = FsEngine::new()
-                .enumerate_dir(path_for_task, generation, options, cancel)
-                .await;
-            let _ = tx.send(result);
-        });
+        if let Some(server) = bare_server {
+            runtime.spawn_blocking(move || {
+                let result = enumerate_server_shares(&server, false)
+                    .map(|shares| shares.into_iter().map(remote_share_to_entry).collect());
+                let _ = tx.send(result);
+            });
+        } else {
+            runtime.spawn(async move {
+                let result = FsEngine::new()
+                    .enumerate_dir(path_for_task, generation, options, cancel)
+                    .await;
+                let _ = tx.send(result);
+            });
+        }
 
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -5019,10 +5849,25 @@ impl OnyxExplorer {
                 match result {
                     Ok(mut entries) => {
                         sort_entries(&mut entries, explorer.secondary.sort_spec);
-                        explorer.directories.put(path, entries.clone());
+                        explorer.directories.put(path.clone(), entries.clone());
+                        let kept_root = same_path(explorer.secondary.tree_state.root(), &path);
+                        if kept_root {
+                            explorer
+                                .secondary
+                                .tree_state
+                                .update_root_entries(entries.clone());
+                        } else {
+                            explorer
+                                .secondary
+                                .tree_state
+                                .set_root(path, entries.clone());
+                        }
                         explorer.secondary.all_entries = entries;
                         explorer.secondary.error_message = None;
                         explorer.apply_filter_and_sort();
+                        if kept_root && !use_cache {
+                            explorer.refresh_expanded_tree_subtrees(PaneId::Secondary, cx);
+                        }
                         explorer.apply_secondary_pending_selection(cx);
                         explorer.queue_entry_icons(cx);
                         explorer.queue_folder_sizes_for(PaneId::Secondary, cx);
@@ -5032,6 +5877,7 @@ impl OnyxExplorer {
                     Err(err) => {
                         explorer.secondary.all_entries.clear();
                         explorer.secondary.entries.clear();
+                        explorer.secondary.tree_rows.clear();
                         explorer.secondary.error_message = Some(err.to_string());
                     }
                 }
@@ -5190,7 +6036,7 @@ impl OnyxExplorer {
     /// Returns the window-space bounding rectangle of `pane`'s scrollable file list area.
     #[must_use]
     pub fn pane_content_bounds(&self, pane: PaneId) -> Option<RectF32> {
-        if self.view_mode != ViewMode::Grid {
+        if self.pane_view_mode(pane) != ViewMode::Grid {
             let bounds = self.pane_list_scroll(pane).bounds();
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
@@ -5263,14 +6109,16 @@ impl OnyxExplorer {
             return;
         };
         let entry_count = self.pane_entries(pane).len();
-        let hits = if self.view_mode == ViewMode::Grid {
-            let cols = file_pane::compute_grid_columns_for(bounds.width(), self.grid_size);
+        let pane_view = self.pane_view_mode(pane);
+        let pane_grid = self.pane_grid_size(pane);
+        let hits = if pane_view == ViewMode::Grid {
+            let cols = file_pane::compute_grid_columns_for(bounds.width(), pane_grid);
             marquee_hit_test_grid(
                 rect,
                 bounds,
                 0.0,
                 cols,
-                self.grid_size.row_height(),
+                pane_grid.row_height(),
                 10.0,
                 8.0,
                 entry_count,
@@ -5381,7 +6229,7 @@ impl OnyxExplorer {
         };
         self.secondary.pending_selection = None;
         self.set_single_selection(PaneId::Secondary, index);
-        if self.view_mode != ViewMode::Grid {
+        if self.pane_view_mode(PaneId::Secondary) != ViewMode::Grid {
             self.reveal_list_row(PaneId::Secondary, index, cx);
         }
         self.update_preview(cx);
@@ -5404,7 +6252,7 @@ impl OnyxExplorer {
             }
         };
         self.set_single_selection(pane, next);
-        if self.view_mode != ViewMode::Grid {
+        if self.pane_view_mode(pane) != ViewMode::Grid {
             self.reveal_list_row(pane, next, cx);
         }
         self.update_preview(cx);
@@ -5455,7 +6303,7 @@ impl OnyxExplorer {
             return false;
         };
         self.set_single_selection(pane, idx);
-        if self.view_mode != ViewMode::Grid {
+        if self.pane_view_mode(pane) != ViewMode::Grid {
             self.reveal_list_row(pane, idx, cx);
         }
         self.update_preview(cx);
@@ -5466,7 +6314,14 @@ impl OnyxExplorer {
     // ---- Async Grid Thumbnails (ThumbnailEngine, max 4 workers) ----
 
     fn queue_thumbnails(&mut self, cx: &mut Context<Self>) {
-        if self.view_mode != ViewMode::Grid {
+        let mut panes = Vec::new();
+        if self.pane_view_mode(PaneId::Primary) == ViewMode::Grid {
+            panes.push(PaneId::Primary);
+        }
+        if self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid {
+            panes.push(PaneId::Secondary);
+        }
+        if panes.is_empty() {
             self.thumbnail_cancel.cancel();
             return;
         }
@@ -5477,14 +6332,11 @@ impl OnyxExplorer {
         self.thumbnail_generation = self.thumbnail_generation.next();
         let thumb_gen = self.thumbnail_generation;
 
-        let mut panes = vec![PaneId::Primary];
-        if self.dual_pane {
-            panes.push(PaneId::Secondary);
-        }
-
         let mut pending = VecDeque::new();
-        for pane in panes {
-            for entry in self.pane_entries(pane) {
+        let mut thumb_target_px = 0u32;
+        for pane in &panes {
+            thumb_target_px = thumb_target_px.max(self.pane_grid_size(*pane).thumbnail_px());
+            for entry in self.pane_entries(*pane) {
                 if entry.is_dir()
                     || !is_thumbnail_supported(&entry.path)
                     || self.thumbnails.contains_key(&entry.path)
@@ -5499,7 +6351,6 @@ impl OnyxExplorer {
             return;
         }
 
-        let thumb_target_px = self.grid_size.thumbnail_px();
         let worker_count = pending.len().min(MAX_THUMBNAIL_WORKERS);
         let shared_queue = Arc::new(Mutex::new(pending));
         let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, Arc<RenderImage>)>();
@@ -5550,8 +6401,11 @@ impl OnyxExplorer {
             while let Some((path, render_img)) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |explorer, cx| {
+                        let any_grid = explorer.pane_view_mode(PaneId::Primary) == ViewMode::Grid
+                            || (explorer.dual_pane
+                                && explorer.pane_view_mode(PaneId::Secondary) == ViewMode::Grid);
                         if explorer.thumbnail_generation != thumb_gen
-                            || explorer.view_mode != ViewMode::Grid
+                            || !any_grid
                             || explorer.thumbnail_cancel.is_cancelled()
                         {
                             return false;
@@ -6061,7 +6915,7 @@ impl OnyxExplorer {
         let Some(entry) = self.pane_entries(pane).get(idx).cloned() else {
             return;
         };
-        if self.view_mode == ViewMode::Grid {
+        if self.pane_view_mode(pane) == ViewMode::Grid {
             self.open_prompt(
                 PromptKind::Rename(entry.path),
                 "Rename",
@@ -6832,9 +7686,13 @@ impl OnyxExplorer {
             cx.notify();
             return;
         }
+        let active_pane = self.active_pane;
+        let has_override = self.pane_has_folder_override(active_pane);
         self.context_menu = Some(ContextMenuState::new(
             ContextMenuTarget::Background {
                 dir_path: self.active_directory(),
+                pane: active_pane,
+                has_folder_override: has_override,
             },
             f32::from(position.x),
             f32::from(position.y),
@@ -6892,7 +7750,7 @@ impl OnyxExplorer {
                 };
                 self.initiate_paste(destination, cx);
             }
-            (ContextMenuAction::Paste, ContextMenuTarget::Background { dir_path }) => {
+            (ContextMenuAction::Paste, ContextMenuTarget::Background { dir_path, .. }) => {
                 self.initiate_paste(dir_path, cx);
             }
             (ContextMenuAction::CopyPath, ContextMenuTarget::Item { path, .. }) => {
@@ -6923,7 +7781,7 @@ impl OnyxExplorer {
                     cx,
                 );
             }
-            (ContextMenuAction::OpenInTerminal, ContextMenuTarget::Background { dir_path }) => {
+            (ContextMenuAction::OpenInTerminal, ContextMenuTarget::Background { dir_path, .. }) => {
                 let profile = terminal_profile_from_config(self.config.normalized_terminal());
                 self.spawn_shell_task(
                     dir_path,
@@ -6934,7 +7792,7 @@ impl OnyxExplorer {
             (ContextMenuAction::Properties, ContextMenuTarget::Item { path, .. }) => {
                 self.spawn_shell_task(path, show_properties_dialog, cx);
             }
-            (ContextMenuAction::Properties, ContextMenuTarget::Background { dir_path }) => {
+            (ContextMenuAction::Properties, ContextMenuTarget::Background { dir_path, .. }) => {
                 self.spawn_shell_task(dir_path, show_properties_dialog, cx);
             }
             (ContextMenuAction::RecycleBin, ContextMenuTarget::Item { .. }) => {
@@ -6946,7 +7804,7 @@ impl OnyxExplorer {
             (ContextMenuAction::EmptyRecycleBin, ContextMenuTarget::RecycleBackground { .. }) => {
                 self.prompt_empty_recycle_bin(window, cx);
             }
-            (ContextMenuAction::NewFolder, ContextMenuTarget::Background { dir_path }) => {
+            (ContextMenuAction::NewFolder, ContextMenuTarget::Background { dir_path, .. }) => {
                 self.open_prompt(
                     PromptKind::NewFolder(dir_path),
                     "New folder",
@@ -6957,14 +7815,30 @@ impl OnyxExplorer {
                     cx,
                 );
             }
+            (ContextMenuAction::ToggleColumn(pane, col), _) => {
+                self.toggle_column_in(pane, col, cx);
+            }
+            (ContextMenuAction::MoveColumnLeft(pane, col), _) => {
+                self.move_column_in(pane, col, true, cx);
+            }
+            (ContextMenuAction::MoveColumnRight(pane, col), _) => {
+                self.move_column_in(pane, col, false, cx);
+            }
+            (ContextMenuAction::ResetColumnWidths(pane), _) => {
+                self.reset_column_widths_in(pane, cx);
+            }
+            (ContextMenuAction::ResetFolderView(pane), _) => {
+                self.reset_folder_view_in(pane, cx);
+            }
             (ContextMenuAction::Refresh, _) => {
                 self.refresh(cx);
             }
             (ContextMenuAction::ShowMoreOptions, target) => {
                 let paths = match target {
                     ContextMenuTarget::Item { path, .. } => vec![path],
-                    ContextMenuTarget::Background { dir_path } => vec![dir_path],
-                    ContextMenuTarget::RecycleItem { .. }
+                    ContextMenuTarget::Background { dir_path, .. } => vec![dir_path],
+                    ContextMenuTarget::ColumnHeader { .. }
+                    | ContextMenuTarget::RecycleItem { .. }
                     | ContextMenuTarget::RecycleBackground { .. } => return,
                 };
                 self.trigger_native_shell_menu(paths, window, cx);
@@ -7028,10 +7902,48 @@ impl OnyxExplorer {
         .detach();
     }
 
+    fn refresh_tree_subtree(&mut self, pane: PaneId, subdir: PathBuf, cx: &mut Context<Self>) {
+        let (gen_val, parent_cancel) = match pane {
+            PaneId::Primary => {
+                self.tree_generation = self.tree_generation.next();
+                let next_gen = self.tree_generation;
+                if self
+                    .tree_state
+                    .begin_subtree_refresh(&subdir, next_gen)
+                    .is_none()
+                {
+                    return;
+                }
+                (next_gen, self.cancel_token.clone())
+            }
+            PaneId::Secondary => {
+                self.secondary.tree_generation = self.secondary.tree_generation.next();
+                let next_gen = self.secondary.tree_generation;
+                if self
+                    .secondary
+                    .tree_state
+                    .begin_subtree_refresh(&subdir, next_gen)
+                    .is_none()
+                {
+                    return;
+                }
+                (next_gen, self.secondary.cancel_token.clone())
+            }
+        };
+        self.spawn_tree_subtree_load(pane, subdir, gen_val, parent_cancel, cx);
+    }
+
     fn handle_watch_event(&mut self, pane: PaneId, changed_path: &Path, cx: &mut Context<Self>) {
         self.invalidate_path_caches(changed_path);
         match pane {
             PaneId::Primary => {
+                if self.pane_tree_mode_active(PaneId::Primary)
+                    && let Some(subdir) = self.tree_state.find_affected_expanded_dir(changed_path)
+                {
+                    self.tree_state.invalidate_subtree(changed_path);
+                    self.refresh_tree_subtree(PaneId::Primary, subdir, cx);
+                    return;
+                }
                 let current = self.current_path().to_path_buf();
                 if (same_path(changed_path, &current) || changed_path.starts_with(&current))
                     && !self.is_loading
@@ -7041,6 +7953,16 @@ impl OnyxExplorer {
             }
             PaneId::Secondary => {
                 if !self.dual_pane {
+                    return;
+                }
+                if self.pane_tree_mode_active(PaneId::Secondary)
+                    && let Some(subdir) = self
+                        .secondary
+                        .tree_state
+                        .find_affected_expanded_dir(changed_path)
+                {
+                    self.secondary.tree_state.invalidate_subtree(changed_path);
+                    self.refresh_tree_subtree(PaneId::Secondary, subdir, cx);
                     return;
                 }
                 let current = self.secondary.path.clone();
@@ -7196,7 +8118,8 @@ impl OnyxExplorer {
             return;
         };
         if !entry_is_archive(entry) {
-            self.status_message = Some("Select a .zip, .tar.gz or .tgz archive first.".to_string());
+            self.status_message =
+                Some("Select a .zip, .tar.gz, .tgz or .7z archive first.".to_string());
             cx.notify();
             return;
         }
@@ -7225,6 +8148,13 @@ impl OnyxExplorer {
         self.preview_width = None;
         self.preview_side = PreviewSide::Right;
         self.pane_split_ratio = onyx_config::DEFAULT_PANE_SPLIT_RATIO;
+        self.default_columns = ColumnConfig::default();
+        if !self.pane_has_folder_override(PaneId::Primary) {
+            self.columns = ColumnConfig::default();
+        }
+        if !self.pane_has_folder_override(PaneId::Secondary) {
+            self.secondary.columns = ColumnConfig::default();
+        }
         self.collapsed_sidebar_groups.clear();
         // A layout the user picked explicitly wins over a session that is still
         // being restored by the bootstrap task.
@@ -7239,7 +8169,8 @@ impl OnyxExplorer {
             return;
         };
         if !entry_is_archive(entry) {
-            self.status_message = Some("Select a .zip, .tar.gz or .tgz archive first.".to_string());
+            self.status_message =
+                Some("Select a .zip, .tar.gz, .tgz or .7z archive first.".to_string());
             cx.notify();
             return;
         }
@@ -7260,7 +8191,8 @@ impl OnyxExplorer {
             return;
         };
         if !entry_is_archive(entry) {
-            self.status_message = Some("Select a .zip, .tar.gz or .tgz archive first.".to_string());
+            self.status_message =
+                Some("Select a .zip, .tar.gz, .tgz or .7z archive first.".to_string());
             cx.notify();
             return;
         }
@@ -7629,36 +8561,22 @@ impl OnyxExplorer {
     ) {
         self.external_drag_active = false;
         let returned_inside = std::mem::take(&mut self.external_drag_returned_inside);
-        let result = if returned_inside {
-            Ok(DragOutcome::Cancelled)
-        } else {
-            result
-        };
+        let source_still_exists = source.exists();
         log_drag(format!(
-            "finished source={} outcome={:?}",
+            "finished source={} outcome={:?} returned_inside={} still_exists={}",
             source.display(),
-            result.as_ref().map(|outcome| format!("{outcome:?}"))
+            result.as_ref().map(|outcome| format!("{outcome:?}")),
+            returned_inside,
+            source_still_exists,
         ));
         let mut affected = Vec::new();
         add_parent(&mut affected, source);
 
-        let message = match result {
-            Ok(DragOutcome::Moved) => {
-                // A `CF_HDROP` target performs the move itself, so the source is
-                // normally gone already. A source that survived was only copied by
-                // the target and is removed through the operations engine, which
-                // never deletes permanently.
-                if source.exists() {
-                    self.start_operation(FileOperation::Recycle(vec![source.to_path_buf()]), cx);
-                } else {
-                    self.refresh_affected_paths(&affected, cx);
-                }
-                "Dragged selection moved.".to_string()
-            }
-            Ok(DragOutcome::Copied) => "Dragged selection copied.".to_string(),
-            Ok(DragOutcome::Cancelled) => "External drag cancelled.".to_string(),
-            Err(message) => format!("External drag failed: {message}"),
-        };
+        let (should_refresh, message) =
+            resolve_external_drag_outcome(result, returned_inside, source_still_exists);
+        if should_refresh {
+            self.refresh_affected_paths(&affected, cx);
+        }
         self.status_message = Some(message);
         cx.notify();
     }
@@ -7673,6 +8591,8 @@ impl OnyxExplorer {
             Some(ModalSurface::ContextMenu)
         } else if self.conflict_dialog.is_some() {
             Some(ModalSurface::Conflict)
+        } else if self.network_connect_dialog.is_some() {
+            Some(ModalSurface::NetworkConnect)
         } else if self.prompt_state.is_some() {
             Some(ModalSurface::Prompt)
         } else if self.command_palette.is_some() {
@@ -7692,6 +8612,7 @@ impl OnyxExplorer {
         self.command_palette.is_some()
             || self.settings_open
             || self.batch_rename.is_some()
+            || self.network_connect_dialog.is_some()
             || self.archive_is_open()
             || self.conflict_dialog.is_some()
     }
@@ -7942,6 +8863,9 @@ impl OnyxExplorer {
             "properties" => self.show_properties(cx),
             "terminal" => self.open_terminal(cx),
             "reset-layout" => self.reset_layout(cx),
+            "reset-folder-view" => self.reset_folder_view_in(self.active_pane, cx),
+            "collapse-all-tree" => self.collapse_all_tree_folders(cx),
+            "connect-network" => self.open_network_connect_dialog(window, cx),
             "compress-zip" => self.compress_selection_to_zip(cx),
             "extract-here" => self.extract_selected_archive(cx),
             "extract-to-folder" => self.extract_selection_to_folder(cx),
@@ -8333,14 +9257,19 @@ impl OnyxExplorer {
     }
 
     pub fn set_grid_size(&mut self, size: GridSize, cx: &mut Context<Self>) {
-        if self.grid_size == size {
+        let pane = self.active_pane;
+        let current = self.pane_grid_size(pane);
+        if current == size {
             return;
         }
-        let prev_px = self.grid_size.thumbnail_px();
-        self.grid_size = size;
-        self.config.grid_size = size;
-        self.persist_config();
-        if self.view_mode == ViewMode::Grid && size.thumbnail_px() > prev_px {
+        let prev_px = current.thumbnail_px();
+        match pane {
+            PaneId::Primary => self.grid_size = size,
+            PaneId::Secondary => self.secondary.grid_size = size,
+        }
+        self.record_folder_override_in(pane);
+        self.persist_session();
+        if self.pane_view_mode(pane) == ViewMode::Grid && size.thumbnail_px() > prev_px {
             self.thumbnails.clear();
             self.queue_thumbnails(cx);
         }
@@ -8348,18 +9277,19 @@ impl OnyxExplorer {
     }
 
     pub fn step_grid_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let cur = self.pane_grid_size(self.active_pane);
         let next = if delta > 0 {
-            self.grid_size.step_up()
+            cur.step_up()
         } else if delta < 0 {
-            self.grid_size.step_down()
+            cur.step_down()
         } else {
-            self.grid_size
+            cur
         };
         self.set_grid_size(next, cx);
     }
 
     pub fn step_grid_size_from_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        if self.view_mode != ViewMode::Grid {
+        if self.pane_view_mode(self.active_pane) != ViewMode::Grid {
             return;
         }
         let delta = wheel_pixels(&event.delta, 16.0);
@@ -8373,19 +9303,362 @@ impl OnyxExplorer {
         }
     }
 
+    pub fn set_default_grid_size(&mut self, size: GridSize, cx: &mut Context<Self>) {
+        if self.config.grid_size == size {
+            return;
+        }
+        let prev_px = self.config.grid_size.thumbnail_px();
+        self.config.grid_size = size;
+        self.persist_config();
+        let primary_path = self.current_path().to_path_buf();
+        if !self.pane_has_folder_override(PaneId::Primary) {
+            self.apply_resolved_view_for(PaneId::Primary, &primary_path);
+        }
+        let sec_path = self.secondary.path.clone();
+        if !self.pane_has_folder_override(PaneId::Secondary) {
+            self.apply_resolved_view_for(PaneId::Secondary, &sec_path);
+        }
+        if size.thumbnail_px() > prev_px
+            && (self.pane_view_mode(PaneId::Primary) == ViewMode::Grid
+                || (self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid))
+        {
+            self.thumbnails.clear();
+            self.queue_thumbnails(cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_default_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.config.default_view = mode;
-        self.view_mode = match mode {
-            ViewMode::Grid => ViewMode::Grid,
-            ViewMode::Details | ViewMode::List => ViewMode::Details,
-        };
         self.persist_config();
-        if self.view_mode == ViewMode::Grid {
+        let primary_path = self.current_path().to_path_buf();
+        if !self.pane_has_folder_override(PaneId::Primary) {
+            self.apply_resolved_view_for(PaneId::Primary, &primary_path);
+        }
+        let sec_path = self.secondary.path.clone();
+        if !self.pane_has_folder_override(PaneId::Secondary) {
+            self.apply_resolved_view_for(PaneId::Secondary, &sec_path);
+        }
+        self.apply_filter_and_sort_preserving_selection();
+        if self.pane_view_mode(PaneId::Primary) == ViewMode::Grid
+            || (self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid)
+        {
             self.queue_thumbnails(cx);
         } else {
             self.thumbnail_cancel.cancel();
         }
         cx.notify();
+    }
+
+    // ---- Network Shares (SMB/UNC) Connect & Disconnect ----
+
+    pub fn open_network_connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.network_connect_dialog.take() {
+            prev.password_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        self.context_menu = None;
+        self.prompt_state = None;
+        self.settings_open = false;
+
+        let used_letters: HashSet<char> = self
+            .drives
+            .iter()
+            .filter_map(|d| d.root.to_str())
+            .filter_map(|s| s.chars().next())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let available_letters: Vec<char> =
+            ('D'..='Z').filter(|c| !used_letters.contains(c)).collect();
+
+        let unc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"\\server\share")
+                .default_value("")
+        });
+        let username_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"DOMAIN\user (optional)")
+                .default_value("")
+        });
+        let password_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("Password (optional)")
+                .default_value("");
+            state.set_masked(true, window, cx);
+            state
+        });
+        let enter_sub = cx.subscribe_in(&unc_input, window, |explorer, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                explorer.submit_network_connect_dialog(window, cx);
+            }
+        });
+        let pass_enter_sub =
+            cx.subscribe_in(&password_input, window, |explorer, _, ev, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    explorer.submit_network_connect_dialog(window, cx);
+                }
+            });
+
+        self.network_connect_generation = self.network_connect_generation.next();
+        self.network_connect_dialog = Some(NetworkConnectDialogState {
+            unc_input: unc_input.clone(),
+            drive_letter: None,
+            available_letters,
+            username_input,
+            password_input,
+            persistent: false,
+            connecting: false,
+            error_message: None,
+            _subs: vec![enter_sub, pass_enter_sub],
+        });
+        a11y::open_modal(self, ModalSurface::NetworkConnect, 0, window, cx);
+        unc_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_network_connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.network_connect_generation = self.network_connect_generation.next();
+        if let Some(state) = self.network_connect_dialog.take() {
+            state.password_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            a11y::close_modal(self, ModalSurface::NetworkConnect, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_network_dialog_drive_letter(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.network_connect_dialog.as_mut() else {
+            return;
+        };
+        if state.available_letters.is_empty() {
+            state.drive_letter = None;
+            state.persistent = false;
+            cx.notify();
+            return;
+        }
+        state.drive_letter = match state.drive_letter {
+            None => state.available_letters.last().copied(),
+            Some(cur) => {
+                let pos = state
+                    .available_letters
+                    .iter()
+                    .position(|c| *c == cur)
+                    .unwrap_or(0);
+                if pos == 0 {
+                    None
+                } else {
+                    Some(state.available_letters[pos - 1])
+                }
+            }
+        };
+        if state.drive_letter.is_none() {
+            state.persistent = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_network_dialog_persistent(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.network_connect_dialog.as_mut() else {
+            return;
+        };
+        if state.drive_letter.is_none() {
+            state.persistent = false;
+        } else {
+            state.persistent = !state.persistent;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_network_connect_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.network_connect_dialog.as_mut() else {
+            return;
+        };
+        if state.connecting {
+            return;
+        }
+        let remote_path = state.unc_input.read(cx).value().to_string();
+        let username_raw = state.username_input.read(cx).value().to_string();
+        let password_raw = state.password_input.read(cx).value().to_string();
+        let local_drive = state.drive_letter;
+        let persistent = state.persistent && local_drive.is_some();
+
+        let username = {
+            let trimmed = username_raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let password = if password_raw.is_empty() {
+            None
+        } else {
+            Some(password_raw)
+        };
+
+        state.connecting = true;
+        state.error_message = None;
+        self.network_connect_generation = self.network_connect_generation.next();
+        let req_gen = self.network_connect_generation;
+
+        let req = ConnectShareRequest {
+            remote_path,
+            local_drive,
+            username,
+            password,
+            persistent,
+            interactive: false,
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = connect_network_share(req);
+            let _ = tx.send(res);
+        });
+        cx.notify();
+
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |explorer, cx| {
+                    if explorer.network_connect_generation != req_gen
+                        || explorer.network_connect_dialog.is_none()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(conn) => {
+                            let target_root = conn.root_path();
+                            let label = conn.display_label();
+                            explorer.close_network_connect_dialog(window, cx);
+                            explorer.refresh_network_state(cx);
+                            explorer.navigate_to(target_root, cx);
+                            explorer.status_message = Some(format!("Connected {label}."));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            if let Some(dialog) = explorer.network_connect_dialog.as_mut() {
+                                dialog.connecting = false;
+                                dialog.error_message = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn disconnect_network_target(
+        &mut self,
+        target: String,
+        update_profile: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.network_disconnect_generation = self.network_disconnect_generation.next();
+        let req_gen = self.network_disconnect_generation;
+        let runtime = Arc::clone(&self.runtime);
+        let target_clone = target.clone();
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = disconnect_network_share(&target_clone, update_profile, false);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                if explorer.network_disconnect_generation != req_gen {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        explorer.invalidate_path_caches(Path::new(&target));
+                        let prefix = normalize_folder_key(Path::new(&target));
+                        let home = explorer.home_path.clone();
+                        let primary_cur = normalize_folder_key(explorer.current_path());
+                        if !explorer.is_recycle_bin_mode()
+                            && is_same_or_under_normalized(&primary_cur, &prefix)
+                        {
+                            explorer.load_directory(home.clone(), true, true, cx);
+                        }
+                        let sec_cur = normalize_folder_key(&explorer.secondary.path);
+                        if explorer.dual_pane && is_same_or_under_normalized(&sec_cur, &prefix) {
+                            explorer.load_secondary_directory(home, true, true, cx);
+                        }
+                        explorer.refresh_network_state(cx);
+                        explorer.status_message = Some(format!("Disconnected {target}."));
+                    }
+                    Err(err) => {
+                        explorer.status_message = Some(format!("Disconnect failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_network_state(&mut self, cx: &mut Context<Self>) {
+        let icon_cache_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("sidebar_icons.bin");
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let drives = enumerate_drives();
+            let connections = enumerate_network_connections().unwrap_or_default();
+            let mut icons = Vec::with_capacity(drives.len() + connections.len());
+            let mut disk_cache = SidebarIconStore::load(&icon_cache_path);
+            let mut dirty = false;
+            for drive in &drives {
+                let key = path_icon_key(&drive.root);
+                let icon = extract_drive_icon_rgba(&drive.root, drive.kind);
+                if let Some(ref rgba) = icon
+                    && disk_cache.put(
+                        key.clone(),
+                        RgbaImageData::new(rgba.width, rgba.height, rgba.pixels.clone()),
+                    )
+                {
+                    dirty = true;
+                }
+                icons.push((key, icon));
+            }
+            for conn in &connections {
+                let root = conn.root_path();
+                let key = path_icon_key(&root);
+                if !icons.iter().any(|(k, _)| k == &key) {
+                    let icon = extract_drive_icon_rgba(&root, onyx_core::DriveKind::Network);
+                    icons.push((key, icon));
+                }
+            }
+            if dirty {
+                let _ = disk_cache.save();
+            }
+            let _ = tx.send((drives, connections, icons));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((drives, connections, icons)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.drives = drives;
+                explorer.network_connections = connections;
+                explorer.icons.insert_batch(icons);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_show_hidden(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -8528,6 +9801,53 @@ impl OnyxExplorer {
                     }
                 }
                 ModalSurface::Prompt => self.step_prompt_focus(!mods.shift, window, cx),
+                ModalSurface::NetworkConnect => {
+                    if let Some(dialog) = &self.network_connect_dialog {
+                        let forward = !mods.shift;
+                        let on_unc = dialog
+                            .unc_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let on_user = dialog
+                            .username_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let on_pass = dialog
+                            .password_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let unc = dialog.unc_input.clone();
+                        let user = dialog.username_input.clone();
+                        let pass = dialog.password_input.clone();
+                        let slot = a11y::modal_focused_slot(self, surface, window);
+                        if forward {
+                            if on_unc {
+                                user.update(cx, |i, cx| i.focus(window, cx));
+                            } else if on_user {
+                                pass.update(cx, |i, cx| i.focus(window, cx));
+                            } else if on_pass {
+                                a11y::focus_modal_slot(self, surface, 0, window, cx);
+                            } else if slot.is_some_and(|s| s >= 3) {
+                                unc.update(cx, |i, cx| i.focus(window, cx));
+                            } else {
+                                a11y::step_modal_focus(self, surface, true, window, cx);
+                            }
+                        } else if on_unc {
+                            a11y::focus_modal_slot(self, surface, 3, window, cx);
+                        } else if on_user {
+                            unc.update(cx, |i, cx| i.focus(window, cx));
+                        } else if on_pass {
+                            user.update(cx, |i, cx| i.focus(window, cx));
+                        } else if slot == Some(0) {
+                            pass.update(cx, |i, cx| i.focus(window, cx));
+                        } else {
+                            a11y::step_modal_focus(self, surface, false, window, cx);
+                        }
+                    }
+                }
                 _ => a11y::step_modal_focus(self, surface, !mods.shift, window, cx),
             }
             cx.stop_propagation();
@@ -8583,6 +9903,31 @@ impl OnyxExplorer {
             if key == "escape" {
                 self.cancel_prompt(window, cx);
                 cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.network_connect_dialog.is_some() {
+            match key {
+                "escape" => {
+                    self.close_network_connect_dialog(window, cx);
+                    cx.stop_propagation();
+                }
+                "enter" | "space" => {
+                    if let Some(slot) =
+                        a11y::modal_focused_slot(self, ModalSurface::NetworkConnect, window)
+                    {
+                        match slot {
+                            0 => self.cycle_network_dialog_drive_letter(cx),
+                            1 => self.toggle_network_dialog_persistent(cx),
+                            2 => self.close_network_connect_dialog(window, cx),
+                            3 => self.submit_network_connect_dialog(window, cx),
+                            _ => {}
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -8915,7 +10260,8 @@ impl OnyxExplorer {
             return;
         }
 
-        if self.view_mode == ViewMode::Grid {
+        let active_pane = self.active_pane;
+        if self.pane_view_mode(active_pane) == ViewMode::Grid {
             if mods.control && !mods.alt {
                 match key {
                     "=" | "+" | "plus" => {
@@ -8946,19 +10292,88 @@ impl OnyxExplorer {
                 self.preview_visible,
                 self.preview_width,
             );
-            let pane_w = match self.active_pane {
+            let pane_w = match active_pane {
                 PaneId::Primary => layout.primary_w,
                 PaneId::Secondary => layout.secondary_w,
             };
-            let cols =
-                file_pane::compute_grid_columns_for(pane_w.max(240.0), self.grid_size) as isize;
+            let cols = file_pane::compute_grid_columns_for(
+                pane_w.max(240.0),
+                self.pane_grid_size(active_pane),
+            ) as isize;
             match key {
                 "left" => self.move_selection(-1, cx),
                 "right" => self.move_selection(1, cx),
                 "up" => self.move_selection(-cols, cx),
                 "down" => self.move_selection(cols, cx),
                 "enter" => {
-                    if let Some(idx) = self.pane_selected_index(self.active_pane) {
+                    if let Some(idx) = self.pane_selected_index(active_pane) {
+                        self.activate_entry(idx, window, cx);
+                    }
+                }
+                "backspace" => self.go_up(cx),
+                _ => {
+                    if let Some(ch) = type_ahead_char(ev)
+                        && self.handle_type_ahead(ch, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }
+            }
+        } else if self.pane_tree_mode_active(active_pane)
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+        {
+            match key {
+                "up" => self.move_selection(-1, cx),
+                "down" => self.move_selection(1, cx),
+                "right" => {
+                    if let Some(idx) = self.pane_selected_index(active_pane)
+                        && let Some(row) = self.pane_tree_rows(active_pane).get(idx).cloned()
+                        && row.is_dir
+                    {
+                        if !row.is_expanded {
+                            self.toggle_tree_folder(
+                                active_pane,
+                                row.entry.path,
+                                row.depth,
+                                false,
+                                window,
+                                cx,
+                            );
+                        } else if self
+                            .pane_tree_rows(active_pane)
+                            .get(idx + 1)
+                            .is_some_and(|next| next.depth > row.depth)
+                        {
+                            self.move_selection(1, cx);
+                        }
+                    }
+                }
+                "left" => {
+                    if let Some(idx) = self.pane_selected_index(active_pane) {
+                        let rows = self.pane_tree_rows(active_pane);
+                        if let Some(row) = rows.get(idx).cloned() {
+                            if row.is_dir && row.is_expanded {
+                                self.toggle_tree_folder(
+                                    active_pane,
+                                    row.entry.path,
+                                    row.depth,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            } else if let Some(parent_idx) = parent_row_index(rows, idx) {
+                                self.set_single_selection(active_pane, parent_idx);
+                                self.reveal_list_row(active_pane, parent_idx, cx);
+                                self.update_preview(cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                "enter" => {
+                    if let Some(idx) = self.pane_selected_index(active_pane) {
                         self.activate_entry(idx, window, cx);
                     }
                 }
@@ -8973,12 +10388,12 @@ impl OnyxExplorer {
             }
         } else {
             match key {
-                // Slint moves the selection with the horizontal arrows too in the
-                // details view (`main.slint`); history stays on Alt+Left/Right.
+                // In flat/grouped/search Details mode, left/right step selection while
+                // history stays on Alt+Left/Right.
                 "up" | "left" => self.move_selection(-1, cx),
                 "down" | "right" => self.move_selection(1, cx),
                 "enter" => {
-                    if let Some(idx) = self.pane_selected_index(self.active_pane) {
+                    if let Some(idx) = self.pane_selected_index(active_pane) {
                         self.activate_entry(idx, window, cx);
                     }
                 }
@@ -9207,6 +10622,9 @@ impl Render for OnyxExplorer {
         if let Some(prompt_dialog) = overlays::render_prompt_dialog(self, cx) {
             root = root.child(prompt_dialog);
         }
+        if let Some(network_dialog) = network_dialog::render_network_connect_dialog(self, cx) {
+            root = root.child(network_dialog);
+        }
         if let Some(conflict_dialog) = overlays::render_conflict_dialog(self, cx) {
             root = root.child(conflict_dialog);
         }
@@ -9363,6 +10781,49 @@ fn log_drag(message: impl AsRef<str>) {
     let _ = writeln!(file, "{stamp} {}", message.as_ref());
 }
 
+/// Resolves the post-drag UI update (`(should_refresh_parent, status_message)`) after an
+/// outbound Windows OLE `CF_HDROP` drag finishes.
+///
+/// In Windows shell `CF_HDROP` drag-and-drop, the drop target performs any filesystem move
+/// itself. Many targets (browsers, Electron apps, input fields that reject or only read a
+/// dropped file) return `DROPEFFECT_MOVE` without moving the file on disk. Therefore Onyx
+/// must **never** delete or recycle the source file here; it only refreshes the source
+/// directory when the target actually removed/moved the file on disk.
+fn resolve_external_drag_outcome(
+    result: Result<DragOutcome, String>,
+    returned_inside: bool,
+    source_still_exists: bool,
+) -> (bool, String) {
+    let effective = if returned_inside {
+        Ok(DragOutcome::Cancelled)
+    } else {
+        result
+    };
+    match effective {
+        Ok(DragOutcome::Moved) => {
+            if source_still_exists {
+                (true, "External drag finished.".to_string())
+            } else {
+                (true, "Dragged selection moved.".to_string())
+            }
+        }
+        Ok(DragOutcome::Copied) => (
+            !source_still_exists,
+            "Dragged selection copied.".to_string(),
+        ),
+        Ok(DragOutcome::Cancelled) => {
+            // Windows Explorer uses an "Optimized Move" for `CF_HDROP`, moving the file
+            // itself and returning `DROPEFFECT_NONE`. Refresh when the file is gone.
+            if !returned_inside && !source_still_exists {
+                (true, "Dragged selection moved.".to_string())
+            } else {
+                (false, "External drag cancelled.".to_string())
+            }
+        }
+        Err(message) => (false, format!("External drag failed: {message}")),
+    }
+}
+
 struct SessionLayoutSnapshot {
     dual_pane: bool,
     secondary_path: PathBuf,
@@ -9371,9 +10832,8 @@ struct SessionLayoutSnapshot {
     preview_width: Option<f32>,
     preview_side: PreviewSide,
     pane_split_ratio: f32,
-    col_date_width: f32,
-    col_type_width: f32,
-    col_size_width: f32,
+    columns: ColumnConfig,
+    folder_views: BTreeMap<String, FolderViewOverride>,
     collapsed_groups: Vec<String>,
     viewport_size: (f32, f32),
 }
@@ -9390,9 +10850,11 @@ fn save_session_snapshot(store: &ConfigStore, gate: &Mutex<()>, snapshot: Sessio
     session.preview_width = snapshot.preview_width;
     session.preview_side = snapshot.preview_side;
     session.pane_split_ratio = snapshot.pane_split_ratio;
-    session.col_date_width = snapshot.col_date_width;
-    session.col_type_width = snapshot.col_type_width;
-    session.col_size_width = snapshot.col_size_width;
+    session.col_date_width = snapshot.columns.width_for(FileColumn::Modified);
+    session.col_type_width = snapshot.columns.width_for(FileColumn::Kind);
+    session.col_size_width = snapshot.columns.width_for(FileColumn::Size);
+    session.columns = snapshot.columns;
+    session.folder_views = snapshot.folder_views;
     session.collapsed_sidebar_groups = snapshot.collapsed_groups;
     let (viewport_w, viewport_h) = snapshot.viewport_size;
     if viewport_w > 1.0 && viewport_h > 1.0 {
@@ -9401,6 +10863,110 @@ fn save_session_snapshot(store: &ConfigStore, gate: &Mutex<()>, snapshot: Sessio
     }
     session.sanitize();
     let _ = store.save_session(&session);
+}
+
+fn resolve_folder_view_from(
+    folder_views: &BTreeMap<String, FolderViewOverride>,
+    path: &Path,
+    default_view_mode: ViewMode,
+    default_grid_size: GridSize,
+    default_columns: &ColumnConfig,
+) -> (ViewMode, GridSize, SortSpec, GroupByMode, ColumnConfig) {
+    let key = normalize_folder_key(path);
+    if let Some(ov) = folder_views.get(&key) {
+        (
+            ov.view_mode.unwrap_or(default_view_mode),
+            ov.grid_size.unwrap_or(default_grid_size),
+            ov.sort.unwrap_or_default(),
+            ov.group_by.unwrap_or(GroupByMode::None),
+            ov.columns
+                .clone()
+                .unwrap_or_else(|| default_columns.clone()),
+        )
+    } else {
+        (
+            default_view_mode,
+            default_grid_size,
+            SortSpec::default(),
+            GroupByMode::None,
+            default_columns.clone(),
+        )
+    }
+}
+
+fn set_folder_view_in_map(
+    folder_views: &mut BTreeMap<String, FolderViewOverride>,
+    path: &Path,
+    mut ov: FolderViewOverride,
+) {
+    let key = normalize_folder_key(path);
+    if ov.is_empty() {
+        folder_views.remove(&key);
+        return;
+    }
+    ov.sanitize();
+    if ov.last_used_secs == 0 {
+        ov.last_used_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+    }
+    folder_views.insert(key, ov);
+    while folder_views.len() > onyx_config::MAX_FOLDER_VIEW_OVERRIDES {
+        if let Some(oldest_key) = folder_views
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used_secs)
+            .map(|(k, _)| k.clone())
+        {
+            folder_views.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn is_same_or_under_normalized(candidate: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    if candidate == prefix {
+        return true;
+    }
+    if prefix.ends_with('\\') {
+        candidate.starts_with(prefix)
+    } else {
+        candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('\\'))
+    }
+}
+
+fn bare_unc_server(path: &Path) -> Option<String> {
+    let normalized = normalize_display_path(path);
+    let trimmed = normalized.trim_end_matches(['\\', '/']);
+    let rest = trimmed.strip_prefix(r"\\")?;
+    if rest.is_empty() || rest.contains('\\') || rest.contains('/') {
+        return None;
+    }
+    Some(format!(r"\\{rest}"))
+}
+
+fn remote_share_to_entry(share: RemoteShareInfo) -> FileEntry {
+    FileEntry {
+        path: PathBuf::from(&share.unc_path),
+        name: share.name,
+        extension: None,
+        kind: FileKind::Directory,
+        size: 0,
+        modified: None,
+        created: None,
+        attributes: FileAttributes::default(),
+        is_symlink: false,
+        symlink_target: None,
+        type_label: share
+            .comment
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "Network Share".to_string()),
+    }
 }
 
 fn resolve_cached_sidebar_icon<F>(
@@ -9625,7 +11191,7 @@ fn list_address_suggestions(parent: &Path, prefix: &str) -> Vec<String> {
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Whether the entry is a supported archive (`.zip`, `.tar.gz`, `.tgz`).
+/// Whether the entry is a supported archive (`.zip`, `.tar.gz`, `.tgz`, `.7z`).
 fn entry_is_archive(entry: &FileEntry) -> bool {
     !entry.is_dir() && is_supported_archive_path(&entry.path)
 }
@@ -9917,12 +11483,18 @@ mod tests {
     fn archive_detection_covers_supported_extensions() {
         let zip = test_entry("a.zip", FileKind::File, 1);
         let tar = test_entry("b.tar.gz", FileKind::File, 1);
-        let txt = test_entry("c.txt", FileKind::File, 1);
-        let dir = test_entry("d.zip", FileKind::Directory, 1);
+        let seven_z = test_entry("c.7z", FileKind::File, 1);
+        let txt = test_entry("d.txt", FileKind::File, 1);
+        let dir = test_entry("e.zip", FileKind::Directory, 1);
         assert!(entry_is_archive(&zip));
         assert!(entry_is_archive(&tar));
+        assert!(entry_is_archive(&seven_z));
         assert!(!entry_is_archive(&txt));
         assert!(!entry_is_archive(&dir));
+        assert_eq!(
+            extract_folder_for(Path::new("C:/data/archive.7z")),
+            PathBuf::from("C:/data/archive")
+        );
     }
 
     #[test]
@@ -10304,5 +11876,123 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "hello.txt");
         Ok(())
+    }
+
+    #[test]
+    fn folder_view_resolution_falls_back_and_cleans_empty_overrides() {
+        let mut map = BTreeMap::new();
+        let folder = Path::new(r"C:\Users\Demo\Pictures");
+        let default_cols = ColumnConfig::default();
+
+        let (vm, gs, sort, grp, cols) = resolve_folder_view_from(
+            &map,
+            folder,
+            ViewMode::Details,
+            GridSize::Medium,
+            &default_cols,
+        );
+        assert_eq!(vm, ViewMode::Details);
+        assert_eq!(gs, GridSize::Medium);
+        assert_eq!(sort, SortSpec::default());
+        assert_eq!(grp, GroupByMode::None);
+        assert_eq!(cols, default_cols);
+
+        let custom_sort = SortSpec {
+            column: SortColumn::Modified,
+            direction: SortDirection::Descending,
+            folders_first: true,
+        };
+        set_folder_view_in_map(
+            &mut map,
+            folder,
+            FolderViewOverride {
+                view_mode: Some(ViewMode::Grid),
+                grid_size: Some(GridSize::Large),
+                sort: Some(custom_sort),
+                group_by: None,
+                columns: None,
+                last_used_secs: 42,
+            },
+        );
+
+        let (vm2, gs2, sort2, grp2, _) = resolve_folder_view_from(
+            &map,
+            Path::new(r"\\?\C:\users\demo\pictures\"),
+            ViewMode::Details,
+            GridSize::Medium,
+            &default_cols,
+        );
+        assert_eq!(vm2, ViewMode::Grid);
+        assert_eq!(gs2, GridSize::Large);
+        assert_eq!(sort2, custom_sort);
+        assert_eq!(grp2, GroupByMode::None);
+
+        // An empty override deletes the map entry cleanly.
+        set_folder_view_in_map(&mut map, folder, FolderViewOverride::default());
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn bare_unc_server_detection_handles_only_server_roots() {
+        assert_eq!(
+            bare_unc_server(Path::new(r"\\nas-box")),
+            Some(r"\\nas-box".to_string())
+        );
+        assert_eq!(
+            bare_unc_server(Path::new(r"\\nas-box\")),
+            Some(r"\\nas-box".to_string())
+        );
+        assert_eq!(bare_unc_server(Path::new(r"\\nas-box\media")), None);
+        assert_eq!(bare_unc_server(Path::new(r"C:\Users")), None);
+    }
+
+    #[test]
+    fn normalized_prefix_check_enforces_path_boundaries() {
+        assert!(is_same_or_under_normalized(
+            r"\\server\share",
+            r"\\server\share"
+        ));
+        assert!(is_same_or_under_normalized(
+            r"\\server\share\docs",
+            r"\\server\share"
+        ));
+        assert!(!is_same_or_under_normalized(
+            r"\\server\share2\docs",
+            r"\\server\share"
+        ));
+        assert!(is_same_or_under_normalized(r"z:\projects", r"z:\"));
+        assert!(!is_same_or_under_normalized(r"c:\projects", r"z:\"));
+    }
+
+    #[test]
+    fn external_drag_moved_with_surviving_source_never_deletes_and_refreshes() {
+        // Browsers / Electron / rejecting drop targets frequently report DROPEFFECT_MOVE
+        // even when they rejected or only read the file. The source must remain untouched.
+        let (refresh, msg) = resolve_external_drag_outcome(Ok(DragOutcome::Moved), false, true);
+        assert!(refresh);
+        assert_eq!(msg, "External drag finished.");
+
+        // Real filesystem move by the target removes the source on disk.
+        let (refresh, msg) = resolve_external_drag_outcome(Ok(DragOutcome::Moved), false, false);
+        assert!(refresh);
+        assert_eq!(msg, "Dragged selection moved.");
+    }
+
+    #[test]
+    fn external_drag_cancelled_handles_normal_cancel_and_explorer_optimized_move() {
+        // Normal cancellation or drop back inside Onyx: file still exists, no refresh needed.
+        assert_eq!(
+            resolve_external_drag_outcome(Ok(DragOutcome::Cancelled), false, true),
+            (false, "External drag cancelled.".to_string())
+        );
+        assert_eq!(
+            resolve_external_drag_outcome(Ok(DragOutcome::Moved), true, true),
+            (false, "External drag cancelled.".to_string())
+        );
+        // Explorer Optimized Move: target moved the file and returned DROPEFFECT_NONE.
+        assert_eq!(
+            resolve_external_drag_outcome(Ok(DragOutcome::Cancelled), false, false),
+            (true, "Dragged selection moved.".to_string())
+        );
     }
 }

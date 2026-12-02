@@ -11,9 +11,10 @@ use gpui_kit::{
 };
 use onyx_config::{
     SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_LINUX,
-    SIDEBAR_GROUP_QUICK_ACCESS,
+    SIDEBAR_GROUP_NETWORK, SIDEBAR_GROUP_QUICK_ACCESS,
 };
 use onyx_core::{DriveInfo, DriveKind, KnownFolderKind, format_bytes, normalize_display_path};
+use onyx_windows::NetworkConnection;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -224,13 +225,35 @@ pub fn render_sidebar(
         cx,
     );
 
-    // Partition volumes into physical/network Drives, Cloud Storage, and Linux (WSL)
+    // Partition volumes into Local/Removable Drives, Network Shares, Cloud Storage, and Linux (WSL)
     // so each group can be expanded or collapsed independently.
     let drive_entries: Vec<(usize, &DriveInfo)> = view
         .drives
         .iter()
         .enumerate()
-        .filter(|(_, d)| !matches!(d.kind, DriveKind::Cloud | DriveKind::Wsl))
+        .filter(|(_, d)| {
+            !matches!(
+                d.kind,
+                DriveKind::Cloud | DriveKind::Wsl | DriveKind::Network
+            )
+        })
+        .collect();
+    let network_drives: Vec<(usize, &DriveInfo)> = view
+        .drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.kind == DriveKind::Network)
+        .collect();
+    let unc_connections: Vec<(usize, &NetworkConnection)> = view
+        .network_connections
+        .iter()
+        .enumerate()
+        .filter(|(_, conn)| {
+            conn.local_name.is_none()
+                || !network_drives
+                    .iter()
+                    .any(|(_, d)| same_path(&d.root, &conn.root_path()))
+        })
         .collect();
     let cloud_entries: Vec<(usize, &DriveInfo)> = view
         .drives
@@ -266,6 +289,156 @@ pub fn render_sidebar(
     if !drives_collapsed {
         for (idx, drive) in drive_entries {
             drives_col = drives_col.child(render_drive_card(idx, drive, current, view, theme, cx));
+        }
+    }
+
+    // Network (SMB/UNC) section with Connect button and Disconnect action per share
+    let network_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_NETWORK);
+    let mut network_header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .gap(px(4.0))
+        .child(div().flex_1().min_w(px(0.0)).child(section_header(
+            "hdr-network",
+            "NETWORK",
+            network_collapsed,
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_sidebar_group(SIDEBAR_GROUP_NETWORK, cx);
+            }),
+        )))
+        .child(with_tooltip(
+            div()
+                .id("sidebar-connect-network")
+                .role(Role::Button)
+                .aria_label("Connect network share")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|explorer, _, window, cx| {
+                    cx.stop_propagation();
+                    explorer.open_network_connect_dialog(window, cx);
+                }))
+                .child(render_glyph(OnyxGlyph::Plus, px(12.0), theme.text_muted())),
+            "Connect network share / map drive",
+            None,
+            theme,
+        ));
+    let _ = &mut network_header_row;
+    let mut network_col = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .child(network_header_row);
+    if !network_collapsed {
+        for (idx, drive) in network_drives {
+            let disconnect_target = drive
+                .root
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_string();
+            let card = render_drive_card(idx, drive, current, view, theme, cx);
+            network_col = network_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(card))
+                    .child(with_tooltip(
+                        div()
+                            .id(("sidebar-net-disconnect-drv", idx))
+                            .role(Role::Button)
+                            .aria_label(format!("Disconnect {}", drive.label))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded(RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.danger_bg()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |explorer, _, _, cx| {
+                                cx.stop_propagation();
+                                explorer.disconnect_network_target(
+                                    disconnect_target.clone(),
+                                    false,
+                                    cx,
+                                );
+                            }))
+                            .child(render_glyph(OnyxGlyph::Close, px(11.0), theme.text_muted())),
+                        "Disconnect share",
+                        None,
+                        theme,
+                    )),
+            );
+        }
+        for (idx, conn) in unc_connections {
+            let root = conn.root_path();
+            let active = same_path(current, &root);
+            let icon = view.icons.get(&path_icon_key(&root)).map(Arc::clone);
+            let nav_target = root.clone();
+            let disconnect_target = conn
+                .local_name
+                .clone()
+                .unwrap_or_else(|| conn.remote_path.clone());
+            let unc_label = conn.display_label();
+            network_col = network_col.child(sidebar_nav_row(
+                ("sidebar-net-unc", idx).into(),
+                &unc_label,
+                OnyxGlyph::Drive,
+                icon,
+                active,
+                true,
+                theme,
+                cx.listener(move |explorer, _, _, cx| {
+                    explorer.navigate_to(nav_target.clone(), cx);
+                }),
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.disconnect_network_target(disconnect_target.clone(), false, cx);
+                }))),
+                view.drag_hover_is(&root),
+                None,
+                None,
+                cx,
+            ));
+        }
+        if view.drives.iter().all(|d| d.kind != DriveKind::Network)
+            && view.network_connections.is_empty()
+        {
+            network_col = network_col.child(sidebar_nav_row(
+                "sidebar-connect-network-empty".into(),
+                "Connect to a network share…",
+                OnyxGlyph::Plus,
+                None,
+                false,
+                false,
+                theme,
+                cx.listener(|explorer, _, window, cx| {
+                    explorer.open_network_connect_dialog(window, cx);
+                }),
+                None,
+                false,
+                None,
+                None,
+                cx,
+            ));
         }
     }
 
@@ -336,7 +509,8 @@ pub fn render_sidebar(
         .child(fav_col)
         .child(qa_col)
         .child(recycle_row)
-        .child(drives_col);
+        .child(drives_col)
+        .child(network_col);
 
     if let Some(cloud) = cloud_col {
         scroll_content = scroll_content.child(cloud);

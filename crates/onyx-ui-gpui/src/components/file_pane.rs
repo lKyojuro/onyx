@@ -20,47 +20,102 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px, uniform_list,
 };
+use onyx_config::{ColumnConfig, FileColumn};
 use onyx_core::{
-    BreadcrumbSegment, FileEntry, GridSize, GroupByMode, SortColumn, SortDirection, ViewMode,
-    build_breadcrumbs, format_bytes, format_timestamp, group_entries,
+    BreadcrumbSegment, FileEntry, GridSize, GroupByMode, SortColumn, SortDirection, TreeRow,
+    ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
 };
 use onyx_fs::GitFileStatus;
 use std::sync::Arc;
 
-/// Details-view columns whose right-aligned width can be resized by dragging their divider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetailColumn {
-    Date,
-    Type,
-    Size,
-}
-
-impl DetailColumn {
-    #[must_use]
-    const fn divider_id(self, pane_index: usize) -> (&'static str, usize) {
-        match self {
-            Self::Date => ("col-resize-date", pane_index),
-            Self::Type => ("col-resize-type", pane_index),
-            Self::Size => ("col-resize-size", pane_index),
-        }
-    }
-
-    #[must_use]
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Date => "Resize Date column (double-click to reset)",
-            Self::Type => "Resize Type column (double-click to reset)",
-            Self::Size => "Resize Size column (double-click to reset)",
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+struct LayoutColumn {
+    id: FileColumn,
+    width: f32,
 }
 
 /// Active drag state while resizing a Details column divider.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveColumnResize {
-    pub column: DetailColumn,
+    pub pane: PaneId,
+    pub column: FileColumn,
     pub start_x: f32,
     pub start_width: f32,
+}
+
+fn divider_id_for(col: FileColumn, pane_index: usize) -> (&'static str, usize) {
+    match col {
+        FileColumn::Name => ("col-resize-name", pane_index),
+        FileColumn::Modified => ("col-resize-date", pane_index),
+        FileColumn::Kind => ("col-resize-type", pane_index),
+        FileColumn::Size => ("col-resize-size", pane_index),
+    }
+}
+
+fn divider_tooltip_for(col: FileColumn) -> &'static str {
+    match col {
+        FileColumn::Name => "Resize Name column",
+        FileColumn::Modified => "Resize Date column (double-click to reset)",
+        FileColumn::Kind => "Resize Type column (double-click to reset)",
+        FileColumn::Size => "Resize Size column (double-click to reset)",
+    }
+}
+
+fn compute_layout_columns(cols: &ColumnConfig, pane_w: f32) -> Vec<LayoutColumn> {
+    let show_date_col = pane_w >= 370.0;
+    let show_type_col = pane_w >= 520.0;
+    let mut out = Vec::with_capacity(cols.columns.len());
+    for spec in &cols.columns {
+        if !spec.visible && !spec.id.is_required() {
+            continue;
+        }
+        match spec.id {
+            FileColumn::Name => out.push(LayoutColumn {
+                id: FileColumn::Name,
+                width: 0.0,
+            }),
+            FileColumn::Modified if show_date_col => out.push(LayoutColumn {
+                id: FileColumn::Modified,
+                width: cols.width_for(FileColumn::Modified),
+            }),
+            FileColumn::Kind if show_type_col => out.push(LayoutColumn {
+                id: FileColumn::Kind,
+                width: cols.width_for(FileColumn::Kind),
+            }),
+            FileColumn::Size => {
+                let raw = cols.width_for(FileColumn::Size);
+                out.push(LayoutColumn {
+                    id: FileColumn::Size,
+                    width: if pane_w >= 520.0 { raw } else { raw.min(80.0) },
+                });
+            }
+            _ => {}
+        }
+    }
+    if !out.iter().any(|c| c.id == FileColumn::Name) {
+        out.insert(
+            0,
+            LayoutColumn {
+                id: FileColumn::Name,
+                width: 0.0,
+            },
+        );
+    }
+    let max_meta_w = (pane_w - 150.0).max(68.0);
+    let total_meta_w: f32 = out
+        .iter()
+        .filter(|c| c.id != FileColumn::Name)
+        .map(|c| c.width)
+        .sum();
+    if total_meta_w > max_meta_w && total_meta_w > 0.0 {
+        let scale = max_meta_w / total_meta_w;
+        for c in &mut out {
+            if c.id != FileColumn::Name {
+                c.width *= scale;
+            }
+        }
+    }
+    out
 }
 
 /// Computes responsive grid column count for the requested [`GridSize`] tile preset.
@@ -85,33 +140,11 @@ pub fn render_file_pane(
 ) -> impl IntoElement {
     let theme = view.theme;
     let pane_w = pane_w.max(200.0);
-    let show_date_col = pane_w >= 370.0;
-    let show_type_col = pane_w >= 520.0;
-    let mut size_col_w = if pane_w >= 520.0 {
-        view.col_size_width
-    } else {
-        view.col_size_width.min(80.0)
-    };
-    let mut date_col_w = if show_date_col {
-        view.col_date_width
-    } else {
-        0.0
-    };
-    let mut type_col_w = if show_type_col {
-        view.col_type_width
-    } else {
-        0.0
-    };
-    // Ensure the Name column always keeps at least 120px on tight panes/split views.
-    let max_meta_w = (pane_w - 150.0).max(68.0);
-    let total_meta_w = size_col_w + date_col_w + type_col_w;
-    if total_meta_w > max_meta_w && total_meta_w > 0.0 {
-        let scale = max_meta_w / total_meta_w;
-        size_col_w *= scale;
-        date_col_w *= scale;
-        type_col_w *= scale;
-    }
-    let grid_size = view.grid_size;
+    let pane_view_mode = view.pane_view_mode(pane_id);
+    let grid_size = view.pane_grid_size(pane_id);
+    let pane_group_by = view.pane_group_by(pane_id);
+    let pane_columns = view.pane_columns(pane_id);
+    let layout_cols = compute_layout_columns(pane_columns, pane_w);
     let grid_cols = compute_grid_columns_for(pane_w, grid_size);
 
     let is_dual = view.dual_pane;
@@ -126,7 +159,7 @@ pub fn render_file_pane(
         .and_then(|index| entries.get(index));
     // Spoken list state: how many entries, what is selected, sort, view mode.
     let list_description =
-        a11y::list_state_description(entry_count, selection, sort_spec, view.view_mode);
+        a11y::list_state_description(entry_count, selection, sort_spec, pane_view_mode);
     let list_label = if is_dual {
         match pane_id {
             PaneId::Primary => "Directory contents, primary pane",
@@ -684,11 +717,11 @@ pub fn render_file_pane(
     }
 
     // Details column header row
-    if view.view_mode != ViewMode::Grid && error_message.is_none() {
+    if pane_view_mode != ViewMode::Grid && error_message.is_none() {
         let mut header_row = div()
             .id(("col-header-row", pane_index))
             .role(Role::Toolbar)
-            .aria_label("Column headers, sort the list")
+            .aria_label("Column headers, sort or right-click to configure")
             .flex()
             .flex_row()
             .items_center()
@@ -701,91 +734,120 @@ pub fn render_file_pane(
             .bg(theme.bg_column_header())
             .border_b_1()
             .border_color(theme.border_subtle())
-            .child(column_header_btn(
-                pane_id,
-                "Name",
-                SortColumn::Name,
-                sort_spec.column,
-                sort_spec.direction,
-                false,
-                None,
-                theme,
-                cx,
-            ));
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    explorer.open_column_header_context_menu(
+                        pane_id,
+                        None,
+                        ev.position,
+                        window,
+                        cx,
+                    );
+                }),
+            );
 
         let recycle_bin = view.pane_shows_recycle_bin(pane_id);
-        let dragging_col = view.column_resize.map(|r| r.column);
-        if show_date_col {
-            header_row = header_row
-                .child(column_resize_handle(
-                    DetailColumn::Date,
-                    pane_index,
-                    dragging_col == Some(DetailColumn::Date),
-                    theme,
-                    cx,
-                ))
-                .child(column_header_btn(
-                    pane_id,
-                    if recycle_bin {
-                        "Date deleted"
-                    } else {
-                        "Date modified"
-                    },
-                    SortColumn::Modified,
-                    sort_spec.column,
-                    sort_spec.direction,
-                    false,
-                    Some(px(date_col_w)),
-                    theme,
-                    cx,
-                ));
+        let dragging_col = view
+            .column_resize
+            .filter(|r| r.pane == pane_id)
+            .map(|r| r.column);
+        for col in &layout_cols {
+            match col.id {
+                FileColumn::Name => {
+                    header_row = header_row.child(column_header_btn(
+                        pane_id,
+                        "Name",
+                        SortColumn::Name,
+                        FileColumn::Name,
+                        sort_spec.column,
+                        sort_spec.direction,
+                        false,
+                        None,
+                        theme,
+                        cx,
+                    ));
+                }
+                FileColumn::Modified => {
+                    header_row = header_row
+                        .child(column_resize_handle(
+                            pane_id,
+                            FileColumn::Modified,
+                            pane_index,
+                            dragging_col == Some(FileColumn::Modified),
+                            theme,
+                            cx,
+                        ))
+                        .child(column_header_btn(
+                            pane_id,
+                            if recycle_bin {
+                                "Date deleted"
+                            } else {
+                                "Date modified"
+                            },
+                            SortColumn::Modified,
+                            FileColumn::Modified,
+                            sort_spec.column,
+                            sort_spec.direction,
+                            false,
+                            Some(px(col.width)),
+                            theme,
+                            cx,
+                        ));
+                }
+                FileColumn::Kind => {
+                    header_row = header_row
+                        .child(column_resize_handle(
+                            pane_id,
+                            FileColumn::Kind,
+                            pane_index,
+                            dragging_col == Some(FileColumn::Kind),
+                            theme,
+                            cx,
+                        ))
+                        .child(column_header_btn(
+                            pane_id,
+                            if recycle_bin {
+                                "Original location"
+                            } else {
+                                "Type"
+                            },
+                            SortColumn::Kind,
+                            FileColumn::Kind,
+                            sort_spec.column,
+                            sort_spec.direction,
+                            false,
+                            Some(px(col.width)),
+                            theme,
+                            cx,
+                        ));
+                }
+                FileColumn::Size => {
+                    header_row = header_row
+                        .child(column_resize_handle(
+                            pane_id,
+                            FileColumn::Size,
+                            pane_index,
+                            dragging_col == Some(FileColumn::Size),
+                            theme,
+                            cx,
+                        ))
+                        .child(column_header_btn(
+                            pane_id,
+                            "Size",
+                            SortColumn::Size,
+                            FileColumn::Size,
+                            sort_spec.column,
+                            sort_spec.direction,
+                            true,
+                            Some(px(col.width)),
+                            theme,
+                            cx,
+                        ));
+                }
+            }
         }
-        if show_type_col {
-            // A recycled item has no type label to show; the folder it is restored to
-            // is what the column reports instead.
-            header_row = header_row
-                .child(column_resize_handle(
-                    DetailColumn::Type,
-                    pane_index,
-                    dragging_col == Some(DetailColumn::Type),
-                    theme,
-                    cx,
-                ))
-                .child(column_header_btn(
-                    pane_id,
-                    if recycle_bin {
-                        "Original location"
-                    } else {
-                        "Type"
-                    },
-                    SortColumn::Kind,
-                    sort_spec.column,
-                    sort_spec.direction,
-                    false,
-                    Some(px(type_col_w)),
-                    theme,
-                    cx,
-                ));
-        }
-        header_row = header_row
-            .child(column_resize_handle(
-                DetailColumn::Size,
-                pane_index,
-                dragging_col == Some(DetailColumn::Size),
-                theme,
-                cx,
-            ))
-            .child(column_header_btn(
-                pane_id,
-                "Size",
-                SortColumn::Size,
-                sort_spec.column,
-                sort_spec.direction,
-                true,
-                Some(px(size_col_w)),
-                theme,
-                cx,
-            ));
 
         pane = pane.child(header_row);
     }
@@ -905,7 +967,7 @@ pub fn render_file_pane(
                     .child(empty_hint),
             )
             .into_any_element()
-    } else if view.view_mode == ViewMode::Grid {
+    } else if pane_view_mode == ViewMode::Grid {
         let total = entries.len();
         let row_count = total.div_ceil(grid_cols);
         let grid_id = match pane_id {
@@ -918,7 +980,7 @@ pub fn render_file_pane(
             grid_id,
             row_count,
             cx.processor(move |explorer, range: std::ops::Range<usize>, _, cx| {
-                let cur_size = explorer.grid_size;
+                let cur_size = explorer.pane_grid_size(pane_id);
                 let mut out = Vec::with_capacity(range.len());
                 for row_idx in range {
                     let mut row_el = div()
@@ -1006,12 +1068,29 @@ pub fn render_file_pane(
             VIEWPORT_FALLBACK_PX
         };
 
-        let (total_visual_rows, row_els) = if view.group_by == GroupByMode::None {
+        let (total_visual_rows, row_els) = if pane_group_by == GroupByMode::None {
+            let tree_active = view.pane_tree_mode_active(pane_id);
+            let tree_rows: &[TreeRow] = if tree_active {
+                view.pane_tree_rows(pane_id)
+            } else {
+                &[]
+            };
             let rows = visible_rows(offset, viewport, DETAILS_ROW_HEIGHT, count);
             let mut els = Vec::with_capacity(rows.len());
             for idx in rows {
-                let Some(entry) = view.pane_entries(pane_id).get(idx) else {
-                    continue;
+                let (entry, tree_info) = if tree_active {
+                    let Some(trow) = tree_rows.get(idx) else {
+                        continue;
+                    };
+                    (
+                        &trow.entry,
+                        Some((trow.depth, trow.is_dir, trow.is_expanded, trow.is_loading)),
+                    )
+                } else {
+                    let Some(entry) = view.pane_entries(pane_id).get(idx) else {
+                        continue;
+                    };
+                    (entry, None)
                 };
                 let is_selected = view.pane_is_selected(pane_id, idx);
                 let is_lead = view.pane_selected_index(pane_id) == Some(idx);
@@ -1030,6 +1109,7 @@ pub fn render_file_pane(
                         idx,
                         count,
                         entry,
+                        tree_info,
                         is_selected,
                         is_lead,
                         is_drop_hover,
@@ -1038,11 +1118,7 @@ pub fn render_file_pane(
                         native_icon,
                         git_status,
                         size_label,
-                        show_date_col,
-                        show_type_col,
-                        date_col_w,
-                        type_col_w,
-                        size_col_w,
+                        &layout_cols,
                         view.theme,
                         cx,
                     )
@@ -1060,11 +1136,11 @@ pub fn render_file_pane(
                 },
                 Entry(usize),
             }
-            let groups = group_entries(entries, view.group_by);
+            let groups = group_entries(entries, pane_group_by);
             let mut flat: Vec<GroupedRow> = Vec::with_capacity(count + groups.len());
             let mut entry_cursor = 0usize;
             for group in groups {
-                let collapsed = view.is_group_collapsed(&group.key);
+                let collapsed = view.is_group_collapsed_in(pane_id, &group.key);
                 let group_len = group.len();
                 flat.push(GroupedRow::Header {
                     key: group.key,
@@ -1118,7 +1194,7 @@ pub fn render_file_pane(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.bg_hover()))
                                 .on_click(cx.listener(move |explorer, _, _, cx| {
-                                    explorer.toggle_group_collapsed(&toggle_key, cx);
+                                    explorer.toggle_group_collapsed_in(pane_id, &toggle_key, cx);
                                 }))
                                 .child(render_glyph(
                                     if *collapsed {
@@ -1171,6 +1247,7 @@ pub fn render_file_pane(
                                 *idx,
                                 count,
                                 entry,
+                                None,
                                 is_selected,
                                 is_lead,
                                 is_drop_hover,
@@ -1179,11 +1256,7 @@ pub fn render_file_pane(
                                 native_icon,
                                 git_status,
                                 size_label,
-                                show_date_col,
-                                show_type_col,
-                                date_col_w,
-                                type_col_w,
-                                size_col_w,
+                                &layout_cols,
                                 view.theme,
                                 cx,
                             )
@@ -1277,17 +1350,19 @@ pub fn render_file_pane(
 }
 
 fn column_resize_handle(
-    column: DetailColumn,
+    pane_id: PaneId,
+    column: FileColumn,
     pane_index: usize,
     is_dragging: bool,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement {
+    let tooltip = divider_tooltip_for(column);
     with_tooltip(
         div()
-            .id(column.divider_id(pane_index))
+            .id(divider_id_for(column, pane_index))
             .role(Role::Splitter)
-            .aria_label(column.label())
+            .aria_label(tooltip)
             .flex()
             .items_center()
             .justify_center()
@@ -1300,9 +1375,9 @@ fn column_resize_handle(
                 cx.listener(move |explorer, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     if ev.click_count >= 2 {
-                        explorer.reset_detail_column_width(column, cx);
+                        explorer.reset_detail_column_width_in(pane_id, column, cx);
                     } else {
-                        explorer.begin_column_resize(column, f32::from(ev.position.x), cx);
+                        explorer.begin_column_resize(pane_id, column, f32::from(ev.position.x), cx);
                     }
                 }),
             )
@@ -1317,7 +1392,7 @@ fn column_resize_handle(
                         theme.border_subtle()
                     }),
             ),
-        column.label(),
+        tooltip,
         None,
         theme,
     )
@@ -1355,6 +1430,7 @@ fn column_header_btn(
     pane_id: PaneId,
     label: &'static str,
     column: SortColumn,
+    file_column: FileColumn,
     active_column: SortColumn,
     direction: SortDirection,
     align_right: bool,
@@ -1392,7 +1468,20 @@ fn column_header_btn(
         .hover(move |s| s.bg(theme.bg_hover()))
         .on_click(cx.listener(move |explorer, _, _, cx| {
             explorer.sort_by_in(pane_id, column, cx);
-        }));
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                explorer.open_column_header_context_menu(
+                    pane_id,
+                    Some(file_column),
+                    ev.position,
+                    window,
+                    cx,
+                );
+            }),
+        );
 
     if align_right {
         btn = btn.justify_end();
@@ -1509,6 +1598,7 @@ fn render_details_row(
     idx: usize,
     count: usize,
     entry: &FileEntry,
+    tree_info: Option<(usize, bool, bool, bool)>,
     is_selected: bool,
     is_lead: bool,
     is_drop_hover: bool,
@@ -1517,11 +1607,7 @@ fn render_details_row(
     native_icon: Option<Arc<RenderImage>>,
     git_status: Option<GitFileStatus>,
     size_label: String,
-    show_date_col: bool,
-    show_type_col: bool,
-    date_col_w: f32,
-    type_col_w: f32,
-    size_col_w: f32,
+    layout_cols: &[LayoutColumn],
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement + use<> {
@@ -1704,7 +1790,70 @@ fn render_details_row(
         .items_center()
         .flex_1()
         .min_w(px(0.0))
-        .gap(px(10.0))
+        .gap(px(8.0));
+
+    if let Some((depth, can_expand, is_expanded, is_tree_loading)) = tree_info {
+        if depth > 0 {
+            name_row = name_row.child(div().w(px(depth as f32 * 16.0)).flex_shrink_0());
+        }
+        let chevron_prefix = match pane_id {
+            PaneId::Primary => "p1-tree-chev",
+            PaneId::Secondary => "p2-tree-chev",
+        };
+        let chevron_slot = if can_expand {
+            let expand_path = entry.path.clone();
+            let glyph = if is_tree_loading {
+                OnyxGlyph::Refresh
+            } else if is_expanded {
+                OnyxGlyph::ChevronDown
+            } else {
+                OnyxGlyph::ChevronRight
+            };
+            div()
+                .id((chevron_prefix, idx))
+                .role(Role::Button)
+                .aria_label(if is_expanded {
+                    "Collapse folder"
+                } else {
+                    "Expand folder"
+                })
+                .aria_expanded(is_expanded)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        explorer.toggle_tree_folder(
+                            pane_id,
+                            expand_path.clone(),
+                            depth,
+                            ev.modifiers.alt,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(render_glyph(glyph, px(12.0), theme.text_muted()))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(18.0))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .into_any_element()
+        };
+        name_row = name_row.child(chevron_slot);
+    }
+
+    name_row = name_row
         .child(entry_glyph(entry, native_icon, px(22.0), theme))
         .child(name_content);
 
@@ -1712,59 +1861,65 @@ fn render_details_row(
         name_row = name_row.child(git_badge_el(status, theme));
     }
 
-    inner = inner.child(name_row);
-
-    if show_date_col {
-        inner = inner.child(
-            div()
-                .w(px(date_col_w + 6.0))
-                .pl(px(10.0))
-                .pr(px(4.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(FONT_XS)
-                .text_color(theme.text_secondary())
-                .child(modified_text),
-        );
+    let mut name_row = Some(name_row);
+    for col in layout_cols {
+        match col.id {
+            FileColumn::Name => {
+                if let Some(el) = name_row.take() {
+                    inner = inner.child(el);
+                }
+            }
+            FileColumn::Modified => {
+                inner = inner.child(
+                    div()
+                        .w(px(col.width + 6.0))
+                        .pl(px(10.0))
+                        .pr(px(4.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_secondary())
+                        .child(modified_text.clone()),
+                );
+            }
+            FileColumn::Kind => {
+                inner = inner.child(
+                    div()
+                        .w(px(col.width + 6.0))
+                        .pl(px(10.0))
+                        .pr(px(4.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_secondary())
+                        .child(entry.type_label.clone()),
+                );
+            }
+            FileColumn::Size => {
+                let size_cell = div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .w(px(col.width + 6.0))
+                    .h(px(28.0))
+                    .pl(px(10.0))
+                    .pr(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(FONT_XS)
+                            .text_color(theme.text_muted())
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(size_label.clone()),
+                    );
+                inner = inner.child(size_cell);
+            }
+        }
     }
-
-    if show_type_col {
-        inner = inner.child(
-            div()
-                .w(px(type_col_w + 6.0))
-                .pl(px(10.0))
-                .pr(px(4.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(FONT_XS)
-                .text_color(theme.text_secondary())
-                .child(entry.type_label.clone()),
-        );
-    }
-
-    // Size column (clean right-aligned text matching header width + 6px resize divider)
-    let size_cell = div()
-        .relative()
-        .flex()
-        .items_center()
-        .justify_end()
-        .w(px(size_col_w + 6.0))
-        .h(px(28.0))
-        .pl(px(10.0))
-        .pr(px(4.0))
-        .flex_shrink_0()
-        .child(
-            div()
-                .text_size(FONT_XS)
-                .text_color(theme.text_muted())
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(size_label),
-        );
-
-    inner = inner.child(size_cell);
     if is_lead {
         inner = inner.aria_active_descendant();
     }
@@ -1774,7 +1929,7 @@ fn render_details_row(
         .flex()
         .items_center()
         .w_full()
-        .h(px(35.0))
+        .h(px(DETAILS_ROW_HEIGHT))
         .px(px(6.0))
         .child(inner);
 
