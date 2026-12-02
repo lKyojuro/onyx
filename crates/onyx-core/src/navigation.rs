@@ -128,6 +128,9 @@ impl TabState {
 /// Derives a concise tab title from a path.
 #[must_use]
 pub fn derive_tab_title(path: &std::path::Path) -> String {
+    if let Some(vp) = crate::path::ArchiveVirtualPath::parse(path) {
+        return vp.display_label();
+    }
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && !name.is_empty()
     {

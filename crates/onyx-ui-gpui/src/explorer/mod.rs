@@ -62,11 +62,12 @@ use onyx_config::{
     themes_dir_for, write_sample_custom_theme,
 };
 use onyx_core::{
-    DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
-    GroupByMode, KnownFolder, KnownFolderKind, NavHistory, OnyxError, OnyxResult, SortColumn,
-    SortDirection, SortSpec, TabManager, TabState, ThemeMode, TreeRow, TreeState, TreeToggleAction,
-    ViewMode, expand_env_vars, format_bytes, fuzzy_match, group_entries, natural_cmp,
-    normalize_display_path, parent_row_index, sort_entries, split_autocomplete_prefix,
+    ArchiveVirtualPath, DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
+    GenerationId, GridSize, GroupByMode, KnownFolder, KnownFolderKind, NavHistory, OnyxError,
+    OnyxResult, SortColumn, SortDirection, SortSpec, TabManager, TabState, ThemeMode, TreeRow,
+    TreeState, TreeToggleAction, ViewMode, expand_env_vars, format_bytes, fuzzy_match,
+    group_entries, natural_cmp, normalize_display_path, parent_row_index, sort_entries,
+    split_autocomplete_prefix,
 };
 use onyx_fs::{
     DEFAULT_FLATTEN_MAX_DEPTH, DEFAULT_FLATTEN_MAX_ENTRIES, DEFAULT_MAX_FOLDER_SIZE_ENTRIES,
@@ -75,10 +76,11 @@ use onyx_fs::{
     query_git_dir_status,
 };
 use onyx_operations::{
-    BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
+    ArchiveEntry, BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
     ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress, OperationReport,
     PermanentDeleteRequest, UndoAction, UndoHistorySnapshot, create_archive, extract_archive,
-    is_supported_archive_path, list_archive_entries, preview_batch_rename,
+    extract_archive_member_to_temp, extract_archive_members, is_supported_archive_path,
+    list_archive_entries, list_archive_folder_entries, preview_batch_rename,
 };
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
@@ -269,6 +271,11 @@ enum FileOperation {
         archive_path: PathBuf,
         dest_dir: PathBuf,
     },
+    ExtractArchiveMembers {
+        archive_path: PathBuf,
+        inner_paths: Vec<String>,
+        dest_dir: PathBuf,
+    },
     RestoreRecycleItems(Vec<RecycleBinItem>),
     EmptyRecycleBin,
     Undo,
@@ -291,6 +298,7 @@ impl FileOperation {
                 _ => "Compress to ZIP",
             },
             Self::ExtractArchive { .. } => "Extract archive",
+            Self::ExtractArchiveMembers { .. } => "Extract from archive",
             Self::RestoreRecycleItems(_) => "Restore",
             Self::EmptyRecycleBin => "Empty Recycle Bin",
             Self::Undo => "Undo",
@@ -310,6 +318,7 @@ impl FileOperation {
             Self::MoveItems { .. } => "Moving",
             Self::CreateArchive { .. } => "Compressing",
             Self::ExtractArchive { .. } => "Extracting",
+            Self::ExtractArchiveMembers { .. } => "Extracting from archive",
             Self::RestoreRecycleItems(_) => "Restoring",
             Self::EmptyRecycleBin => "Emptying Recycle Bin",
             Self::Undo => "Undoing",
@@ -327,7 +336,9 @@ impl FileOperation {
             Self::CopyItems { .. } => Some(OperationKind::Copy),
             Self::MoveItems { .. } => Some(OperationKind::Move),
             Self::CreateArchive { .. } => Some(OperationKind::CreateArchive),
-            Self::ExtractArchive { .. } => Some(OperationKind::ExtractArchive),
+            Self::ExtractArchive { .. } | Self::ExtractArchiveMembers { .. } => {
+                Some(OperationKind::ExtractArchive)
+            }
             Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin | Self::Undo | Self::Redo => None,
         }
     }
@@ -496,6 +507,23 @@ impl FileOperation {
                 add_parent(affected, &dest_dir);
                 extract_archive(
                     archive_path,
+                    dest_dir,
+                    ConflictPolicy::AutoRename,
+                    Some(progress),
+                    cancel,
+                )
+                .await
+            }
+            Self::ExtractArchiveMembers {
+                archive_path,
+                inner_paths,
+                dest_dir,
+            } => {
+                affected.push(dest_dir.clone());
+                add_parent(affected, &dest_dir);
+                extract_archive_members(
+                    archive_path,
+                    inner_paths,
                     dest_dir,
                     ConflictPolicy::AutoRename,
                     Some(progress),
@@ -944,9 +972,12 @@ pub struct OnyxExplorer {
     pub(crate) capturing_hotkey_for: Option<String>,
     pub(crate) batch_rename: Option<BatchRenameState>,
     pub(crate) archive: Option<ArchiveViewState>,
+    archive_listing_cache: HashMap<PathBuf, (u64, u64, Vec<ArchiveEntry>)>,
+    archive_clipboard: Option<(PathBuf, Vec<String>)>,
     pub(crate) network_connect_dialog: Option<NetworkConnectDialogState>,
     network_connect_generation: GenerationId,
     network_disconnect_generation: GenerationId,
+    #[allow(dead_code)]
     archive_generation: GenerationId,
     archive_cancel: CancellationToken,
     pub(crate) drag: Option<DragState>,
@@ -1306,6 +1337,8 @@ impl OnyxExplorer {
             capturing_hotkey_for: None,
             batch_rename: None,
             archive: None,
+            archive_listing_cache: HashMap::new(),
+            archive_clipboard: None,
             network_connect_dialog: None,
             network_connect_generation: GenerationId::new(0),
             network_disconnect_generation: GenerationId::new(0),
@@ -2229,7 +2262,7 @@ impl OnyxExplorer {
 
     #[must_use]
     pub fn can_paste(&self) -> bool {
-        self.can_paste
+        self.can_paste || self.archive_clipboard.is_some()
     }
 
     #[must_use]
@@ -3887,16 +3920,18 @@ impl OnyxExplorer {
     }
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
-        let parent = self
-            .pane_path(self.active_pane)
-            .parent()
-            .map(Path::to_path_buf);
+        let current = self.pane_path(self.active_pane);
+        let parent = if let Some(vpath) = ArchiveVirtualPath::parse(current) {
+            Some(vpath.parent())
+        } else {
+            current
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
         let Some(parent) = parent else {
             return;
         };
-        if parent.as_os_str().is_empty() {
-            return;
-        }
         match self.active_pane {
             PaneId::Primary => self.load_directory(parent, true, true, cx),
             PaneId::Secondary => self.load_secondary_directory(parent, true, true, cx),
@@ -3952,13 +3987,19 @@ impl OnyxExplorer {
             self.flatten_truncated = false;
             self.extension_filter = None;
         }
+        let virtual_archive = ArchiveVirtualPath::parse(&path);
+        let watch_target = virtual_archive
+            .as_ref()
+            .and_then(|vp| vp.archive_path.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| path.clone());
         if self
             .watched_path
             .as_deref()
-            .is_none_or(|watched| !same_path(watched, &path))
+            .is_none_or(|watched| !same_path(watched, &watch_target))
         {
-            self.watched_path = Some(path.clone());
-            let _ = self.watch_cmd_tx.send(path.clone());
+            self.watched_path = Some(watch_target.clone());
+            let _ = self.watch_cmd_tx.send(watch_target);
         }
 
         self.cancel_token.cancel();
@@ -4001,13 +4042,15 @@ impl OnyxExplorer {
         self.is_loading = true;
         self.git_status = None;
         self.update_preview(cx);
-        self.spawn_git_status_for(
-            PaneId::Primary,
-            path.clone(),
-            generation,
-            cancel.clone(),
-            cx,
-        );
+        if virtual_archive.is_none() {
+            self.spawn_git_status_for(
+                PaneId::Primary,
+                path.clone(),
+                generation,
+                cancel.clone(),
+                cx,
+            );
+        }
 
         if use_cache
             && !self.flatten_mode
@@ -4037,6 +4080,9 @@ impl OnyxExplorer {
         cx.notify();
 
         let bare_server = bare_unc_server(&path);
+        let cached_archive = virtual_archive
+            .as_ref()
+            .and_then(|vp| self.archive_listing_cache.get(&vp.archive_path).cloned());
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -4049,13 +4095,24 @@ impl OnyxExplorer {
         let flatten_active = self.flatten_mode;
         let show_hidden = self.show_hidden;
         let show_system = self.config.show_system;
-        let (tx, rx) = tokio::sync::oneshot::channel::<OnyxResult<(Vec<FileEntry>, bool)>>();
-        if let Some(server) = bare_server {
+        type ArchiveListingUpdate = Option<(PathBuf, u64, u64, Vec<ArchiveEntry>)>;
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            OnyxResult<(Vec<FileEntry>, bool, ArchiveListingUpdate)>,
+        >();
+        if let Some(vpath) = virtual_archive {
+            runtime.spawn(async move {
+                let res = load_archive_dir_async(vpath, cached_archive, cancel)
+                    .await
+                    .map(|(entries, cache_upd)| (entries, false, cache_upd));
+                let _ = tx.send(res);
+            });
+        } else if let Some(server) = bare_server {
             runtime.spawn_blocking(move || {
                 let result = enumerate_server_shares(&server, false).map(|shares| {
                     (
                         shares.into_iter().map(remote_share_to_entry).collect(),
                         false,
+                        None,
                     )
                 });
                 let _ = tx.send(result);
@@ -4070,7 +4127,8 @@ impl OnyxExplorer {
                     DEFAULT_FLATTEN_MAX_ENTRIES,
                     cancel,
                 )
-                .await;
+                .await
+                .map(|(entries, truncated)| (entries, truncated, None));
                 let _ = tx.send(result);
             });
         } else {
@@ -4078,7 +4136,7 @@ impl OnyxExplorer {
                 let result = FsEngine::new()
                     .enumerate_dir(path_for_task, generation, options, cancel)
                     .await
-                    .map(|entries| (entries, false));
+                    .map(|entries| (entries, false, None));
                 let _ = tx.send(result);
             });
         }
@@ -4093,7 +4151,10 @@ impl OnyxExplorer {
                 }
                 explorer.is_loading = false;
                 match result {
-                    Ok((mut entries, truncated)) => {
+                    Ok((mut entries, truncated, cache_upd)) => {
+                        if let Some((arch_path, len, mtime, full_entries)) = cache_upd {
+                            explorer.cache_archive_listing(arch_path, len, mtime, full_entries);
+                        }
                         sort_entries(&mut entries, explorer.sort_spec);
                         explorer.flatten_truncated = truncated;
                         if !flatten_active {
@@ -4426,6 +4487,42 @@ impl OnyxExplorer {
         self.status_message = Some(format!("{action} is not available in the Recycle Bin yet."));
         cx.notify();
         true
+    }
+
+    pub(super) fn is_virtual_archive_pane(&self, pane: PaneId) -> bool {
+        ArchiveVirtualPath::parse(self.pane_path(pane)).is_some()
+    }
+
+    pub(super) fn refuse_in_virtual_archive(
+        &mut self,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_virtual_archive_pane(self.active_pane) {
+            return false;
+        }
+        self.status_message = Some(format!(
+            "{action} is read-only inside archives — copy items out to modify them."
+        ));
+        cx.notify();
+        true
+    }
+
+    fn cache_archive_listing(
+        &mut self,
+        archive_path: PathBuf,
+        len: u64,
+        mtime: u64,
+        entries: Vec<ArchiveEntry>,
+    ) {
+        if self.archive_listing_cache.len() >= 8
+            && !self.archive_listing_cache.contains_key(&archive_path)
+            && let Some(evict_key) = self.archive_listing_cache.keys().next().cloned()
+        {
+            self.archive_listing_cache.remove(&evict_key);
+        }
+        self.archive_listing_cache
+            .insert(archive_path, (len, mtime, entries));
     }
 
     // ---- Address Bar (%ENV% expansion + Autocomplete) ----
@@ -5663,10 +5760,71 @@ impl OnyxExplorer {
             return;
         };
 
+        let virtual_archive = ArchiveVirtualPath::parse(&entry.path);
+        if let Some(ref vpath) = virtual_archive
+            && entry.is_dir()
+        {
+            let summary = if let Some((_, _, cached_entries)) =
+                self.archive_listing_cache.get(&vpath.archive_path)
+            {
+                let children = list_archive_folder_entries(
+                    &vpath.archive_path,
+                    &vpath.inner_path,
+                    cached_entries,
+                );
+                let dir_count = children.iter().filter(|c| c.is_dir()).count();
+                let file_count = children.len().saturating_sub(dir_count);
+                let immediate_size_bytes: u64 = children
+                    .iter()
+                    .filter(|c| !c.is_dir())
+                    .map(|c| c.size)
+                    .sum();
+                onyx_preview::PreviewContent::DirectorySummary {
+                    item_count: children.len(),
+                    dir_count,
+                    file_count,
+                    immediate_size_bytes,
+                    truncated: false,
+                }
+            } else {
+                onyx_preview::PreviewContent::DirectorySummary {
+                    item_count: 0,
+                    dir_count: 0,
+                    file_count: 0,
+                    immediate_size_bytes: 0,
+                    truncated: false,
+                }
+            };
+            self.preview
+                .apply_decoded(DecodedPreview::from_content(summary));
+            return;
+        }
+
         let runtime = Arc::clone(&self.runtime);
-        let path = entry.path;
+        let original_path = entry.path;
         let (tx, rx) = oneshot::channel::<Result<DecodedPreview, OnyxError>>();
         runtime.spawn(async move {
+            let path = if let Some(vpath) = virtual_archive {
+                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                match extract_archive_member_to_temp(
+                    vpath.archive_path,
+                    vpath.inner_path,
+                    temp_root,
+                    64 * 1024 * 1024,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(temp_path) => temp_path,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            } else {
+                original_path
+            };
+
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -5947,13 +6105,16 @@ impl OnyxExplorer {
         self.secondary.git_status = None;
         self.sync_secondary_watcher();
         self.update_preview(cx);
-        self.spawn_git_status_for(
-            PaneId::Secondary,
-            path.clone(),
-            generation,
-            cancel.clone(),
-            cx,
-        );
+        let virtual_archive = ArchiveVirtualPath::parse(&path);
+        if virtual_archive.is_none() {
+            self.spawn_git_status_for(
+                PaneId::Secondary,
+                path.clone(),
+                generation,
+                cancel.clone(),
+                cx,
+            );
+        }
 
         if use_cache && let Some(mut cached) = self.directories.get(&path) {
             sort_entries(&mut cached, self.secondary.sort_spec);
@@ -5983,6 +6144,9 @@ impl OnyxExplorer {
         cx.notify();
 
         let bare_server = bare_unc_server(&path);
+        let cached_archive = virtual_archive
+            .as_ref()
+            .and_then(|vp| self.archive_listing_cache.get(&vp.archive_path).cloned());
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -5992,18 +6156,30 @@ impl OnyxExplorer {
 
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Some(server) = bare_server {
+        type SecArchiveCache = Option<(PathBuf, u64, u64, Vec<ArchiveEntry>)>;
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<OnyxResult<(Vec<FileEntry>, SecArchiveCache)>>();
+        if let Some(vpath) = virtual_archive {
+            runtime.spawn(async move {
+                let res = load_archive_dir_async(vpath, cached_archive, cancel).await;
+                let _ = tx.send(res);
+            });
+        } else if let Some(server) = bare_server {
             runtime.spawn_blocking(move || {
-                let result = enumerate_server_shares(&server, false)
-                    .map(|shares| shares.into_iter().map(remote_share_to_entry).collect());
+                let result = enumerate_server_shares(&server, false).map(|shares| {
+                    (
+                        shares.into_iter().map(remote_share_to_entry).collect(),
+                        None,
+                    )
+                });
                 let _ = tx.send(result);
             });
         } else {
             runtime.spawn(async move {
                 let result = FsEngine::new()
                     .enumerate_dir(path_for_task, generation, options, cancel)
-                    .await;
+                    .await
+                    .map(|entries| (entries, None));
                 let _ = tx.send(result);
             });
         }
@@ -6018,7 +6194,10 @@ impl OnyxExplorer {
                 }
                 explorer.secondary.is_loading = false;
                 match result {
-                    Ok(mut entries) => {
+                    Ok((mut entries, cache_upd)) => {
+                        if let Some((arch_path, len, mtime, full_entries)) = cache_upd {
+                            explorer.cache_archive_listing(arch_path, len, mtime, full_entries);
+                        }
                         sort_entries(&mut entries, explorer.secondary.sort_spec);
                         explorer.directories.put(path.clone(), entries.clone());
                         let kept_root = same_path(explorer.secondary.tree_state.root(), &path);
@@ -6109,7 +6288,10 @@ impl OnyxExplorer {
         if !self.dual_pane {
             return;
         }
-        let path = self.secondary.path.clone();
+        let path = ArchiveVirtualPath::parse(&self.secondary.path)
+            .and_then(|vp| vp.archive_path.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| self.secondary.path.clone());
         if self
             .secondary
             .watched_path
@@ -6321,7 +6503,7 @@ impl OnyxExplorer {
         &mut self,
         pane: PaneId,
         idx: usize,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self.pane_entries(pane).get(idx).cloned() else {
@@ -6338,7 +6520,45 @@ impl OnyxExplorer {
                 PaneId::Secondary => self.load_secondary_directory(entry.path, true, true, cx),
             }
         } else if entry_is_archive(&entry) {
-            self.open_archive_browser(entry.path, window, cx);
+            let root_vpath = ArchiveVirtualPath::root(entry.path).to_path_buf();
+            match pane {
+                PaneId::Primary => self.load_directory(root_vpath, true, true, cx),
+                PaneId::Secondary => self.load_secondary_directory(root_vpath, true, true, cx),
+            }
+        } else if let Some(vpath) = ArchiveVirtualPath::parse(&entry.path) {
+            let runtime = Arc::clone(&self.runtime);
+            let cancel = CancellationToken::new();
+            let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
+            runtime.spawn(async move {
+                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                let res = match extract_archive_member_to_temp(
+                    vpath.archive_path,
+                    vpath.inner_path,
+                    temp_root,
+                    64 * 1024 * 1024,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
+                        .await
+                        .map_err(|err| OnyxError::OperationFailed {
+                            message: format!("Open archive member task failed: {err}"),
+                        })
+                        .and_then(|inner| inner),
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(err)) = rx.await {
+                    let _ = this.update(cx, |explorer, cx| {
+                        explorer.status_message = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         } else {
             let path = entry.path;
             self.runtime.spawn_blocking(move || {
@@ -6458,6 +6678,7 @@ impl OnyxExplorer {
             thumb_target_px = thumb_target_px.max(self.pane_grid_size(*pane).thumbnail_px());
             for entry in self.pane_entries(*pane) {
                 if entry.is_dir()
+                    || ArchiveVirtualPath::parse(&entry.path).is_some()
                     || !is_thumbnail_supported(&entry.path)
                     || self.thumbnails.contains_key(&entry.path)
                 {
@@ -6737,6 +6958,9 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Creating folders", cx) {
+            return;
+        }
         let parent = self.active_directory();
         self.open_prompt(
             PromptKind::NewFolder(parent),
@@ -6758,7 +6982,9 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_in_recycle_bin("Renaming recycled items", cx) {
+        if self.refuse_in_recycle_bin("Renaming recycled items", cx)
+            || self.refuse_in_virtual_archive("Renaming items", cx)
+        {
             return;
         }
         if self.active_operation.is_some() {
@@ -6847,6 +7073,9 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_permanent_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Permanent deletion", cx) {
+            return;
+        }
         let selected: Vec<FileEntry> = self.selected_entries().into_iter().cloned().collect();
         if selected.is_empty() {
             return;
@@ -6989,6 +7218,41 @@ impl OnyxExplorer {
         if paths.is_empty() {
             return;
         }
+        if self.is_virtual_archive_pane(self.active_pane) {
+            if cut {
+                self.status_message = Some(
+                    "Cut is not supported inside archives — use Copy (Ctrl+C) to extract."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let mut archive_root: Option<PathBuf> = None;
+            let mut inner_paths = Vec::new();
+            for path in &paths {
+                if let Some(vp) = ArchiveVirtualPath::parse(path)
+                    && !vp.inner_path.is_empty()
+                {
+                    if archive_root.is_none() {
+                        archive_root = Some(vp.archive_path);
+                    }
+                    inner_paths.push(vp.inner_path);
+                }
+            }
+            if let Some(archive_path) = archive_root
+                && !inner_paths.is_empty()
+            {
+                let count = inner_paths.len();
+                self.archive_clipboard = Some((archive_path, inner_paths));
+                self.can_paste = true;
+                self.status_message = Some(format!(
+                    "Copied {count} item(s) from archive — Paste (Ctrl+V) in a folder to extract."
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        self.archive_clipboard = None;
         self.can_paste = true;
         let _ = self
             .clipboard_tx
@@ -7003,6 +7267,21 @@ impl OnyxExplorer {
 
     fn initiate_paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
         if self.refuse_in_recycle_bin("Editing recycled items", cx) {
+            return;
+        }
+        if ArchiveVirtualPath::parse(&destination).is_some() {
+            self.refuse_in_virtual_archive("Pasting into an archive", cx);
+            return;
+        }
+        if let Some((archive_path, inner_paths)) = self.archive_clipboard.clone() {
+            self.start_operation(
+                FileOperation::ExtractArchiveMembers {
+                    archive_path,
+                    inner_paths,
+                    dest_dir: destination,
+                },
+                cx,
+            );
             return;
         }
         if self.active_operation.is_some()
@@ -7231,6 +7510,9 @@ impl OnyxExplorer {
     }
 
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Duplicating items", cx) {
+            return;
+        }
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
@@ -7239,6 +7521,9 @@ impl OnyxExplorer {
 
     /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete).
     pub fn recycle_selection(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Deleting items", cx) {
+            return;
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -7307,7 +7592,15 @@ impl OnyxExplorer {
 
     fn start_operation(&mut self, operation: FileOperation, cx: &mut Context<Self>) {
         let is_recycle_bin_op = operation.is_recycle_bin_operation();
+        let allowed_while_browsing_archive = matches!(
+            operation,
+            FileOperation::ExtractArchiveMembers { .. } | FileOperation::Undo | FileOperation::Redo
+        );
         if !is_recycle_bin_op && self.refuse_in_recycle_bin("Editing recycled items", cx) {
+            return;
+        }
+        if !allowed_while_browsing_archive && self.refuse_in_virtual_archive("Modifying items", cx)
+        {
             return;
         }
         if self.active_operation.is_some() {
@@ -7500,7 +7793,10 @@ impl OnyxExplorer {
         action: impl FnOnce(&Path) -> OnyxResult<()> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_in_recycle_bin("That Shell action", cx) {
+        if self.refuse_in_recycle_bin("That Shell action", cx)
+            || ArchiveVirtualPath::parse(&path).is_some()
+                && self.refuse_in_virtual_archive("That Shell action", cx)
+        {
             return;
         }
         let runtime = Arc::clone(&self.runtime);
@@ -7918,6 +8214,7 @@ impl OnyxExplorer {
     // ---- Archive browser & ZIP actions (Stage 3B) ----
 
     /// Opens the archive browser for `path` and lists its entries asynchronously.
+    #[allow(dead_code)]
     pub fn open_archive_browser(
         &mut self,
         path: PathBuf,
@@ -8228,7 +8525,7 @@ impl OnyxExplorer {
         };
         if !entry_is_archive(entry) {
             self.status_message =
-                Some("Select a .zip, .tar.gz, .tgz or .7z archive first.".to_string());
+                Some("Select a .zip, .tar.gz, .tgz, .7z or .rar archive first.".to_string());
             cx.notify();
             return;
         }
@@ -8243,19 +8540,22 @@ impl OnyxExplorer {
         );
     }
 
-    /// Opens the archive browser for the selected archive.
-    pub fn browse_selected_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the selected archive seamlessly as a virtual folder in the active pane.
+    pub fn browse_selected_archive(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
         if !entry_is_archive(entry) {
             self.status_message =
-                Some("Select a .zip, .tar.gz, .tgz or .7z archive first.".to_string());
+                Some("Select a .zip, .tar.gz, .tgz, .7z or .rar archive first.".to_string());
             cx.notify();
             return;
         }
-        let path = entry.path.clone();
-        self.open_archive_browser(path, window, cx);
+        let vroot = ArchiveVirtualPath::root(entry.path.clone()).to_path_buf();
+        match self.active_pane {
+            PaneId::Primary => self.load_directory(vroot, true, true, cx),
+            PaneId::Secondary => self.load_secondary_directory(vroot, true, true, cx),
+        }
     }
 
     // ---- Internal drag & drop (Stage 3B) ----
@@ -8347,6 +8647,43 @@ impl OnyxExplorer {
                 self.pane_path(*pane).to_path_buf()
             }
         };
+        if ArchiveVirtualPath::parse(&destination_dir).is_some() {
+            self.status_message =
+                Some("Archives are read-only — copy items out to modify them.".to_string());
+            cx.notify();
+            return;
+        }
+        if drag
+            .sources
+            .iter()
+            .any(|src| ArchiveVirtualPath::parse(src).is_some())
+        {
+            let mut archive_root: Option<PathBuf> = None;
+            let mut inner_paths = Vec::new();
+            for src in &drag.sources {
+                if let Some(vp) = ArchiveVirtualPath::parse(src)
+                    && !vp.inner_path.is_empty()
+                {
+                    if archive_root.is_none() {
+                        archive_root = Some(vp.archive_path);
+                    }
+                    inner_paths.push(vp.inner_path);
+                }
+            }
+            if let Some(archive_path) = archive_root
+                && !inner_paths.is_empty()
+            {
+                self.start_operation(
+                    FileOperation::ExtractArchiveMembers {
+                        archive_path,
+                        inner_paths,
+                        dest_dir: destination_dir,
+                    },
+                    cx,
+                );
+            }
+            return;
+        }
         let mut valid_sources = Vec::with_capacity(drag.sources.len());
         let mut last_reject = None;
         for source in drag.sources {
@@ -10852,7 +11189,43 @@ fn list_address_suggestions(parent: &Path, prefix: &str) -> Vec<String> {
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Whether the entry is a supported archive (`.zip`, `.tar.gz`, `.tgz`, `.7z`).
+/// Resolves virtual folder entries inside `vpath.archive_path`, reusing `cached` when the
+/// archive file's size and modification timestamp have not changed.
+async fn load_archive_dir_async(
+    vpath: ArchiveVirtualPath,
+    cached: Option<(u64, u64, Vec<ArchiveEntry>)>,
+    cancel: CancellationToken,
+) -> OnyxResult<(
+    Vec<FileEntry>,
+    Option<(PathBuf, u64, u64, Vec<ArchiveEntry>)>,
+)> {
+    let meta = tokio::fs::metadata(&vpath.archive_path).await?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u64, |d| d.as_secs());
+
+    if let Some((cached_len, cached_mtime, cached_entries)) = cached
+        && cached_len == len
+        && cached_mtime == mtime
+    {
+        let projected =
+            list_archive_folder_entries(&vpath.archive_path, &vpath.inner_path, &cached_entries);
+        return Ok((projected, None));
+    }
+
+    let full_entries = list_archive_entries(vpath.archive_path.clone(), cancel).await?;
+    let projected =
+        list_archive_folder_entries(&vpath.archive_path, &vpath.inner_path, &full_entries);
+    Ok((
+        projected,
+        Some((vpath.archive_path, len, mtime, full_entries)),
+    ))
+}
+
+/// Whether the entry is a supported archive (`.zip`, `.tar.gz`, `.tgz`, `.7z`, `.rar`).
 fn entry_is_archive(entry: &FileEntry) -> bool {
     !entry.is_dir() && is_supported_archive_path(&entry.path)
 }
@@ -11089,6 +11462,26 @@ mod tests {
             deleted_at: Some(1_700_000_000),
             is_dir,
         }
+    }
+
+    #[test]
+    fn entry_is_archive_supports_rar_and_standard_containers() {
+        for name in ["a.zip", "b.tar.gz", "c.tgz", "d.7z", "e.rar", "F.RAR"] {
+            assert!(
+                entry_is_archive(&test_entry(name, FileKind::File, 10)),
+                "expected {name} to be detected as archive"
+            );
+        }
+        assert!(!entry_is_archive(&test_entry(
+            "folder.rar",
+            FileKind::Directory,
+            0
+        )));
+        assert!(!entry_is_archive(&test_entry(
+            "notes.txt",
+            FileKind::File,
+            10
+        )));
     }
 
     #[test]

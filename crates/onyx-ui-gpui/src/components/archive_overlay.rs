@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! ZIP archive browser modal matching `ArchiveBrowserModal` in
 //! `crates/onyx-ui/ui/components/archive_overlay.slint`: header with title,
 //! path and summary, a virtualized entry table (name, size, compressed, date),

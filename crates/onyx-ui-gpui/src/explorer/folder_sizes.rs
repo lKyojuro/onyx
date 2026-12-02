@@ -82,7 +82,9 @@ impl OnyxExplorer {
         force_scan: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.folder_size_mode == FolderSizeMode::Off && !force_scan {
+        if (self.folder_size_mode == FolderSizeMode::Off && !force_scan)
+            || self.is_virtual_archive_pane(pane)
+        {
             return;
         }
 

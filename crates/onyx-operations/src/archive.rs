@@ -1,7 +1,7 @@
 //! Safe archive listing, extraction (with strict path-traversal, symlink-escape,
 //! and decompression-bomb guards), and atomic archive creation off the UI thread.
 //!
-//! Supports `.zip`, `.tar.gz`, `.tgz`, and `.7z` (read/extract) archives.
+//! Supports `.zip`, `.tar.gz`, `.tgz`, `.7z`, and `.rar` (read/extract) archives.
 
 use crate::path_guard::{
     generate_auto_rename_path, is_reparse_or_symlink, is_same_normalized_path,
@@ -13,22 +13,31 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use onyx_core::{OnyxError, OnyxResult};
+use onyx_core::{
+    ArchiveVirtualPath, FileEntry, FileKind, OnyxError, OnyxResult, infer_type_label,
+    normalize_display_path,
+};
 use sevenz_rust2::{ArchiveReader, Password};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const ARCHIVE_CHUNK_BYTES: usize = 256 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static NEXT_ARCHIVE_OP_ID: AtomicU64 = AtomicU64::new(100_000);
 
 /// Default maximum number of entries permitted in a single archive (50,000).
@@ -53,6 +62,8 @@ pub enum ArchiveFormat {
     TarGz,
     /// 7-Zip archive (`.7z`).
     SevenZ,
+    /// RAR4 / RAR5 archive (`.rar`, read & extract via Windows built-in `bsdtar`).
+    Rar,
 }
 
 impl ArchiveFormat {
@@ -66,13 +77,15 @@ impl ArchiveFormat {
             Some(Self::Zip)
         } else if file_name.ends_with(".7z") {
             Some(Self::SevenZ)
+        } else if file_name.ends_with(".rar") {
+            Some(Self::Rar)
         } else {
             None
         }
     }
 }
 
-/// Returns `true` if `path` has a supported archive extension (`.zip`, `.tar.gz`, `.tgz`, or `.7z`).
+/// Returns `true` if `path` has a supported archive extension (`.zip`, `.tar.gz`, `.tgz`, `.7z`, or `.rar`).
 #[must_use]
 pub fn is_supported_archive_path(path: &Path) -> bool {
     ArchiveFormat::from_path(path).is_some()
@@ -169,12 +182,13 @@ pub async fn extract_archive_with_limits(
 
     let op_id = alloc_archive_op_id();
     tokio::task::spawn_blocking(move || {
-        extract_archive_blocking(
+        extract_archive_filtered_blocking(
             op_id,
             &archive_path,
             &dest_dir,
             policy,
             limits,
+            None,
             progress.as_ref(),
             &cancel,
         )
@@ -183,6 +197,288 @@ pub async fn extract_archive_with_limits(
     .map_err(|err| OnyxError::OperationFailed {
         message: format!("Archive extract task join failed: {err}"),
     })?
+}
+
+/// Projects flat `ArchiveEntry` records into direct child `FileEntry` items for `inner_dir`,
+/// synthesizing implicit intermediate directories and producing `<archive>::<child>` virtual paths.
+#[must_use]
+pub fn list_archive_folder_entries(
+    archive_path: &Path,
+    inner_dir: &str,
+    entries: &[ArchiveEntry],
+) -> Vec<FileEntry> {
+    let base = ArchiveVirtualPath::new(archive_path.to_path_buf(), inner_dir);
+    let prefix = base.inner_path.as_str();
+    let mut out: Vec<FileEntry> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+
+    for entry in entries {
+        let rel_norm = entry.relative_path.to_string_lossy().replace('\\', "/");
+        let clean = rel_norm.trim_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        let rest = if prefix.is_empty() {
+            clean
+        } else {
+            let Some(after) = clean
+                .get(prefix.len()..)
+                .filter(|_| {
+                    clean.len() > prefix.len()
+                        && clean[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        && clean.as_bytes()[prefix.len()] == b'/'
+                })
+                .map(|s| s.trim_start_matches('/'))
+            else {
+                continue;
+            };
+            after
+        };
+        if rest.is_empty() {
+            continue;
+        }
+
+        let (child_name, has_more) = match rest.split_once('/') {
+            Some((head, tail)) if !tail.is_empty() => (head, true),
+            Some((head, _)) => (head, false),
+            None => (rest, false),
+        };
+        if child_name.is_empty() {
+            continue;
+        }
+
+        let is_child_dir = has_more || entry.is_dir;
+        let child_key = child_name.to_ascii_lowercase();
+        let modified = entry.modified.map(|dt| dt.timestamp());
+
+        if let Some(&existing_idx) = seen.get(&child_key) {
+            let existing = &mut out[existing_idx];
+            if is_child_dir && !existing.is_dir() {
+                existing.kind = FileKind::Directory;
+                existing.size = 0;
+                existing.extension = None;
+                existing.type_label = "Archive folder".to_string();
+            }
+            if existing.modified.is_none() {
+                existing.modified = modified;
+            }
+            continue;
+        }
+
+        let child_vpath = base.join(child_name);
+        let extension = if is_child_dir {
+            None
+        } else {
+            Path::new(child_name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        };
+        let kind = if is_child_dir {
+            FileKind::Directory
+        } else {
+            FileKind::File
+        };
+        let type_label = if is_child_dir {
+            "Archive folder".to_string()
+        } else {
+            infer_type_label(FileKind::File, extension.as_deref())
+        };
+
+        seen.insert(child_key, out.len());
+        out.push(FileEntry {
+            path: child_vpath.to_path_buf(),
+            name: child_name.to_string(),
+            kind,
+            size: if is_child_dir { 0 } else { entry.size },
+            extension,
+            modified,
+            created: None,
+            attributes: Default::default(),
+            type_label,
+            is_symlink: false,
+            symlink_target: None,
+        });
+    }
+
+    out
+}
+
+/// Asynchronously extracts only selected `inner_paths` (files or subdirectories) from `archive_path`
+/// into `dest_dir`, rebasing extracted targets relative to each selected item's parent folder.
+pub async fn extract_archive_members(
+    archive_path: PathBuf,
+    inner_paths: Vec<String>,
+    dest_dir: PathBuf,
+    policy: ConflictPolicy,
+    progress: Option<mpsc::Sender<OperationProgress>>,
+    cancel: CancellationToken,
+) -> OnyxResult<OperationReport> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    let Some(selection) = MemberSelection::new(&inner_paths) else {
+        return Ok(OperationReport::default());
+    };
+
+    let op_id = alloc_archive_op_id();
+    tokio::task::spawn_blocking(move || {
+        extract_archive_filtered_blocking(
+            op_id,
+            &archive_path,
+            &dest_dir,
+            policy,
+            ArchiveLimits::default(),
+            Some(&selection),
+            progress.as_ref(),
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("Selective archive extract task join failed: {err}"),
+    })?
+}
+
+/// Extracts a single file member from `archive_path` into a cached temporary file under `temp_root`,
+/// capping total uncompressed size at `max_bytes` so Quick Look / Preview / Open stay safe and fast.
+pub async fn extract_archive_member_to_temp(
+    archive_path: PathBuf,
+    inner_path: String,
+    temp_root: PathBuf,
+    max_bytes: u64,
+    cancel: CancellationToken,
+) -> OnyxResult<PathBuf> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    let Some(selection) = MemberSelection::new(std::slice::from_ref(&inner_path)) else {
+        return Err(OnyxError::InvalidPath {
+            message: format!("Empty archive member path '{inner_path}'"),
+        });
+    };
+
+    let op_id = alloc_archive_op_id();
+    tokio::task::spawn_blocking(move || {
+        let meta = fs::metadata(&archive_path)?;
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0u64, |d| d.as_secs());
+
+        let clean_inner = ArchiveVirtualPath::new(archive_path.clone(), &inner_path).inner_path;
+        let leaf_name = clean_inner
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| OnyxError::InvalidPath {
+                message: format!("Invalid archive member name '{inner_path}'"),
+            })?;
+
+        let cache_key = fnv1a_64_key(&archive_path, len, mtime, &clean_inner);
+        let cache_dir = temp_root.join(format!("{cache_key:016x}"));
+        let cached_file = cache_dir.join(leaf_name);
+
+        if let Ok(existing_meta) = fs::symlink_metadata(&cached_file)
+            && existing_meta.is_file()
+            && !is_reparse_or_symlink(&existing_meta)
+            && existing_meta.len() <= max_bytes
+        {
+            return Ok(cached_file);
+        }
+
+        let limits = ArchiveLimits {
+            max_total_uncompressed_bytes: max_bytes.max(1),
+            ..ArchiveLimits::default()
+        };
+        let report = extract_archive_filtered_blocking(
+            op_id,
+            &archive_path,
+            &cache_dir,
+            ConflictPolicy::Overwrite,
+            limits,
+            Some(&selection),
+            None,
+            &cancel,
+        )?;
+
+        if let Some(found) = report.succeeded.into_iter().find(|p| p.is_file()) {
+            Ok(found)
+        } else if cached_file.is_file() {
+            Ok(cached_file)
+        } else {
+            Err(OnyxError::NotFound {
+                path: PathBuf::from(clean_inner),
+            })
+        }
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("Archive temp extract task join failed: {err}"),
+    })?
+}
+
+fn fnv1a_64_key(archive_path: &Path, len: u64, mtime: u64, inner: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(
+        &mut hash,
+        normalize_display_path(archive_path)
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    feed(&mut hash, &len.to_le_bytes());
+    feed(&mut hash, &mtime.to_le_bytes());
+    feed(&mut hash, inner.to_ascii_lowercase().as_bytes());
+    hash
+}
+
+#[derive(Debug, Clone)]
+struct MemberSelection {
+    targets: Vec<String>,
+}
+
+impl MemberSelection {
+    fn new(inner_paths: &[String]) -> Option<Self> {
+        let mut targets: Vec<String> = inner_paths
+            .iter()
+            .map(|raw| ArchiveVirtualPath::new(PathBuf::from("a"), raw).inner_path)
+            .filter(|s| !s.is_empty())
+            .collect();
+        targets.sort();
+        targets.dedup();
+        (!targets.is_empty()).then_some(Self { targets })
+    }
+
+    fn match_and_rebase(&self, rel_path: &Path) -> Option<PathBuf> {
+        let norm = rel_path.to_string_lossy().replace('\\', "/");
+        let clean = norm.trim_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        let clean_lower = clean.to_ascii_lowercase();
+        for sel in &self.targets {
+            let sel_lower = sel.to_ascii_lowercase();
+            let matches = clean_lower == sel_lower
+                || (clean_lower.len() > sel_lower.len()
+                    && clean_lower.starts_with(&sel_lower)
+                    && clean_lower.as_bytes()[sel_lower.len()] == b'/');
+            if matches {
+                let base_parent_len = sel.rsplit_once('/').map_or(0, |(p, _)| p.len() + 1);
+                let rebased = clean.get(base_parent_len..).unwrap_or(clean);
+                if !rebased.is_empty() {
+                    return Some(PathBuf::from(rebased));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Asynchronously creates a ZIP archive at `dest_zip` containing `sources` (files and directories
@@ -242,7 +538,7 @@ fn open_archive_file(archive_path: &Path) -> OnyxResult<(File, ArchiveFormat)> {
     }
 
     // Fallback to magic-byte sniffing for archives without a standard extension.
-    let mut magic = [0u8; 6];
+    let mut magic = [0u8; 8];
     let n = file.read(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
 
@@ -254,8 +550,12 @@ fn open_archive_file(archive_path: &Path) -> OnyxResult<(File, ArchiveFormat)> {
             || magic[..4] == *b"PK\x07\x08")
     {
         Ok((file, ArchiveFormat::Zip))
-    } else if n >= 6 && magic == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+    } else if n >= 6 && magic[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
         Ok((file, ArchiveFormat::SevenZ))
+    } else if (n >= 8 && magic[..8] == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00])
+        || (n >= 7 && magic[..7] == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00])
+    {
+        Ok((file, ArchiveFormat::Rar))
     } else {
         Err(OnyxError::OperationFailed {
             message: format!(
@@ -662,6 +962,10 @@ fn list_archive_entries_blocking(
         ArchiveFormat::Zip => list_zip_entries_blocking(file, archive_path, limits, cancel),
         ArchiveFormat::TarGz => list_tar_gz_entries_blocking(file, archive_path, limits, cancel),
         ArchiveFormat::SevenZ => list_7z_entries_blocking(file, archive_path, limits, cancel),
+        ArchiveFormat::Rar => {
+            drop(file);
+            list_rar_entries_blocking(archive_path, limits, cancel)
+        }
     }
 }
 
@@ -873,12 +1177,14 @@ fn list_7z_entries_blocking(
     Ok(entries)
 }
 
-fn extract_archive_blocking(
+#[allow(clippy::too_many_arguments)]
+fn extract_archive_filtered_blocking(
     op_id: u64,
     archive_path: &Path,
     dest_dir: &Path,
     policy: ConflictPolicy,
     limits: ArchiveLimits,
+    filter: Option<&MemberSelection>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
@@ -895,6 +1201,7 @@ fn extract_archive_blocking(
             dest_dir,
             policy,
             limits,
+            filter,
             progress,
             cancel,
         ),
@@ -906,6 +1213,7 @@ fn extract_archive_blocking(
                 dest_dir,
                 policy,
                 limits,
+                filter,
                 progress,
                 cancel,
             )
@@ -917,10 +1225,495 @@ fn extract_archive_blocking(
             dest_dir,
             policy,
             limits,
+            filter,
             progress,
             cancel,
         ),
+        ArchiveFormat::Rar => {
+            drop(file);
+            extract_rar_archive_blocking(
+                op_id,
+                archive_path,
+                dest_dir,
+                policy,
+                limits,
+                filter,
+                progress,
+                cancel,
+            )
+        }
     }
+}
+
+fn bsdtar_executable() -> PathBuf {
+    let sys_tar = PathBuf::from(r"C:\Windows\System32\tar.exe");
+    if sys_tar.is_file() {
+        sys_tar
+    } else {
+        PathBuf::from("tar.exe")
+    }
+}
+
+fn run_bsdtar_with_cancel(
+    args: &[OsString],
+    cancel: &CancellationToken,
+) -> OnyxResult<std::process::Output> {
+    let exe = bsdtar_executable();
+    let mut cmd = Command::new(&exe);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|err| OnyxError::OperationFailed {
+        message: format!(
+            "Failed to launch Windows tar.exe ({}): {err}",
+            exe.display()
+        ),
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let wait_res = loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(OnyxError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(err) => break Err(OnyxError::Io(err)),
+            }
+        };
+
+        let out = out_handle.join().unwrap_or_default();
+        let err = err_handle.join().unwrap_or_default();
+        (wait_res, out, err)
+    });
+
+    let status = status?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+#[derive(Debug)]
+struct ParsedBsdtarLine {
+    is_dir: bool,
+    size: u64,
+    raw_name: String,
+}
+
+fn parse_bsdtar_verbose_line(raw_line: &str) -> OnyxResult<Option<ParsedBsdtarLine>> {
+    let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+
+    // `bsdtar -tvf` writes `<mode> <links> <owner> <group> <size> <date-tok1> <date-tok2> <date-tok3> <path>`.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut in_tok = false;
+    let mut tok_start = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if in_tok {
+                spans.push((tok_start, idx));
+                in_tok = false;
+                if spans.len() == 8 {
+                    break;
+                }
+            }
+        } else if !in_tok {
+            in_tok = true;
+            tok_start = idx;
+        }
+    }
+    if in_tok && spans.len() < 8 {
+        spans.push((tok_start, line.len()));
+    }
+    if spans.len() < 8 {
+        return Err(OnyxError::OperationFailed {
+            message: format!("Unrecognized RAR listing line from bsdtar: '{line}'"),
+        });
+    }
+
+    let mode = &line[spans[0].0..spans[0].1];
+    if mode.starts_with('l') || mode.starts_with('h') {
+        return Err(OnyxError::InvalidPath {
+            message: format!("Refusing symlink or hardlink entry in RAR archive: '{line}'"),
+        });
+    }
+    let is_dir = mode.starts_with('d');
+    let size: u64 =
+        line[spans[4].0..spans[4].1]
+            .parse()
+            .map_err(|_| OnyxError::OperationFailed {
+                message: format!("Invalid size column in bsdtar listing: '{line}'"),
+            })?;
+
+    let after = spans[7].1;
+    let raw_name = if line.as_bytes().get(after) == Some(&b' ') {
+        &line[after + 1..]
+    } else {
+        line[after..].trim_start()
+    };
+    if raw_name.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(ParsedBsdtarLine {
+        is_dir,
+        size,
+        raw_name: raw_name.to_string(),
+    }))
+}
+
+fn list_rar_entries_blocking(
+    archive_path: &Path,
+    limits: ArchiveLimits,
+    cancel: &CancellationToken,
+) -> OnyxResult<Vec<ArchiveEntry>> {
+    let archive_meta = fs::metadata(archive_path)?;
+    let archive_file_len = archive_meta.len();
+    let display_archive = OsString::from(normalize_display_path(archive_path));
+
+    let output = run_bsdtar_with_cancel(&[OsString::from("-tvf"), display_archive], cancel)?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(OnyxError::OperationFailed {
+            message: format!(
+                "Failed to list .rar archive '{}': {}",
+                archive_path.display(),
+                stderr.trim()
+            ),
+        });
+    }
+
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    let mut cumulative_uncompressed = 0u64;
+
+    for line in listing.lines() {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+        let Some(parsed) = parse_bsdtar_verbose_line(line)? else {
+            continue;
+        };
+
+        let raw_trimmed = parsed
+            .raw_name
+            .strip_prefix("./")
+            .unwrap_or(&parsed.raw_name);
+        if raw_trimmed == "." || raw_trimmed.is_empty() {
+            continue;
+        }
+        let rel_path = validate_safe_relative_path(raw_trimmed, Some(PathBuf::from(raw_trimmed)))?;
+
+        if entries.len() >= limits.max_entries {
+            return Err(OnyxError::OperationFailed {
+                message: format!(
+                    "Archive contains more than {} entries, exceeding limit",
+                    limits.max_entries
+                ),
+            });
+        }
+
+        let is_dir = parsed.is_dir || raw_trimmed.ends_with('/') || raw_trimmed.ends_with('\\');
+        let size = if is_dir { 0 } else { parsed.size };
+        cumulative_uncompressed = cumulative_uncompressed.saturating_add(size);
+        check_7z_stream_limits(
+            raw_trimmed,
+            cumulative_uncompressed,
+            archive_file_len,
+            limits,
+        )?;
+
+        let name = rel_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_trimmed.trim_end_matches(['/', '\\']).to_string());
+
+        entries.push(ArchiveEntry {
+            name,
+            relative_path: rel_path,
+            size,
+            compressed_size: 0,
+            is_dir,
+            modified: None,
+        });
+    }
+
+    Ok(entries)
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_rar_archive_blocking(
+    op_id: u64,
+    archive_path: &Path,
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    limits: ArchiveLimits,
+    filter: Option<&MemberSelection>,
+    progress: Option<&mpsc::Sender<OperationProgress>>,
+    cancel: &CancellationToken,
+) -> OnyxResult<OperationReport> {
+    fs::create_dir_all(dest_dir)?;
+    let canon_dest_dir = fs::canonicalize(dest_dir)?;
+
+    // Pass 1 (Pre-flight): verify every member path, entry count, size limit, and symlink absence
+    // BEFORE spawning `tar -xf` so traversal or bomb archives never touch disk.
+    let validated = list_rar_entries_blocking(archive_path, limits, cancel)?;
+    let mut selected_entries: Vec<(ArchiveEntry, PathBuf)> = Vec::new();
+    let mut declared_total_bytes = 0u64;
+
+    for entry in validated {
+        let candidate_target = canon_dest_dir.join(&entry.relative_path);
+        if !is_same_or_descendant(&canon_dest_dir, &candidate_target)
+            || is_same_normalized_path(&canon_dest_dir, &candidate_target)
+        {
+            return Err(OnyxError::InvalidPath {
+                message: format!(
+                    "Zip-Slip guard blocked RAR extraction outside destination: '{}'",
+                    entry.relative_path.display()
+                ),
+            });
+        }
+
+        let target_rel = if let Some(sel) = filter {
+            let Some(rebased) = sel.match_and_rebase(&entry.relative_path) else {
+                continue;
+            };
+            rebased
+        } else {
+            entry.relative_path.clone()
+        };
+
+        if !entry.is_dir {
+            declared_total_bytes = declared_total_bytes.saturating_add(entry.size);
+        }
+        selected_entries.push((entry, target_rel));
+    }
+
+    if selected_entries.is_empty() {
+        return Ok(OperationReport::default());
+    }
+
+    let stage_root =
+        std::env::temp_dir().join(format!("onyx_rar_stage_{}_{}", std::process::id(), op_id));
+    let _guard = StagingDirGuard(stage_root.clone());
+    fs::create_dir_all(&stage_root)?;
+
+    let mut args = vec![
+        OsString::from("-xf"),
+        OsString::from(normalize_display_path(archive_path)),
+        OsString::from("-C"),
+        OsString::from(normalize_display_path(&stage_root)),
+    ];
+    if filter.is_some() && selected_entries.len() <= 64 {
+        args.push(OsString::from("--"));
+        for (entry, _) in &selected_entries {
+            let mut raw = entry.relative_path.to_string_lossy().replace('\\', "/");
+            if entry.is_dir && !raw.ends_with('/') {
+                raw.push('/');
+            }
+            args.push(OsString::from(raw));
+        }
+    }
+
+    let output = run_bsdtar_with_cancel(&args, cancel)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(OnyxError::OperationFailed {
+            message: format!(
+                "Failed to extract .rar archive '{}': {}",
+                archive_path.display(),
+                stderr.trim()
+            ),
+        });
+    }
+
+    let total_items = selected_entries.len();
+    let mut report = OperationReport::default();
+    let mut recorded_succeeded = HashSet::<PathBuf>::new();
+    let mut bytes_extracted = 0u64;
+    let mut completed_items = 0usize;
+
+    for (idx, (entry, rel_path)) in selected_entries.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+
+        let staged_path = stage_root.join(&entry.relative_path);
+        let staged_meta = match fs::symlink_metadata(&staged_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                completed_items += 1;
+                continue;
+            }
+            Err(err) => return Err(OnyxError::Io(err)),
+        };
+        if is_reparse_or_symlink(&staged_meta) {
+            return Err(OnyxError::InvalidPath {
+                message: format!(
+                    "Refusing symlink/reparse staged from RAR archive: '{}'",
+                    entry.relative_path.display()
+                ),
+            });
+        }
+
+        ensure_safe_parent_chain(dest_dir, &rel_path)?;
+        let raw_name = entry.relative_path.to_string_lossy().replace('\\', "/");
+
+        if entry.is_dir || staged_meta.is_dir() {
+            extract_directory_entry(
+                dest_dir,
+                &raw_name,
+                &rel_path,
+                policy,
+                &mut report,
+                &mut recorded_succeeded,
+            )?;
+            completed_items += 1;
+            continue;
+        }
+
+        let Some(target_path) = resolve_file_target_path(
+            dest_dir,
+            &canon_dest_dir,
+            &raw_name,
+            &rel_path,
+            policy,
+            &mut report,
+        )?
+        else {
+            completed_items += 1;
+            continue;
+        };
+
+        if let Some(parent_rel) = rel_path.parent()
+            && !parent_rel.as_os_str().is_empty()
+        {
+            create_missing_dirs_under(
+                dest_dir,
+                parent_rel,
+                &mut report.succeeded,
+                &mut recorded_succeeded,
+            )?;
+        }
+
+        let target_parent = target_path.parent().ok_or_else(|| OnyxError::InvalidPath {
+            message: format!(
+                "Target file path '{}' has no parent directory",
+                target_path.display()
+            ),
+        })?;
+        let temp_extract_path = target_parent.join(format!(
+            ".onyx_extract_tmp_{}_{}_{}",
+            std::process::id(),
+            op_id,
+            idx
+        ));
+
+        if let Err(err) = fs::rename(&staged_path, &temp_extract_path) {
+            let mut src_f = File::open(&staged_path)?;
+            let mut dst_f = File::create(&temp_extract_path)?;
+            let mut copy_buf = vec![0u8; ARCHIVE_CHUNK_BYTES];
+            let copy_res = (|| -> OnyxResult<()> {
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(OnyxError::Cancelled);
+                    }
+                    let n = src_f.read(&mut copy_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst_f.write_all(&copy_buf[..n])?;
+                }
+                dst_f.flush()?;
+                dst_f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(copy_err) = copy_res {
+                let _ = fs::remove_file(&temp_extract_path);
+                return Err(copy_err);
+            }
+            let _ = err;
+        }
+
+        replace_file_atomically(&temp_extract_path, &target_path)?;
+        bytes_extracted = bytes_extracted.saturating_add(staged_meta.len());
+        if recorded_succeeded.insert(target_path.clone()) {
+            report.succeeded.push(target_path);
+        }
+        completed_items += 1;
+
+        send_progress(
+            progress,
+            OperationProgress {
+                op_id,
+                kind: OperationKind::ExtractArchive,
+                current_item: raw_name,
+                completed_items,
+                total_items,
+                bytes_copied: bytes_extracted,
+                total_bytes: declared_total_bytes,
+                finished: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+
+    if !report.succeeded.is_empty() {
+        report.undo_action = Some(UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
+    }
+
+    send_progress(
+        progress,
+        OperationProgress {
+            op_id,
+            kind: OperationKind::ExtractArchive,
+            current_item: String::new(),
+            completed_items,
+            total_items,
+            bytes_copied: bytes_extracted,
+            total_bytes: declared_total_bytes,
+            finished: true,
+            cancelled: false,
+            error: None,
+        },
+    );
+
+    Ok(report)
 }
 
 /// Resolves and creates a directory archive entry under `dest_dir`, enforcing conflict policy
@@ -1071,6 +1864,7 @@ fn extract_zip_archive_blocking(
     dest_dir: &Path,
     policy: ConflictPolicy,
     limits: ArchiveLimits,
+    filter: Option<&MemberSelection>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
@@ -1133,7 +1927,15 @@ fn extract_zip_archive_blocking(
         }
 
         let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-        validated_entries.push((idx, raw_name, rel_path, is_dir, compressed_size));
+        let effective_rel = if let Some(sel) = filter {
+            let Some(rebased) = sel.match_and_rebase(&rel_path) else {
+                continue;
+            };
+            rebased
+        } else {
+            rel_path
+        };
+        validated_entries.push((idx, raw_name, effective_rel, is_dir, compressed_size));
     }
 
     let mut report = OperationReport::default();
@@ -1358,6 +2160,7 @@ fn extract_tar_gz_archive_blocking(
     dest_dir: &Path,
     policy: ConflictPolicy,
     limits: ArchiveLimits,
+    filter: Option<&MemberSelection>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
@@ -1501,6 +2304,15 @@ fn extract_tar_gz_archive_blocking(
                 ),
             });
         }
+
+        let rel_path = if let Some(sel) = filter {
+            let Some(rebased) = sel.match_and_rebase(&rel_path) else {
+                continue;
+            };
+            rebased
+        } else {
+            rel_path
+        };
 
         // Ensure no ancestor directory between `dest_dir` and target is a symlink/junction.
         ensure_safe_parent_chain(dest_dir, &rel_path)?;
@@ -1681,6 +2493,7 @@ fn extract_7z_archive_blocking(
     dest_dir: &Path,
     policy: ConflictPolicy,
     limits: ArchiveLimits,
+    filter: Option<&MemberSelection>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
@@ -1781,13 +2594,56 @@ fn extract_7z_archive_blocking(
         }
 
         entry_idx += 1;
-        let rel_path = match validate_safe_relative_path(&raw_name, Some(PathBuf::from(&raw_name)))
-        {
-            Ok(p) => p,
-            Err(err) => {
-                abort_error = Some(err);
-                return Ok(false);
+        let parsed_rel =
+            match validate_safe_relative_path(&raw_name, Some(PathBuf::from(&raw_name))) {
+                Ok(p) => p,
+                Err(err) => {
+                    abort_error = Some(err);
+                    return Ok(false);
+                }
+            };
+
+        let is_dir = entry.is_directory || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let rel_path = if let Some(sel) = filter {
+            if let Some(rebased) = sel.match_and_rebase(&parsed_rel) {
+                rebased
+            } else {
+                if !is_dir {
+                    let drain_res = (|| -> OnyxResult<()> {
+                        loop {
+                            if cancel.is_cancelled() {
+                                return Err(OnyxError::Cancelled);
+                            }
+                            let n = data_reader.read(&mut buf).map_err(|err| {
+                                OnyxError::OperationFailed {
+                                    message: format!(
+                                        "Failed draining unselected .7z entry '{raw_name}': {err}"
+                                    ),
+                                }
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            bytes_extracted = bytes_extracted.saturating_add(n as u64);
+                            check_7z_stream_limits(
+                                &raw_name,
+                                bytes_extracted,
+                                archive_file_len,
+                                limits,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = drain_res {
+                        abort_error = Some(err);
+                        return Ok(false);
+                    }
+                }
+                completed_items += 1;
+                return Ok(true);
             }
+        } else {
+            parsed_rel
         };
 
         if let Err(err) = ensure_safe_parent_chain(dest_dir, &rel_path) {
@@ -1795,7 +2651,6 @@ fn extract_7z_archive_blocking(
             return Ok(false);
         }
 
-        let is_dir = entry.is_directory || raw_name.ends_with('/') || raw_name.ends_with('\\');
         if is_dir {
             if let Err(err) = extract_directory_entry(
                 dest_dir,
@@ -2269,10 +3124,16 @@ fn create_archive_blocking(
     }
 
     let format = ArchiveFormat::from_path(dest_zip).unwrap_or(ArchiveFormat::Zip);
+    if format == ArchiveFormat::Rar {
+        return Err(OnyxError::OperationFailed {
+            message: "Creating .rar archives is not supported (read & extract only); use .zip or .7z instead."
+                .to_string(),
+        });
+    }
     let temp_ext = match format {
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::TarGz => "tar.gz",
-        ArchiveFormat::SevenZ => "7z",
+        ArchiveFormat::SevenZ | ArchiveFormat::Rar => "7z",
     };
     let temp_zip = parent_dir.join(format!(
         ".onyx_archive_tmp_{}_{}.{temp_ext}",
@@ -2331,7 +3192,7 @@ fn create_archive_blocking(
             progress,
             cancel,
         ),
-        ArchiveFormat::SevenZ => write_7z_to_temp(
+        ArchiveFormat::SevenZ | ArchiveFormat::Rar => write_7z_to_temp(
             op_id,
             &items,
             &temp_zip,
@@ -3482,7 +4343,8 @@ mod tests {
         assert!(is_supported_archive_path(Path::new("a.tar.gz")));
         assert!(is_supported_archive_path(Path::new("a.tgz")));
         assert!(is_supported_archive_path(Path::new("a.zip")));
-        assert!(!is_supported_archive_path(Path::new("a.rar")));
+        assert!(is_supported_archive_path(Path::new("a.rar")));
+        assert!(!is_supported_archive_path(Path::new("a.txt")));
     }
 
     #[tokio::test]
@@ -4777,5 +5639,289 @@ mod tests {
         .unwrap_err();
         assert!(matches!(cancel_err, OnyxError::Cancelled));
         assert!(!cancelled_7z.exists());
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_rar5_vint(buf: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_rar5_block(archive: &mut Vec<u8>, body: &[u8], data: &[u8]) {
+        let mut sized_body = Vec::new();
+        push_rar5_vint(&mut sized_body, body.len() as u64);
+        sized_body.extend_from_slice(body);
+        let crc = crc32_ieee(&sized_body);
+        archive.extend_from_slice(&crc.to_le_bytes());
+        archive.extend_from_slice(&sized_body);
+        archive.extend_from_slice(data);
+    }
+
+    /// Builds a valid uncompressed (Store) RAR5 archive in pure Rust for test verification.
+    fn build_minimal_rar5_stored_archive(entries: &[(&str, bool, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
+
+        // Main archive header (type = 1, flags = 0, archive_flags = 0).
+        let mut main_body = Vec::new();
+        push_rar5_vint(&mut main_body, 1);
+        push_rar5_vint(&mut main_body, 0);
+        push_rar5_vint(&mut main_body, 0);
+        push_rar5_block(&mut out, &main_body, &[]);
+
+        for &(name, is_dir, payload) in entries {
+            let mut body = Vec::new();
+            push_rar5_vint(&mut body, 2); // File header
+            if is_dir {
+                push_rar5_vint(&mut body, 0); // header flags: no data area
+                push_rar5_vint(&mut body, 0x0001); // directory flag
+                push_rar5_vint(&mut body, 0); // unpacked size
+                push_rar5_vint(&mut body, 0x10); // FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                push_rar5_vint(&mut body, 0x0002); // data area present
+                push_rar5_vint(&mut body, payload.len() as u64); // data size
+                push_rar5_vint(&mut body, 0x0004); // file flags: CRC32 present
+                push_rar5_vint(&mut body, payload.len() as u64); // unpacked size
+                push_rar5_vint(&mut body, 0x20); // FILE_ATTRIBUTE_ARCHIVE
+                body.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+            }
+            push_rar5_vint(&mut body, 0); // compression info: Store, v0
+            push_rar5_vint(&mut body, 0); // Host OS: Windows
+            let name_bytes = name.as_bytes();
+            push_rar5_vint(&mut body, name_bytes.len() as u64);
+            body.extend_from_slice(name_bytes);
+            push_rar5_block(&mut out, &body, if is_dir { &[] } else { payload });
+        }
+
+        // End of archive header (type = 5, flags = 0, end_flags = 0).
+        let mut end_body = Vec::new();
+        push_rar5_vint(&mut end_body, 5);
+        push_rar5_vint(&mut end_body, 0);
+        push_rar5_vint(&mut end_body, 0);
+        push_rar5_block(&mut out, &end_body, &[]);
+
+        out
+    }
+
+    #[test]
+    fn rar_bsdtar_parser_handles_locale_dates_spaces_and_rejects_links() {
+        let dir_line =
+            parse_bsdtar_verbose_line("drwxrwxrwx  0 0      0           0 Dez 03 00:07 sub dir/")
+                .unwrap()
+                .unwrap();
+        assert!(dir_line.is_dir);
+        assert_eq!(dir_line.size, 0);
+        assert_eq!(dir_line.raw_name, "sub dir/");
+
+        let file_line = parse_bsdtar_verbose_line(
+            "-rw-rw-rw-  0 0      0          42 Dec 03  2025 my folder/hello world.txt",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!file_line.is_dir);
+        assert_eq!(file_line.size, 42);
+        assert_eq!(file_line.raw_name, "my folder/hello world.txt");
+
+        assert!(
+            parse_bsdtar_verbose_line("lrwxrwxrwx 0 0 0 0 Dez 03 00:07 link -> ../etc").is_err()
+        );
+        assert!(
+            parse_bsdtar_verbose_line("hrw-rw-rw- 0 0 0 0 Dez 03 00:07 h link to /etc").is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rar_format_list_extract_magic_sniffing_and_zip_slip_guards() {
+        let temp = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("bundle.RAR")),
+            Some(ArchiveFormat::Rar)
+        );
+        assert!(is_supported_archive_path(Path::new("bundle.rar")));
+
+        let rar_bytes = build_minimal_rar5_stored_archive(&[
+            ("docs", true, b""),
+            ("docs/readme.txt", false, b"Hello RAR5 Onyx!"),
+            ("top.bin", false, b"12345678"),
+        ]);
+        let rar_path = temp.path().join("sample.rar");
+        fs::write(&rar_path, &rar_bytes).unwrap();
+
+        // Also test magic-byte sniffing with non-archive extension.
+        let spoof_path = temp.path().join("sample.dat");
+        fs::write(&spoof_path, &rar_bytes).unwrap();
+        assert_eq!(
+            open_archive_file(&spoof_path).unwrap().1,
+            ArchiveFormat::Rar
+        );
+
+        let entries = list_archive_entries(rar_path.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            entries.iter().any(|e| !e.is_dir
+                && e.relative_path == Path::new("docs/readme.txt")
+                && e.size == 16)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| !e.is_dir && e.relative_path == Path::new("top.bin") && e.size == 8)
+        );
+
+        let out_dir = temp.path().join("rar_out");
+        let report = extract_archive(
+            rar_path.clone(),
+            out_dir.clone(),
+            ConflictPolicy::Fail,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(out_dir.join("docs/readme.txt")).unwrap(),
+            "Hello RAR5 Onyx!"
+        );
+        assert_eq!(fs::read(out_dir.join("top.bin")).unwrap(), b"12345678");
+        assert!(report.undo_action.is_some());
+
+        // Traversal attempt inside RAR5 must be blocked before touching destination.
+        let evil_rar = temp.path().join("evil.rar");
+        fs::write(
+            &evil_rar,
+            build_minimal_rar5_stored_archive(&[("../escape.txt", false, b"bad")]),
+        )
+        .unwrap();
+        let evil_out = temp.path().join("evil_out");
+        let err = extract_archive(
+            evil_rar,
+            evil_out.clone(),
+            ConflictPolicy::Overwrite,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OnyxError::InvalidPath { .. }));
+        assert!(!temp.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn virtual_folder_projection_selective_copy_out_and_temp_extract_work_across_formats() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let src_root = temp.path().join("src");
+        fs::create_dir_all(src_root.join("sub/nested")).unwrap();
+        fs::write(src_root.join("root.txt"), "root body").unwrap();
+        fs::write(src_root.join("sub/nested/deep.txt"), "deep body").unwrap();
+
+        // Build both .zip and .rar fixtures.
+        let zip_path = temp.path().join("proj.zip");
+        create_archive(
+            vec![src_root.clone()],
+            zip_path.clone(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let rar_path = temp.path().join("proj.rar");
+        fs::write(
+            &rar_path,
+            build_minimal_rar5_stored_archive(&[
+                ("sub/nested/deep.txt", false, b"deep rar"),
+                ("root.txt", false, b"root rar"),
+            ]),
+        )
+        .unwrap();
+
+        // Virtual folder projection synthesizes implicit `sub` folder for RAR without explicit dir entry.
+        let rar_entries = list_archive_entries(rar_path.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let root_children = list_archive_folder_entries(&rar_path, "", &rar_entries);
+        assert!(root_children.iter().any(|e| e.name == "sub" && e.is_dir()));
+        assert!(
+            root_children
+                .iter()
+                .any(|e| e.name == "root.txt" && !e.is_dir())
+        );
+
+        let nested_children = list_archive_folder_entries(&rar_path, "sub/nested", &rar_entries);
+        assert_eq!(nested_children.len(), 1);
+        assert_eq!(nested_children[0].name, "deep.txt");
+        assert_eq!(
+            nested_children[0].path,
+            ArchiveVirtualPath::new(rar_path.clone(), "sub/nested/deep.txt").to_path_buf()
+        );
+
+        // Selective copy-out from ZIP (single nested file + folder).
+        let copy_out_zip = temp.path().join("copy_zip");
+        extract_archive_members(
+            zip_path.clone(),
+            vec!["src/sub/nested/deep.txt".to_string()],
+            copy_out_zip.clone(),
+            ConflictPolicy::Fail,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(copy_out_zip.join("deep.txt")).unwrap(),
+            "deep body"
+        );
+        assert!(!copy_out_zip.join("root.txt").exists());
+
+        // Selective copy-out from RAR (rebased nested folder).
+        let copy_out_rar = temp.path().join("copy_rar");
+        extract_archive_members(
+            rar_path.clone(),
+            vec!["sub/nested".to_string()],
+            copy_out_rar.clone(),
+            ConflictPolicy::Fail,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(copy_out_rar.join("nested/deep.txt")).unwrap(),
+            "deep rar"
+        );
+        assert!(!copy_out_rar.join("root.txt").exists());
+
+        // Single-file temp extraction caches cleanly for Quick Look / Open.
+        let temp_cache = temp.path().join("temp_cache");
+        let temp_file = extract_archive_member_to_temp(
+            rar_path,
+            "sub/nested/deep.txt".to_string(),
+            temp_cache,
+            1024 * 1024,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&temp_file).unwrap(), "deep rar");
     }
 }

@@ -3,6 +3,156 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
+/// Delimiter separating a host archive path from an in-archive relative path
+/// (e.g. `C:\Downloads\bundle.zip::src/main.rs`).
+pub const ARCHIVE_PATH_DELIMITER: &str = "::";
+
+/// Normalized representation of a folder or file inside an archive container.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArchiveVirtualPath {
+    pub archive_path: PathBuf,
+    pub inner_path: String,
+}
+
+impl ArchiveVirtualPath {
+    /// Creates a virtual path pointing at the root of `archive_path`.
+    #[must_use]
+    pub fn root(archive_path: PathBuf) -> Self {
+        Self {
+            archive_path,
+            inner_path: String::new(),
+        }
+    }
+
+    /// Creates a normalized virtual archive path for `inner_path` inside `archive_path`.
+    #[must_use]
+    pub fn new(archive_path: PathBuf, inner_path: impl AsRef<str>) -> Self {
+        Self {
+            archive_path,
+            inner_path: Self::normalize_inner(inner_path.as_ref()),
+        }
+    }
+
+    fn normalize_inner(raw: &str) -> String {
+        raw.replace('\\', "/")
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Parses `<archive>::<inner>` paths while ignoring Shell namespace CLSIDs (`::{...}`).
+    #[must_use]
+    pub fn parse(path: &Path) -> Option<Self> {
+        let display = normalize_display_path(path);
+        if display.starts_with(ARCHIVE_PATH_DELIMITER) {
+            return None;
+        }
+        let (left, right) = display.split_once(ARCHIVE_PATH_DELIMITER)?;
+        let archive = left.trim();
+        if archive.is_empty() {
+            return None;
+        }
+        Some(Self::new(PathBuf::from(archive), right))
+    }
+
+    /// Converts this virtual location back into `<archive>::<inner>` `PathBuf` notation.
+    #[must_use]
+    pub fn to_path_buf(&self) -> PathBuf {
+        PathBuf::from(format!(
+            "{}{}{}",
+            normalize_display_path(&self.archive_path),
+            ARCHIVE_PATH_DELIMITER,
+            self.inner_path
+        ))
+    }
+
+    /// Returns the parent directory path (either an outer inner folder or the archive's host folder).
+    #[must_use]
+    pub fn parent(&self) -> PathBuf {
+        if self.inner_path.is_empty() {
+            return self
+                .archive_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| self.archive_path.clone(), Path::to_path_buf);
+        }
+        if let Some((dir, _)) = self.inner_path.rsplit_once('/') {
+            Self::new(self.archive_path.clone(), dir).to_path_buf()
+        } else {
+            Self::root(self.archive_path.clone()).to_path_buf()
+        }
+    }
+
+    /// Appends a child relative segment onto this virtual archive path.
+    #[must_use]
+    pub fn join(&self, child: &str) -> Self {
+        let child_norm = Self::normalize_inner(child);
+        if self.inner_path.is_empty() {
+            Self::new(self.archive_path.clone(), child_norm)
+        } else if child_norm.is_empty() {
+            self.clone()
+        } else {
+            Self::new(
+                self.archive_path.clone(),
+                format!("{}/{}", self.inner_path, child_norm),
+            )
+        }
+    }
+
+    /// Returns the display label (inner folder name, or the archive file name at archive root).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        if let Some((_, leaf)) = self.inner_path.rsplit_once('/') {
+            return leaf.to_string();
+        }
+        if !self.inner_path.is_empty() {
+            return self.inner_path.clone();
+        }
+        self.archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| normalize_display_path(&self.archive_path))
+    }
+
+    /// Builds clickable breadcrumbs combining host filesystem segments and in-archive segments.
+    #[must_use]
+    pub fn breadcrumbs(&self) -> Vec<BreadcrumbSegment> {
+        let mut segments = self
+            .archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(build_breadcrumbs)
+            .unwrap_or_default();
+
+        let archive_label = self
+            .archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| normalize_display_path(&self.archive_path));
+
+        segments.push(BreadcrumbSegment {
+            label: archive_label,
+            path: Self::root(self.archive_path.clone()).to_path_buf(),
+        });
+
+        let mut acc = String::new();
+        for seg in self.inner_path.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            segments.push(BreadcrumbSegment {
+                label: seg.to_string(),
+                path: Self::new(self.archive_path.clone(), &acc).to_path_buf(),
+            });
+        }
+        segments
+    }
+}
+
 /// A clickable segment in the breadcrumb address bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreadcrumbSegment {
@@ -110,6 +260,9 @@ pub fn split_autocomplete_prefix(expanded: &str) -> Option<(PathBuf, String)> {
 /// Builds clickable breadcrumb segments from an absolute Windows or UNC path.
 #[must_use]
 pub fn build_breadcrumbs(path: &Path) -> Vec<BreadcrumbSegment> {
+    if let Some(vp) = ArchiveVirtualPath::parse(path) {
+        return vp.breadcrumbs();
+    }
     let display = normalize_display_path(path);
     let normalized = PathBuf::from(&display);
     let mut segments = Vec::new();
@@ -344,5 +497,37 @@ mod tests {
         assert!(split_autocomplete_prefix("   ").is_none());
         // A bare relative name has no parent directory to list.
         assert!(split_autocomplete_prefix("Doc").is_none());
+    }
+
+    #[test]
+    fn archive_virtual_path_parse_parent_join_and_breadcrumbs() {
+        // Windows Recycle Bin CLSID starts with `::` and must NOT parse as an archive path.
+        assert!(
+            ArchiveVirtualPath::parse(Path::new("::{645FF040-5081-101B-9F08-00AA002F954E}"))
+                .is_none()
+        );
+
+        let root = ArchiveVirtualPath::root(PathBuf::from(r"C:\Temp\bundle.zip"));
+        assert_eq!(root.to_path_buf(), PathBuf::from(r"C:\Temp\bundle.zip::"));
+        assert_eq!(root.display_label(), "bundle.zip");
+        assert_eq!(root.parent(), PathBuf::from(r"C:\Temp"));
+
+        let nested = root.join(r"src\ui/");
+        assert_eq!(nested.inner_path, "src/ui");
+        assert_eq!(nested.display_label(), "ui");
+        assert_eq!(nested.parent(), PathBuf::from(r"C:\Temp\bundle.zip::src"));
+
+        let Some(parsed) = ArchiveVirtualPath::parse(&nested.to_path_buf()) else {
+            panic!("expected parsed archive virtual path");
+        };
+        assert_eq!(parsed, nested);
+        assert_eq!(parsed.join("app.rs").inner_path, "src/ui/app.rs");
+
+        let crumbs = build_breadcrumbs(&nested.to_path_buf());
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["C:", "Temp", "bundle.zip", "src", "ui"]);
+        assert_eq!(crumbs[2].path, PathBuf::from(r"C:\Temp\bundle.zip::"));
+        assert_eq!(crumbs[3].path, PathBuf::from(r"C:\Temp\bundle.zip::src"));
+        assert_eq!(crumbs[4].path, PathBuf::from(r"C:\Temp\bundle.zip::src/ui"));
     }
 }
