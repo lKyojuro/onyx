@@ -90,7 +90,10 @@ pub use transfer::{
     preallocate_file, recommended_transfer_workers, try_clone_file_refs,
 };
 pub use tray::{TrayCommand, TrayIcon, start_tray_icon};
-pub use usn::{UsnCapability, probe_ntfs_usn_capability};
+pub use usn::{
+    UsnBatch, UsnCapability, UsnReadError, UsnRecord, UsnVolumeReader, extract_volume_letter,
+    parse_usn_v2_buffer, probe_ntfs_usn_capability,
+};
 pub use window_state::{hide_window, is_window_visible, restore_window};
 
 use onyx_core::{OnyxError, OnyxResult};

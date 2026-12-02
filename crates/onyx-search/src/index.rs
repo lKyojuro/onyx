@@ -18,6 +18,15 @@ use tokio_util::sync::CancellationToken;
 const INDEX_BATCH_SIZE: usize = 512;
 const CANCEL_CHECK_INTERVAL: usize = 64;
 
+/// Persisted NTFS USN Change Journal checkpoint for a volume (e.g. `"C:"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsnCheckpoint {
+    pub volume: String,
+    pub journal_id: u64,
+    pub last_usn: i64,
+    pub updated_at: i64,
+}
+
 /// Phase B SQLite WAL + FTS5 persistent search index.
 pub struct SearchIndex {
     conn: Mutex<Connection>,
@@ -663,6 +672,81 @@ impl SearchIndex {
         })
     }
 
+    /// Reads the persisted NTFS USN journal checkpoint for `volume` (e.g. `"C:"` or `"C:\\"`).
+    pub fn get_usn_checkpoint(&self, volume: &str) -> OnyxResult<Option<UsnCheckpoint>> {
+        let key = normalize_usn_volume_key(volume);
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT volume, journal_id, last_usn, updated_at FROM usn_checkpoints WHERE volume = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+
+        let Some((vol, journal_str, last_usn, updated_at)) = row else {
+            return Ok(None);
+        };
+        let journal_id = journal_str
+            .parse::<u64>()
+            .map_err(|err| OnyxError::Database {
+                message: format!("invalid stored usn journal_id '{journal_str}': {err}"),
+            })?;
+        Ok(Some(UsnCheckpoint {
+            volume: vol,
+            journal_id,
+            last_usn,
+            updated_at,
+        }))
+    }
+
+    /// Inserts or updates the NTFS USN journal checkpoint for `volume`.
+    pub fn set_usn_checkpoint(
+        &self,
+        volume: &str,
+        journal_id: u64,
+        last_usn: i64,
+    ) -> OnyxResult<()> {
+        let key = normalize_usn_volume_key(volume);
+        if key.is_empty() {
+            return Err(OnyxError::InvalidPath {
+                message: format!("invalid USN checkpoint volume identifier '{volume}'"),
+            });
+        }
+        let conn = self.lock_conn()?;
+        let now = current_unix_secs();
+        conn.execute(
+            "INSERT INTO usn_checkpoints (volume, journal_id, last_usn, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(volume) DO UPDATE SET
+                 journal_id = excluded.journal_id,
+                 last_usn = excluded.last_usn,
+                 updated_at = excluded.updated_at",
+            params![key, journal_id.to_string(), last_usn, now],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Removes any persisted NTFS USN journal checkpoint for `volume`.
+    pub fn delete_usn_checkpoint(&self, volume: &str) -> OnyxResult<()> {
+        let key = normalize_usn_volume_key(volume);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM usn_checkpoints WHERE volume = ?1",
+            params![key],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn total_db_changes(&self) -> OnyxResult<u64> {
         let conn = self.lock_conn()?;
@@ -741,6 +825,13 @@ fn init_schema(conn: &Connection) -> OnyxResult<()> {
         CREATE TABLE IF NOT EXISTS index_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS usn_checkpoints (
+            volume TEXT PRIMARY KEY,
+            journal_id TEXT NOT NULL,
+            last_usn INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
         );",
     )
     .map_err(db_err)
@@ -857,6 +948,14 @@ fn dir_descendants_like_pattern(root_str: &str) -> String {
     prefix
 }
 
+fn normalize_usn_volume_key(volume: &str) -> String {
+    let trimmed = volume
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/']);
+    trimmed.to_ascii_uppercase()
+}
+
 fn db_err(err: rusqlite::Error) -> OnyxError {
     OnyxError::Database {
         message: err.to_string(),
@@ -876,5 +975,28 @@ mod tests {
             .query_row("PRAGMA cache_size;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(cache_size, MAX_PAGE_CACHE_KIB);
+    }
+
+    #[test]
+    fn usn_checkpoint_crud_roundtrips_u64_max_journal_id() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        assert!(index.get_usn_checkpoint("c:").unwrap().is_none());
+
+        index
+            .set_usn_checkpoint(r"c:\", u64::MAX, 123_456_789)
+            .unwrap();
+        let cp = index.get_usn_checkpoint("C:").unwrap().unwrap();
+        assert_eq!(cp.volume, "C:");
+        assert_eq!(cp.journal_id, u64::MAX);
+        assert_eq!(cp.last_usn, 123_456_789);
+        assert!(cp.updated_at > 0);
+
+        index.set_usn_checkpoint("C:", 42, 987_654).unwrap();
+        let updated = index.get_usn_checkpoint("c:").unwrap().unwrap();
+        assert_eq!(updated.journal_id, 42);
+        assert_eq!(updated.last_usn, 987_654);
+
+        index.delete_usn_checkpoint(r"\\?\c:").unwrap();
+        assert!(index.get_usn_checkpoint("C:").unwrap().is_none());
     }
 }

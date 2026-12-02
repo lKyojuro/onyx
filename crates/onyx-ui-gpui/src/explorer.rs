@@ -75,7 +75,7 @@ use onyx_operations::{
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
 };
-use onyx_search::{SearchIndex, SearchQuery, UnifiedSearchEngine};
+use onyx_search::{IndexBackendMode, SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
     ConnectShareRequest, DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind,
     IpcCommand, NetworkConnection, RecycleBinItem, RemoteShareInfo, RgbaIcon, SingleInstanceServer,
@@ -922,6 +922,7 @@ pub struct OnyxExplorer {
     /// Index worker, started by the deferred post-Frame-1 startup or on demand.
     pub(crate) index: Option<IndexController>,
     pub(crate) index_status: IndexStatus,
+    pub(crate) index_backend: IndexBackendMode,
     /// Generation and cancellation of the running `index_directory` build.
     pub(crate) build_generation: GenerationId,
     pub(crate) build_cancel: CancellationToken,
@@ -1262,6 +1263,7 @@ impl OnyxExplorer {
             search_index: None,
             index: None,
             index_status: IndexStatus::Disabled,
+            index_backend: IndexBackendMode::StandardWatcher,
             build_generation: GenerationId::new(0),
             build_cancel: CancellationToken::new(),
             rebuild_pending: None,
@@ -4683,11 +4685,15 @@ impl OnyxExplorer {
 
     fn handle_index_event(&mut self, event: IndexEvent, cx: &mut Context<Self>) {
         match event {
-            IndexEvent::Ready { index } => {
+            IndexEvent::Ready { index, backend } => {
                 self.search_index = Some(Arc::clone(&index));
                 self.search_engine = UnifiedSearchEngine::with_index(index);
+                self.index_backend = backend;
                 if !self.index_status.is_busy() {
-                    self.index_status = IndexStatus::Watching { indexed: 0 };
+                    self.index_status = IndexStatus::Watching {
+                        indexed: 0,
+                        backend,
+                    };
                 }
                 if let Some(roots) = self.rebuild_pending.take() {
                     self.start_index_build(roots, cx);
@@ -4695,9 +4701,16 @@ impl OnyxExplorer {
                 // Queries that fell back to a live walk get a second chance now.
                 self.restart_list_search_if_active(cx);
             }
+            IndexEvent::BackendChanged { backend } => {
+                self.index_backend = backend;
+                if let IndexStatus::Watching { indexed, .. } = self.index_status {
+                    self.index_status = IndexStatus::Watching { indexed, backend };
+                }
+            }
             IndexEvent::Disabled => {
                 self.search_index = None;
                 self.search_engine = UnifiedSearchEngine::live_only();
+                self.index_backend = IndexBackendMode::StandardWatcher;
                 self.index_status = IndexStatus::Disabled;
             }
             IndexEvent::Failed { message } => {
@@ -4799,11 +4812,17 @@ impl OnyxExplorer {
         }
         match result {
             Ok(count) => {
-                self.index_status = IndexStatus::Watching { indexed: count };
+                self.index_status = IndexStatus::Watching {
+                    indexed: count,
+                    backend: self.index_backend,
+                };
                 self.status_message = Some(format!("Indexed {count} items."));
             }
             Err(OnyxError::Cancelled) => {
-                self.index_status = IndexStatus::Watching { indexed: 0 };
+                self.index_status = IndexStatus::Watching {
+                    indexed: 0,
+                    backend: self.index_backend,
+                };
             }
             Err(error) => {
                 self.index_status = IndexStatus::Failed {

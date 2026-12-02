@@ -4,18 +4,26 @@ use crate::index::{SearchIndex, is_definitely_missing_io_error};
 use crate::types::{
     canonical_db_path, file_entry_from_metadata, is_safe_traversable_dir, path_starts_with_dir,
 };
+use crate::usn_monitor::{IndexBackendMode, UsnVolumePool};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use onyx_core::{OnyxError, OnyxResult, to_extended_length_path};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+    mpsc as std_mpsc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Default debounce window for batching rapid filesystem events before updating the SQLite index.
 pub const DEFAULT_INDEXER_DEBOUNCE: Duration = Duration::from_millis(75);
+const USN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+type BackendCallback = Arc<dyn Fn(IndexBackendMode) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathAction {
@@ -30,11 +38,13 @@ enum IndexerCommand {
         paths: Vec<PathBuf>,
         action: PathAction,
     },
+    RootsChanged,
     Reconcile(PathBuf),
     Shutdown,
 }
 
-/// Background incremental updater that watches registered root directories via `notify`,
+/// Background incremental updater that watches registered root directories via `notify`
+/// (and native NTFS USN Change Journal when volume access permits),
 /// debounces create/modify/rename/remove events, and applies incremental `upsert_path` /
 /// `remove_path` updates to a shared [`SearchIndex`].
 pub struct IncrementalIndexer {
@@ -42,6 +52,8 @@ pub struct IncrementalIndexer {
     excluded_dirs: Vec<PathBuf>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    usn_active: Arc<AtomicBool>,
+    backend_callback: Arc<Mutex<Option<BackendCallback>>>,
     cmd_tx: Mutex<Option<std_mpsc::Sender<IndexerCommand>>>,
     cancel: CancellationToken,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
@@ -109,8 +121,12 @@ impl IncrementalIndexer {
         })?;
 
         let watched_roots = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let usn_active = Arc::new(AtomicBool::new(false));
+        let backend_callback: Arc<Mutex<Option<BackendCallback>>> = Arc::new(Mutex::new(None));
         let worker_index = Arc::clone(&index);
         let worker_roots = Arc::clone(&watched_roots);
+        let worker_usn_active = Arc::clone(&usn_active);
+        let worker_backend_cb = Arc::clone(&backend_callback);
         let worker_excluded = excluded_dirs.clone();
         let worker_cancel = cancel.clone();
 
@@ -121,6 +137,8 @@ impl IncrementalIndexer {
                     cmd_rx,
                     worker_index,
                     worker_roots,
+                    worker_usn_active,
+                    worker_backend_cb,
                     worker_excluded,
                     debounce,
                     worker_cancel,
@@ -135,6 +153,8 @@ impl IncrementalIndexer {
             excluded_dirs,
             watcher: Mutex::new(Some(watcher)),
             watched_roots,
+            usn_active,
+            backend_callback,
             cmd_tx: Mutex::new(Some(cmd_tx)),
             cancel,
             worker_thread: Mutex::new(Some(worker_thread)),
@@ -186,6 +206,12 @@ impl IncrementalIndexer {
 
         let mut roots_guard = lock_unpoisoned(&self.watched_roots);
         roots_guard.insert(canonical_key);
+        drop(roots_guard);
+
+        let tx_guard = lock_unpoisoned(&self.cmd_tx);
+        if let Some(tx) = tx_guard.as_ref() {
+            let _ = tx.send(IndexerCommand::RootsChanged);
+        }
         Ok(())
     }
 
@@ -200,12 +226,40 @@ impl IncrementalIndexer {
             return;
         }
 
-        let mut watcher_guard = lock_unpoisoned(&self.watcher);
-        if let Some(watcher) = watcher_guard.as_mut()
-            && let Err(err) = watcher.unwatch(root)
         {
-            tracing::debug!(root = %root.display(), error = %err, "unwatch_root ignored error");
+            let mut watcher_guard = lock_unpoisoned(&self.watcher);
+            if let Some(watcher) = watcher_guard.as_mut()
+                && let Err(err) = watcher.unwatch(root)
+            {
+                tracing::debug!(root = %root.display(), error = %err, "unwatch_root ignored error");
+            }
         }
+
+        let tx_guard = lock_unpoisoned(&self.cmd_tx);
+        if let Some(tx) = tx_guard.as_ref() {
+            let _ = tx.send(IndexerCommand::RootsChanged);
+        }
+    }
+
+    /// Returns whether the NTFS USN Change Journal reader is currently active on any watched volume.
+    #[must_use]
+    pub fn backend_mode(&self) -> IndexBackendMode {
+        if self.usn_active.load(Ordering::Acquire) {
+            IndexBackendMode::NtfsUsnJournal
+        } else {
+            IndexBackendMode::StandardWatcher
+        }
+    }
+
+    /// Registers a listener invoked on the background worker thread whenever the active
+    /// backend transitions between [`IndexBackendMode::StandardWatcher`] and
+    /// [`IndexBackendMode::NtfsUsnJournal`].
+    pub fn set_backend_changed_callback<F>(&self, callback: F)
+    where
+        F: Fn(IndexBackendMode) + Send + Sync + 'static,
+    {
+        let mut guard = lock_unpoisoned(&self.backend_callback);
+        *guard = Some(Arc::new(callback));
     }
 
     /// Asynchronously triggers a full reconciliation of `root` on the background worker thread.
@@ -296,62 +350,160 @@ fn merge_pending_action(
     }
 }
 
+fn set_usn_active_and_notify(
+    usn_active: &Arc<AtomicBool>,
+    backend_callback: &Arc<Mutex<Option<BackendCallback>>>,
+    active: bool,
+) {
+    let previous = usn_active.swap(active, Ordering::AcqRel);
+    if previous != active {
+        let cb = lock_unpoisoned(backend_callback).clone();
+        if let Some(cb) = cb {
+            let mode = if active {
+                IndexBackendMode::NtfsUsnJournal
+            } else {
+                IndexBackendMode::StandardWatcher
+            };
+            cb(mode);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_indexer_loop(
     cmd_rx: std_mpsc::Receiver<IndexerCommand>,
     index: Arc<Mutex<SearchIndex>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    usn_active: Arc<AtomicBool>,
+    backend_callback: Arc<Mutex<Option<BackendCallback>>>,
     excluded_dirs: Vec<PathBuf>,
     debounce: Duration,
     cancel: CancellationToken,
 ) {
     let mut pending_paths = HashMap::<PathBuf, PathAction>::new();
     let mut pending_reconciles = VecDeque::<PathBuf>::new();
+    let mut usn_pool = UsnVolumePool::default();
+    let mut need_usn_sync = false;
 
     while !cancel.is_cancelled() {
-        let first = match cmd_rx.recv() {
-            Ok(cmd) => cmd,
-            Err(_) => break,
-        };
+        let mut received_any_cmd = false;
+        let mut timed_out_for_usn = false;
 
-        let mut should_shutdown = false;
-        match first {
-            IndexerCommand::FsEvents { paths, action } => {
-                merge_pending_action(&mut pending_paths, paths, action);
-            }
-            IndexerCommand::Reconcile(root) => {
-                if !pending_reconciles.contains(&root) {
-                    pending_reconciles.push_back(root);
-                }
-            }
-            IndexerCommand::Shutdown => break,
-        }
-
-        // Coalesce subsequent events within the debounce window.
-        let deadline = Instant::now() + debounce;
-        while !cancel.is_cancelled() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match cmd_rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok(IndexerCommand::FsEvents { paths, action }) => {
-                    merge_pending_action(&mut pending_paths, paths, action);
-                }
-                Ok(IndexerCommand::Reconcile(root)) => {
-                    if !pending_reconciles.contains(&root) {
-                        pending_reconciles.push_back(root);
+        if usn_pool.has_active_volumes() {
+            match cmd_rx.recv_timeout(USN_POLL_INTERVAL) {
+                Ok(cmd) => {
+                    received_any_cmd = true;
+                    match cmd {
+                        IndexerCommand::FsEvents { paths, action } => {
+                            merge_pending_action(&mut pending_paths, paths, action);
+                        }
+                        IndexerCommand::RootsChanged => {
+                            need_usn_sync = true;
+                        }
+                        IndexerCommand::Reconcile(root) => {
+                            if !pending_reconciles.contains(&root) {
+                                pending_reconciles.push_back(root);
+                            }
+                        }
+                        IndexerCommand::Shutdown => break,
                     }
                 }
-                Ok(IndexerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                    should_shutdown = true;
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out_for_usn = true;
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    received_any_cmd = true;
+                    match cmd {
+                        IndexerCommand::FsEvents { paths, action } => {
+                            merge_pending_action(&mut pending_paths, paths, action);
+                        }
+                        IndexerCommand::RootsChanged => {
+                            need_usn_sync = true;
+                        }
+                        IndexerCommand::Reconcile(root) => {
+                            if !pending_reconciles.contains(&root) {
+                                pending_reconciles.push_back(root);
+                            }
+                        }
+                        IndexerCommand::Shutdown => break,
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let mut should_shutdown = false;
+        if received_any_cmd {
+            // Coalesce subsequent events within the debounce window.
+            let deadline = Instant::now() + debounce;
+            while !cancel.is_cancelled() {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
-                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                match cmd_rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(IndexerCommand::FsEvents { paths, action }) => {
+                        merge_pending_action(&mut pending_paths, paths, action);
+                    }
+                    Ok(IndexerCommand::RootsChanged) => {
+                        need_usn_sync = true;
+                    }
+                    Ok(IndexerCommand::Reconcile(root)) => {
+                        if !pending_reconciles.contains(&root) {
+                            pending_reconciles.push_back(root);
+                        }
+                    }
+                    Ok(IndexerCommand::Shutdown)
+                    | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                        should_shutdown = true;
+                        break;
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                }
             }
         }
 
         if should_shutdown || cancel.is_cancelled() {
             break;
+        }
+
+        let roots_vec: Vec<PathBuf> = {
+            let guard = lock_unpoisoned(&watched_roots);
+            guard.iter().cloned().collect()
+        };
+
+        if need_usn_sync {
+            let active = usn_pool.sync_volumes(&roots_vec, &index);
+            set_usn_active_and_notify(&usn_active, &backend_callback, active);
+            need_usn_sync = false;
+        }
+
+        if usn_pool.has_active_volumes() && (timed_out_for_usn || !pending_paths.is_empty()) {
+            let outcome = usn_pool.poll_all(&index, &roots_vec, &excluded_dirs, &cancel);
+            set_usn_active_and_notify(
+                &usn_active,
+                &backend_callback,
+                usn_pool.has_active_volumes(),
+            );
+            for (path, action) in outcome.path_actions {
+                pending_paths
+                    .entry(path)
+                    .and_modify(|existing| {
+                        if action == PathAction::CreateOrRename {
+                            *existing = PathAction::CreateOrRename;
+                        }
+                    })
+                    .or_insert(action);
+            }
+            for root in outcome.reconcile_roots {
+                if !pending_reconciles.contains(&root) {
+                    pending_reconciles.push_back(root);
+                }
+            }
         }
 
         if !pending_paths.is_empty() {
@@ -366,6 +518,8 @@ fn run_indexer_loop(
             apply_reconcile(&index, &root, &cancel);
         }
     }
+
+    set_usn_active_and_notify(&usn_active, &backend_callback, false);
 }
 
 pub(crate) fn apply_debounced_paths(
@@ -473,7 +627,7 @@ pub(crate) fn apply_reconcile(
     }
 }
 
-fn is_path_excluded(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
+pub(crate) fn is_path_excluded(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
     if excluded_dirs.is_empty() {
         return false;
     }

@@ -5,12 +5,14 @@ pub mod live;
 pub mod types;
 pub mod unified;
 pub mod updater;
+pub mod usn_monitor;
 
-pub use index::SearchIndex;
+pub use index::{SearchIndex, UsnCheckpoint};
 pub use live::LiveSearchEngine;
 pub use types::{DEFAULT_MAX_RESULTS, IndexStats, SearchQuery, SearchResult, SearchSource};
 pub use unified::UnifiedSearchEngine;
 pub use updater::{DEFAULT_INDEXER_DEBOUNCE, IncrementalIndexer};
+pub use usn_monitor::IndexBackendMode;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

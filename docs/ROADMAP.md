@@ -83,5 +83,5 @@
 - [x] Near-instant startup (preflight `FsEngine::enumerate_dir`, sync pre-Window theme/bounds load, post-Frame-1 deferred init, persistent `SidebarIconStore`, `--background` Win32 system tray mode with `< 40 ms` Named-Pipe IPC)
 - [x] Low-overhead fast folder-size scanner (Win32 `FindFirstFileExW`, `THREAD_MODE_BACKGROUND_BEGIN` low CPU/I/O priority, bottom-up SQLite subtree caching; optional NTFS MFT live sizes pending)
 - [x] High-speed file transfer engine (SSD-aware parallel copy for small files, `CopyFile2` + `COPY_FILE_NO_BUFFERING` + pre-allocation for large files, ReFS block cloning & SMB server-side copy)
-- [ ] Full NTFS USN Journal real-time indexing integration
+- [x] Full NTFS USN Journal real-time indexing integration (`onyx-windows::usn` v2 parser & `UsnVolumeReader` + `onyx-search` SQLite `usn_checkpoints` & `UsnVolumePool` with automatic non-elevated `notify` fallback + GPUI `IndexBackendMode` status)
 - [ ] Code-signed MSI/MSIX installers and official GitHub `v0.2.0` / `v1.0.0` release

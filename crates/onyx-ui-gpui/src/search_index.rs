@@ -12,7 +12,8 @@
 
 use onyx_core::{FileEntry, GenerationId, OnyxError, OnyxResult};
 use onyx_search::{
-    IncrementalIndexer, SearchIndex, SearchQuery, SearchResult, UnifiedSearchEngine,
+    IncrementalIndexer, IndexBackendMode, SearchIndex, SearchQuery, SearchResult,
+    UnifiedSearchEngine,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -89,7 +90,10 @@ pub enum IndexStatus {
     Building { root: PathBuf },
     /// The index is open and the watcher applies debounced updates.
     /// `indexed` is 0 until a build reported its entry count.
-    Watching { indexed: usize },
+    Watching {
+        indexed: usize,
+        backend: IndexBackendMode,
+    },
     /// Opening the index or the watcher failed.
     Failed { message: String },
 }
@@ -113,8 +117,22 @@ impl IndexStatus {
                 );
                 format!("Indexing {name}…")
             }
-            Self::Watching { indexed: 0 } => "Index ready".to_string(),
-            Self::Watching { indexed } => format!("Index: {indexed} items"),
+            Self::Watching {
+                indexed: 0,
+                backend: IndexBackendMode::NtfsUsnJournal,
+            } => "Index ready (USN)".to_string(),
+            Self::Watching {
+                indexed,
+                backend: IndexBackendMode::NtfsUsnJournal,
+            } => format!("Index (USN): {indexed} items"),
+            Self::Watching {
+                indexed: 0,
+                backend: IndexBackendMode::StandardWatcher,
+            } => "Index ready".to_string(),
+            Self::Watching {
+                indexed,
+                backend: IndexBackendMode::StandardWatcher,
+            } => format!("Index: {indexed} items"),
             Self::Failed { message } => format!("Index error · {message}"),
         }
     }
@@ -352,7 +370,12 @@ pub enum IndexCommand {
 #[derive(Debug)]
 pub enum IndexEvent {
     /// The index is open and the debounced watcher is running.
-    Ready { index: Arc<Mutex<SearchIndex>> },
+    Ready {
+        index: Arc<Mutex<SearchIndex>>,
+        backend: IndexBackendMode,
+    },
+    /// Active watcher backend changed (e.g., upgraded to NTFS USN Journal or fell back).
+    BackendChanged { backend: IndexBackendMode },
     /// The index and its watcher were closed.
     Disabled,
     /// Opening the index or the watcher failed.
@@ -498,9 +521,19 @@ impl IndexSession {
         };
         match IncrementalIndexer::start(Arc::clone(&shared), exclusions) {
             Ok(indexer) => {
+                let backend = indexer.backend_mode();
+                let backend_tx = events.clone();
+                indexer.set_backend_changed_callback(move |new_backend| {
+                    let _ = backend_tx.send(IndexEvent::BackendChanged {
+                        backend: new_backend,
+                    });
+                });
                 self.indexer = Some(indexer);
                 self.watched.clear();
-                let _ = events.send(IndexEvent::Ready { index: shared });
+                let _ = events.send(IndexEvent::Ready {
+                    index: shared,
+                    backend,
+                });
                 true
             }
             Err(error) => {
@@ -961,9 +994,13 @@ mod tests {
             .await
             .expect("index worker must report ready")
             .expect("event channel must stay open");
-        let IndexEvent::Ready { index } = event else {
+        let IndexEvent::Ready { index, backend } = event else {
             panic!("expected Ready, got {event:?}");
         };
+        assert!(matches!(
+            backend,
+            IndexBackendMode::StandardWatcher | IndexBackendMode::NtfsUsnJournal
+        ));
 
         // The index opened by the worker is usable from the UI side.
         let cancel = CancellationToken::new();
@@ -984,15 +1021,30 @@ mod tests {
         assert_eq!(hits.len(), 1);
 
         controller.disable();
-        let disabled = tokio::time::timeout(Duration::from_secs(10), received.recv())
-            .await
-            .expect("index worker must report the shutdown")
-            .expect("event channel must stay open");
+        let disabled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match received.recv().await {
+                    Some(IndexEvent::BackendChanged { .. }) => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("index worker must report the shutdown")
+        .expect("event channel must stay open");
         assert!(matches!(disabled, IndexEvent::Disabled));
 
         // Dropping the controller stops the worker; the event channel then closes.
         drop(controller);
-        let closed = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match received.recv().await {
+                    Some(IndexEvent::BackendChanged { .. }) => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await;
         assert!(
             matches!(closed, Ok(None)),
             "worker must exit and drop `events`"
@@ -1002,10 +1054,37 @@ mod tests {
     #[test]
     fn status_labels_cover_every_state() {
         assert_eq!(IndexStatus::Disabled.label(), "Index off");
-        assert_eq!(IndexStatus::Watching { indexed: 0 }.label(), "Index ready");
         assert_eq!(
-            IndexStatus::Watching { indexed: 50_000 }.label(),
+            IndexStatus::Watching {
+                indexed: 0,
+                backend: IndexBackendMode::StandardWatcher,
+            }
+            .label(),
+            "Index ready"
+        );
+        assert_eq!(
+            IndexStatus::Watching {
+                indexed: 50_000,
+                backend: IndexBackendMode::StandardWatcher,
+            }
+            .label(),
             "Index: 50000 items"
+        );
+        assert_eq!(
+            IndexStatus::Watching {
+                indexed: 0,
+                backend: IndexBackendMode::NtfsUsnJournal,
+            }
+            .label(),
+            "Index ready (USN)"
+        );
+        assert_eq!(
+            IndexStatus::Watching {
+                indexed: 50_000,
+                backend: IndexBackendMode::NtfsUsnJournal,
+            }
+            .label(),
+            "Index (USN): 50000 items"
         );
         assert_eq!(
             IndexStatus::Building {
@@ -1021,7 +1100,13 @@ mod tests {
             .label()
             .contains("boom")
         );
-        assert!(!IndexStatus::Watching { indexed: 1 }.is_busy());
+        assert!(
+            !IndexStatus::Watching {
+                indexed: 1,
+                backend: IndexBackendMode::StandardWatcher,
+            }
+            .is_busy()
+        );
         assert!(
             IndexStatus::Building {
                 root: PathBuf::from(r"C:\data")
