@@ -77,8 +77,8 @@ use onyx_fs::{
 use onyx_operations::{
     BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
     ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress, OperationReport,
-    PermanentDeleteRequest, UndoAction, create_archive, extract_archive, is_supported_archive_path,
-    list_archive_entries, preview_batch_rename,
+    PermanentDeleteRequest, UndoAction, UndoHistorySnapshot, create_archive, extract_archive,
+    is_supported_archive_path, list_archive_entries, preview_batch_rename,
 };
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
@@ -272,6 +272,7 @@ enum FileOperation {
     RestoreRecycleItems(Vec<RecycleBinItem>),
     EmptyRecycleBin,
     Undo,
+    Redo,
 }
 
 impl FileOperation {
@@ -293,6 +294,7 @@ impl FileOperation {
             Self::RestoreRecycleItems(_) => "Restore",
             Self::EmptyRecycleBin => "Empty Recycle Bin",
             Self::Undo => "Undo",
+            Self::Redo => "Redo",
         }
     }
 
@@ -311,6 +313,7 @@ impl FileOperation {
             Self::RestoreRecycleItems(_) => "Restoring",
             Self::EmptyRecycleBin => "Emptying Recycle Bin",
             Self::Undo => "Undoing",
+            Self::Redo => "Redoing",
         }
     }
 
@@ -325,7 +328,7 @@ impl FileOperation {
             Self::MoveItems { .. } => Some(OperationKind::Move),
             Self::CreateArchive { .. } => Some(OperationKind::CreateArchive),
             Self::ExtractArchive { .. } => Some(OperationKind::ExtractArchive),
-            Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin | Self::Undo => None,
+            Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin | Self::Undo | Self::Redo => None,
         }
     }
 
@@ -541,6 +544,7 @@ impl FileOperation {
                 Ok(OperationReport::default())
             }
             Self::Undo => return engine.undo_last().await,
+            Self::Redo => return engine.redo_last().await,
         };
         report.map(Some)
     }
@@ -551,8 +555,11 @@ enum OperationEvent {
     Finished {
         result: OnyxResult<Option<OperationReport>>,
         can_undo: bool,
+        can_redo: bool,
+        undo_history: UndoHistorySnapshot,
         affected: Vec<PathBuf>,
         is_undo: bool,
+        is_redo: bool,
         is_recycle_delete: bool,
         is_recycle_bin_op: bool,
         is_empty_recycle: bool,
@@ -900,6 +907,9 @@ pub struct OnyxExplorer {
     shutdown_token: CancellationToken,
     pub(crate) can_paste: bool,
     pub(crate) can_undo: bool,
+    pub(crate) can_redo: bool,
+    pub(crate) undo_history_open: bool,
+    pub(crate) undo_history: UndoHistorySnapshot,
     pub(crate) status_message: Option<String>,
     pub(crate) prompt_state: Option<PromptState>,
     pub(crate) conflict_dialog: Option<ConflictDialogState>,
@@ -976,6 +986,7 @@ pub struct OnyxExplorer {
     /// Listener of `WM_DEVICECHANGE` volume hotplug broadcasts; stops with the explorer.
     _hotplug_watcher: Option<VolumeHotplugWatcher>,
     pub(crate) is_default_file_manager: bool,
+    pub(crate) is_win_e_intercept_enabled: bool,
     pub(crate) launch_at_startup: bool,
     pub(crate) ui_anim: crate::components::animations::UiAnimations,
     ui_anim_frame_armed: bool,
@@ -1260,6 +1271,9 @@ impl OnyxExplorer {
             shutdown_token,
             can_paste: false,
             can_undo: false,
+            can_redo: false,
+            undo_history_open: false,
+            undo_history: UndoHistorySnapshot::default(),
             status_message: None,
             prompt_state: None,
             conflict_dialog: None,
@@ -1317,6 +1331,7 @@ impl OnyxExplorer {
             _tray_icon: None,
             _hotplug_watcher: None,
             is_default_file_manager: false,
+            is_win_e_intercept_enabled: false,
             launch_at_startup: initial_config.launch_at_startup,
             session_write_gate: Arc::new(Mutex::new(())),
             layout_touched: false,
@@ -2220,6 +2235,11 @@ impl OnyxExplorer {
     #[must_use]
     pub fn can_undo(&self) -> bool {
         self.can_undo
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.can_redo
     }
 
     #[must_use]
@@ -3246,6 +3266,7 @@ impl OnyxExplorer {
 
         runtime.spawn_blocking(move || {
             let is_default_file_manager = onyx_windows::is_default_file_manager();
+            let is_win_e_intercept_enabled = onyx_windows::is_win_e_intercept_enabled();
             let launch_at_startup = onyx_windows::is_launch_at_startup();
             let cache_dir = store.dir().join("cache");
             let db_path = cache_dir.join("folder_sizes.db");
@@ -3341,6 +3362,7 @@ impl OnyxExplorer {
 
             let _ = tx.send((
                 is_default_file_manager,
+                is_win_e_intercept_enabled,
                 launch_at_startup,
                 size_store,
                 metadata_store,
@@ -3355,6 +3377,7 @@ impl OnyxExplorer {
         cx.spawn(async move |this, cx| {
             let Ok((
                 is_default_file_manager,
+                is_win_e_intercept_enabled,
                 launch_at_startup,
                 size_store,
                 metadata_store,
@@ -3369,6 +3392,7 @@ impl OnyxExplorer {
             };
             let _ = this.update(cx, |explorer, cx| {
                 explorer.is_default_file_manager = is_default_file_manager;
+                explorer.is_win_e_intercept_enabled = is_win_e_intercept_enabled;
                 explorer.launch_at_startup = launch_at_startup;
                 explorer.folder_size_store = size_store;
                 explorer.metadata_store = metadata_store;
@@ -7226,6 +7250,52 @@ impl OnyxExplorer {
         self.start_operation(FileOperation::Undo, cx);
     }
 
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.start_operation(FileOperation::Redo, cx);
+    }
+
+    pub fn open_undo_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_command_palette(window, cx);
+        self.context_menu = None;
+        self.prompt_state = None;
+        self.batch_rename = None;
+        self.quick_look_open = false;
+        self.settings_open = false;
+        self.undo_history_open = true;
+        self.ui_anim.trigger_modal_open();
+        a11y::open_modal(self, ModalSurface::UndoHistory, 0, window, cx);
+
+        let engine = Arc::clone(&self.operations);
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn(async move {
+            let can_undo = engine.can_undo().await;
+            let can_redo = engine.can_redo().await;
+            let snapshot = engine.undo_history_snapshot().await;
+            let _ = tx.send((can_undo, can_redo, snapshot));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((can_undo, can_redo, snapshot)) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.can_undo = can_undo;
+                    explorer.can_redo = can_redo;
+                    explorer.undo_history = snapshot;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_undo_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo_history_open {
+            self.undo_history_open = false;
+            a11y::close_modal(self, ModalSurface::UndoHistory, window, cx);
+            cx.notify();
+        }
+    }
+
     pub fn cancel_operation(&mut self, cx: &mut Context<Self>) {
         if let Some(op) = &mut self.active_operation {
             op.cancelling = true;
@@ -7249,6 +7319,7 @@ impl OnyxExplorer {
         let progress_title = operation.progress_title();
         let kind = operation.operation_kind();
         let is_undo = matches!(operation, FileOperation::Undo);
+        let is_redo = matches!(operation, FileOperation::Redo);
         let is_recycle_delete = matches!(operation, FileOperation::Recycle(_));
         let is_empty_recycle = matches!(operation, FileOperation::EmptyRecycleBin);
         let cancel = CancellationToken::new();
@@ -7293,11 +7364,16 @@ impl OnyxExplorer {
                 drain,
             );
             let can_undo = engine.can_undo().await;
+            let can_redo = engine.can_redo().await;
+            let undo_history = engine.undo_history_snapshot().await;
             let _ = event_tx.send(OperationEvent::Finished {
                 result,
                 can_undo,
+                can_redo,
+                undo_history,
                 affected,
                 is_undo,
+                is_redo,
                 is_recycle_delete,
                 is_recycle_bin_op,
                 is_empty_recycle,
@@ -7324,8 +7400,11 @@ impl OnyxExplorer {
                         OperationEvent::Finished {
                             result,
                             can_undo,
+                            can_redo,
+                            undo_history,
                             affected,
                             is_undo,
+                            is_redo,
                             is_recycle_delete,
                             is_recycle_bin_op,
                             is_empty_recycle,
@@ -7333,8 +7412,10 @@ impl OnyxExplorer {
                             let succeeded = result.is_ok();
                             explorer.active_operation = None;
                             explorer.can_undo = can_undo;
+                            explorer.can_redo = can_redo;
+                            explorer.undo_history = undo_history;
                             explorer.status_message = Some(operation_message(title, result));
-                            if is_undo {
+                            if is_undo || is_redo {
                                 explorer.directories.clear();
                                 explorer.refresh(cx);
                             } else if is_recycle_bin_op {
@@ -8578,6 +8659,8 @@ impl OnyxExplorer {
             Some(ModalSurface::Archive)
         } else if self.settings_open {
             Some(ModalSurface::Settings)
+        } else if self.undo_history_open {
+            Some(ModalSurface::UndoHistory)
         } else if self.quick_look_open {
             Some(ModalSurface::QuickLook)
         } else {
@@ -8588,6 +8671,7 @@ impl OnyxExplorer {
     pub fn overlay_open(&self) -> bool {
         self.command_palette.is_some()
             || self.settings_open
+            || self.undo_history_open
             || self.batch_rename.is_some()
             || self.network_connect_dialog.is_some()
             || self.archive_is_open()
@@ -8598,6 +8682,7 @@ impl OnyxExplorer {
         self.context_menu = None;
         self.prompt_state = None;
         self.settings_open = false;
+        self.undo_history_open = false;
         self.batch_rename = None;
         self.quick_look_open = false;
         a11y::remember_modal_focus(self, ModalSurface::Palette, window, cx);
@@ -8878,6 +8963,13 @@ impl OnyxExplorer {
             "cut" => self.cut_selection(cx),
             "paste" => self.paste(cx),
             "recycle" => self.recycle_selection(cx),
+            "undo" => self.undo(cx),
+            "redo" => self.redo(cx),
+            "undo-history" => self.open_undo_history(window, cx),
+            "toggle-win-e-intercept" => {
+                self.set_win_e_intercept(!self.is_win_e_intercept_enabled, cx);
+            }
+            "restore-windows-explorer" => self.restore_windows_explorer_defaults(cx),
             "copy-path" => self.copy_active_path(cx),
             "properties" => self.show_properties(cx),
             "terminal" => self.open_terminal(cx),
@@ -8920,6 +9012,7 @@ impl OnyxExplorer {
         self.prompt_state = None;
         self.batch_rename = None;
         self.quick_look_open = false;
+        self.undo_history_open = false;
         self.settings_open = true;
         self.custom_themes = discover_custom_themes(&themes_dir_for(self.config_store.dir()));
         self.ui_anim.trigger_modal_open();
@@ -8931,15 +9024,20 @@ impl OnyxExplorer {
         runtime.spawn_blocking(move || {
             let _ = tx.send((
                 onyx_windows::is_default_file_manager(),
+                onyx_windows::is_win_e_intercept_enabled(),
                 onyx_windows::is_launch_at_startup(),
             ));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((is_default, launch_at_startup)) = rx.await {
+            if let Ok((is_default, is_win_e, launch_at_startup)) = rx.await {
                 let _ = this.update(cx, |explorer, cx| {
                     let mut changed = false;
                     if explorer.is_default_file_manager != is_default {
                         explorer.is_default_file_manager = is_default;
+                        changed = true;
+                    }
+                    if explorer.is_win_e_intercept_enabled != is_win_e {
+                        explorer.is_win_e_intercept_enabled = is_win_e;
                         changed = true;
                     }
                     if explorer.launch_at_startup != launch_at_startup {
@@ -9136,6 +9234,71 @@ impl OnyxExplorer {
                     Err(err) => {
                         explorer.status_message =
                             Some(format!("Failed to update default file manager: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_win_e_intercept(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = onyx_windows::set_win_e_intercept(enable);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                match result {
+                    Ok(()) => {
+                        explorer.is_win_e_intercept_enabled = enable;
+                        explorer.status_message = Some(if enable {
+                            "Win+E will now launch Onyx.".to_string()
+                        } else {
+                            "Restored Win+E to Windows File Explorer.".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        explorer.status_message =
+                            Some(format!("Failed to update Win+E intercept: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn restore_windows_explorer_defaults(&mut self, cx: &mut Context<Self>) {
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = onyx_windows::restore_windows_explorer_defaults();
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                match result {
+                    Ok(()) => {
+                        explorer.is_default_file_manager = false;
+                        explorer.is_win_e_intercept_enabled = false;
+                        explorer.status_message = Some(
+                            "Restored Windows File Explorer defaults (folders & Win+E)."
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        explorer.status_message = Some(format!(
+                            "Failed to restore Windows Explorer defaults: {err}"
+                        ));
                     }
                 }
                 cx.notify();
@@ -10084,6 +10247,9 @@ impl Render for OnyxExplorer {
         {
             root = root.child(settings_element);
         }
+        if let Some(undo_history_element) = overlays::render_undo_history_overlay(self, cx) {
+            root = root.child(undo_history_element);
+        }
         if let Some(batch_rename_element) =
             batch_rename_overlay::render_batch_rename_overlay(self, window, cx)
         {
@@ -10784,7 +10950,13 @@ fn empty_recycle_bin_prompt_message(item_count: usize) -> String {
 
 fn operation_message(title: &str, result: OnyxResult<Option<OperationReport>>) -> String {
     match result {
-        Ok(None) => "Nothing to undo.".into(),
+        Ok(None) => {
+            if title == "Redo" {
+                "Nothing to redo.".into()
+            } else {
+                "Nothing to undo.".into()
+            }
+        }
         Ok(Some(report)) if report.failed.is_empty() && report.skipped.is_empty() => {
             if report.succeeded.is_empty() {
                 format!("{title} complete.")
@@ -11148,6 +11320,7 @@ mod tests {
     #[test]
     fn operation_message_formats_outcomes() {
         assert_eq!(operation_message("Undo", Ok(None)), "Nothing to undo.");
+        assert_eq!(operation_message("Redo", Ok(None)), "Nothing to redo.");
         assert_eq!(
             operation_message("Copy", Err(OnyxError::Cancelled)),
             "Copy cancelled."

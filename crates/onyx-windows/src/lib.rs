@@ -34,7 +34,10 @@ pub use clipboard::{get_clipboard_files, set_clipboard_files};
 pub use com::ComGuard;
 pub use console::attach_parent_console;
 pub use context_menu::show_context_menu;
-pub use default_explorer::{is_default_file_manager, set_default_file_manager};
+pub use default_explorer::{
+    is_default_file_manager, is_win_e_intercept_enabled, restore_windows_explorer_defaults,
+    set_default_file_manager, set_win_e_intercept,
+};
 pub use dnd::{
     DragImageSource, DragOutcome, DropEvent, DropTargetGuard, decode_cf_hdrop, encode_cf_hdrop,
     register_file_drop_target, start_external_file_drag,

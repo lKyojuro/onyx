@@ -438,6 +438,23 @@ impl OnyxExplorer {
             return;
         }
 
+        if self.undo_history_open {
+            if key == "escape" || (mods.control && mods.shift && key == "h") {
+                self.close_undo_history(window, cx);
+                cx.stop_propagation();
+            } else if mods.control && !mods.shift && !mods.alt && key == "z" {
+                self.undo(cx);
+                cx.stop_propagation();
+            } else if matches!(
+                (mods.control, mods.alt, mods.shift, key),
+                (true, false, false, "y") | (true, false, true, "z")
+            ) {
+                self.redo(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if mods.control && key == "q" {
             self.quit_app(cx);
             cx.stop_propagation();
@@ -701,6 +718,14 @@ impl OnyxExplorer {
         }
         if mods.control && !mods.shift && !mods.alt && key == "z" {
             self.undo(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(
+            (mods.control, mods.alt, mods.shift, key),
+            (true, false, false, "y") | (true, false, true, "z")
+        ) {
+            self.redo(cx);
             cx.stop_propagation();
             return;
         }

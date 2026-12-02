@@ -32,4 +32,7 @@ pub use types::{
     ConflictDecision, ConflictInfo, ConflictPolicy, ConflictResolution, ConflictResolver,
     OperationKind, OperationProgress, OperationReport, PermanentDeleteRequest,
 };
-pub use undo::{DEFAULT_UNDO_CAPACITY, UndoAction, UndoJournal};
+pub use undo::{
+    DEFAULT_UNDO_CAPACITY, RedoAction, RedoEntry, UndoAction, UndoEntry, UndoHistoryItem,
+    UndoHistorySnapshot, UndoJournal,
+};

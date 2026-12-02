@@ -19,6 +19,15 @@ const MANAGED_SHELL_ROOTS: [&str; 3] = [
     r"Software\Classes\Folder\shell",
 ];
 
+const WIN_E_CLSID_ROOT: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+const WIN_E_COMMAND_SUBKEY: &str = r"shell\opennewwindow\command";
+
+/// Formats the `Win+E` open-new-window command `"<exe>"` for `exe_path`.
+#[must_use]
+pub fn format_win_e_command(exe_path: &Path) -> String {
+    format!("\"{}\"", exe_path.display())
+}
+
 struct RegKeyGuard(HKEY);
 
 impl Drop for RegKeyGuard {
@@ -249,10 +258,64 @@ pub fn is_default_file_manager() -> bool {
 pub fn set_default_file_manager(enable: bool) -> OnyxResult<()> {
     let exe = current_exe_path()?;
     set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe, enable)?;
+    notify_shell_associations_changed();
+    Ok(())
+}
+
+fn is_win_e_intercept_under_root(clsid_root: &str, exe_path: &Path) -> bool {
+    let command_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+    read_hkcu_string(&command_key, None).is_some_and(|cmd| command_matches_exe(&cmd, exe_path))
+}
+
+fn set_win_e_intercept_under_root(
+    clsid_root: &str,
+    exe_path: &Path,
+    enable: bool,
+) -> OnyxResult<()> {
+    if enable {
+        let command_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+        let command = format_win_e_command(exe_path);
+        write_hkcu_string(&command_key, None, &command)?;
+        // Clear `DelegateExecute` so Explorer's default handler does not bypass `command`.
+        write_hkcu_string(&command_key, Some("DelegateExecute"), "")?;
+    } else {
+        delete_hkcu_tree_if_exists(clsid_root)?;
+    }
+    Ok(())
+}
+
+fn notify_shell_associations_changed() {
     // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST` and null pointers notifies Shell of association updates.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
+}
+
+/// Returns `true` if `Win+E` (This PC CLSID `opennewwindow`) currently targets Onyx in `HKCU`.
+#[must_use]
+pub fn is_win_e_intercept_enabled() -> bool {
+    let Ok(exe) = current_exe_path() else {
+        return false;
+    };
+    is_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe)
+}
+
+/// Enables or disables per-user `Win+E` interception via
+/// `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`.
+pub fn set_win_e_intercept(enable: bool) -> OnyxResult<()> {
+    let exe = current_exe_path()?;
+    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe, enable)?;
+    notify_shell_associations_changed();
+    Ok(())
+}
+
+/// One-click rollback restoring Windows File Explorer as default for both folder/drive verbs
+/// and the `Win+E` hotkey override under `HKCU`.
+pub fn restore_windows_explorer_defaults() -> OnyxResult<()> {
+    let exe = current_exe_path().unwrap_or_default();
+    set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe, false)?;
+    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe, false)?;
+    notify_shell_associations_changed();
     Ok(())
 }
 
@@ -318,5 +381,31 @@ mod tests {
         for root in &root_refs {
             assert_eq!(read_hkcu_string(root, None), None);
         }
+    }
+
+    #[test]
+    fn isolated_win_e_intercept_roundtrips_and_rolls_back() {
+        let base = format!(r"Software\Onyx\TestWinEIntercept_{}", std::process::id());
+        let _cleanup = IsolatedRegCleanup(base.clone());
+        let clsid_root = format!(r"{base}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}");
+        let exe = Path::new(r"D:\Onyx\target\release\onyx.exe");
+
+        assert!(!is_win_e_intercept_under_root(&clsid_root, exe));
+
+        set_win_e_intercept_under_root(&clsid_root, exe, true).unwrap();
+        assert!(is_win_e_intercept_under_root(&clsid_root, exe));
+        let cmd_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+        assert_eq!(
+            read_hkcu_string(&cmd_key, None).as_deref(),
+            Some("\"D:\\Onyx\\target\\release\\onyx.exe\"")
+        );
+        assert_eq!(
+            read_hkcu_string(&cmd_key, Some("DelegateExecute")).as_deref(),
+            Some("")
+        );
+
+        set_win_e_intercept_under_root(&clsid_root, exe, false).unwrap();
+        assert!(!is_win_e_intercept_under_root(&clsid_root, exe));
+        assert_eq!(read_hkcu_string(&cmd_key, None), None);
     }
 }

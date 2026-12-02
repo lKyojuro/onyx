@@ -343,6 +343,36 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Files",
     },
     PaletteCommand {
+        id: "undo",
+        title: "Undo Last File Action",
+        shortcut: "Ctrl+Z",
+        category: "Files",
+    },
+    PaletteCommand {
+        id: "redo",
+        title: "Redo Last Undone Action",
+        shortcut: "Ctrl+Y",
+        category: "Files",
+    },
+    PaletteCommand {
+        id: "undo-history",
+        title: "Open Undo & Redo History",
+        shortcut: "Ctrl+Shift+H",
+        category: "Files",
+    },
+    PaletteCommand {
+        id: "toggle-win-e-intercept",
+        title: "Toggle Win+E Explorer Intercept",
+        shortcut: "",
+        category: "System",
+    },
+    PaletteCommand {
+        id: "restore-windows-explorer",
+        title: "Restore Windows Explorer Defaults",
+        shortcut: "",
+        category: "System",
+    },
+    PaletteCommand {
         id: "copy-path",
         title: "Copy Path",
         shortcut: "",

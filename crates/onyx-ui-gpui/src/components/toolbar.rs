@@ -35,6 +35,7 @@ pub fn render_toolbar(
     let selection_is_archive = view.selection_is_archive();
     let can_paste = view.can_paste();
     let can_undo = view.can_undo();
+    let can_redo = view.can_redo();
     let can_restore = view.can_restore_selection();
     let can_empty_recycle_bin = view.can_empty_recycle_bin();
     let viewport_w: f32 = window.viewport_size().width.into();
@@ -288,6 +289,50 @@ pub fn render_toolbar(
                 .aria_label("Undo"),
                 "Undo last action",
                 Some("Ctrl+Z"),
+                theme,
+            ))
+            .child(with_tooltip(
+                fluent_action_button(
+                    ActionButtonProps {
+                        id: "tb-redo".into(),
+                        glyph: Some(OnyxGlyph::Redo),
+                        trailing_glyph: None,
+                        label: None,
+                        active: false,
+                        primary: false,
+                        danger: false,
+                        enabled: can_redo,
+                        compact: true,
+                        min_width: px(28.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| explorer.redo(cx)),
+                )
+                .aria_label("Redo"),
+                "Redo last undone action",
+                Some("Ctrl+Y"),
+                theme,
+            ))
+            .child(with_tooltip(
+                fluent_action_button(
+                    ActionButtonProps {
+                        id: "tb-undo-history".into(),
+                        glyph: None,
+                        trailing_glyph: None,
+                        label: Some("History"),
+                        active: view.undo_history_open,
+                        primary: false,
+                        danger: false,
+                        enabled: can_undo || can_redo,
+                        compact: true,
+                        min_width: px(54.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, window, cx| explorer.open_undo_history(window, cx)),
+                )
+                .aria_label("Undo & Redo History"),
+                "View Undo & Redo history",
+                Some("Ctrl+Shift+H"),
                 theme,
             ))
             .child(vertical_divider(theme, px(16.0)))

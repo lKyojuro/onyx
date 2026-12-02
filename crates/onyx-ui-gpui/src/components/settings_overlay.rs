@@ -641,6 +641,35 @@ pub fn render_settings_overlay(
         view.is_default_file_manager,
         OnyxExplorer::set_default_file_manager,
     );
+    let win_e_intercept_controls = boolean_controls(
+        "settings-win-e-intercept",
+        "Intercept Win+E",
+        view.is_win_e_intercept_enabled,
+        OnyxExplorer::set_win_e_intercept,
+    );
+    let rollback_focus = ring.slot();
+    let rollback_controls = vec![
+        fluent_action_button(
+            ActionButtonProps {
+                id: "settings-explorer-rollback".into(),
+                glyph: Some(OnyxGlyph::Undo),
+                trailing_glyph: None,
+                label: Some("Restore Windows Explorer defaults"),
+                active: false,
+                primary: false,
+                danger: view.is_default_file_manager || view.is_win_e_intercept_enabled,
+                enabled: view.is_default_file_manager || view.is_win_e_intercept_enabled,
+                compact: true,
+                min_width: px(190.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.restore_windows_explorer_defaults(cx)),
+        )
+        .aria_label("Restore Windows Explorer defaults")
+        .track_focus(&rollback_focus)
+        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+        .into_any_element(),
+    ];
     let keep_background_controls = boolean_controls(
         "settings-keep-background",
         "Keep running in background",
@@ -928,6 +957,18 @@ pub fn render_settings_overlay(
             "Open folders and drives in Onyx by default (reversible per-user).",
             theme,
             default_explorer_controls,
+        ))
+        .child(settings_row(
+            "Intercept Win+E",
+            "Launch Onyx instead of File Explorer on Win+E (reversible per-user HKCU CLSID).",
+            theme,
+            win_e_intercept_controls,
+        ))
+        .child(settings_row(
+            "Windows Explorer rollback",
+            "1-click restore removing all per-user default manager and Win+E overrides.",
+            theme,
+            rollback_controls,
         ))
         .child(settings_row(
             "Keep running in background",

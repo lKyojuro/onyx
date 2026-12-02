@@ -2357,6 +2357,7 @@ fn create_archive_blocking(
         undo_action: Some(UndoAction::RecycleCreatedCopies(vec![
             dest_zip.to_path_buf(),
         ])),
+        redo_action: None,
     };
 
     send_progress(

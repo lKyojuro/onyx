@@ -11,7 +11,8 @@ use crate::types::{
     ConflictInfo, ConflictPolicy, ConflictResolution, ConflictResolver, OperationKind,
     OperationProgress, OperationReport, PermanentDeleteRequest,
 };
-use crate::undo::{UndoAction, UndoJournal};
+use crate::undo::{RedoAction, RedoEntry, UndoAction, UndoEntry, UndoHistorySnapshot, UndoJournal};
+use chrono::Utc;
 use onyx_core::{OnyxError, OnyxResult};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -78,14 +79,29 @@ impl FileOperationsEngine {
         self.undo_journal.lock().await.can_undo()
     }
 
+    /// Returns `true` if there is at least one action in the redo stack.
+    pub async fn can_redo(&self) -> bool {
+        self.undo_journal.lock().await.can_redo()
+    }
+
     /// Returns the number of undo entries currently recorded.
     pub async fn undo_len(&self) -> usize {
         self.undo_journal.lock().await.len()
     }
 
-    async fn record_undo(&self, action: Option<UndoAction>) {
+    /// Returns the number of redo entries currently recorded.
+    pub async fn redo_len(&self) -> usize {
+        self.undo_journal.lock().await.redo_len()
+    }
+
+    /// Returns a UI-ready snapshot of both undo and redo stacks (newest first).
+    pub async fn undo_history_snapshot(&self) -> UndoHistorySnapshot {
+        self.undo_journal.lock().await.snapshot()
+    }
+
+    async fn record_undo(&self, action: Option<UndoAction>, redo: Option<RedoAction>) {
         if let Some(act) = action {
-            self.undo_journal.lock().await.push(act);
+            self.undo_journal.lock().await.push_entry(act, redo, None);
         }
     }
 
@@ -161,7 +177,8 @@ impl FileOperationsEngine {
             message: format!("Copy task join failed: {err}"),
         })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -236,7 +253,8 @@ impl FileOperationsEngine {
             message: format!("Move task join failed: {err}"),
         })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -258,7 +276,8 @@ impl FileOperationsEngine {
                     message: format!("Rename task join failed: {err}"),
                 })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -272,7 +291,8 @@ impl FileOperationsEngine {
             message: format!("Batch rename task join failed: {err}"),
         })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -288,7 +308,8 @@ impl FileOperationsEngine {
                 message: format!("Create directory task join failed: {err}"),
             })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -331,7 +352,8 @@ impl FileOperationsEngine {
             message: format!("Duplicate task join failed: {err}"),
         })??;
 
-        self.record_undo(report.undo_action.clone()).await;
+        self.record_undo(report.undo_action.clone(), report.redo_action.clone())
+            .await;
         Ok(report)
     }
 
@@ -382,23 +404,49 @@ impl FileOperationsEngine {
         })?
     }
 
-    /// Pops and executes the most recent action from the undo journal.
+    /// Pops and executes the most recent action from the undo journal, pushing a redo entry if applicable.
     ///
     /// Returns `Ok(None)` when there is nothing to undo.
     pub async fn undo_last(&self) -> OnyxResult<Option<OperationReport>> {
-        let action = self.undo_journal.lock().await.pop();
-        let Some(action) = action else {
+        let entry = self.undo_journal.lock().await.pop_undo_entry();
+        let Some(entry) = entry else {
             return Ok(None);
         };
 
         let recycler = Arc::clone(&self.recycler);
-        let report =
-            tokio::task::spawn_blocking(move || execute_undo_blocking(action, recycler.as_ref()))
+        let (report, redo_entry) =
+            tokio::task::spawn_blocking(move || execute_undo_blocking(entry, recycler.as_ref()))
                 .await
                 .map_err(|err| OnyxError::OperationFailed {
                     message: format!("Undo task join failed: {err}"),
                 })??;
 
+        if let Some(redo) = redo_entry {
+            self.undo_journal.lock().await.push_redo(redo);
+        }
+        Ok(Some(report))
+    }
+
+    /// Pops and executes the most recent action from the redo stack, pushing an undo entry if applicable.
+    ///
+    /// Returns `Ok(None)` when there is nothing to redo.
+    pub async fn redo_last(&self) -> OnyxResult<Option<OperationReport>> {
+        let entry = self.undo_journal.lock().await.pop_redo_entry();
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+
+        let op_id = self.alloc_op_id();
+        let (report, undo_entry) =
+            tokio::task::spawn_blocking(move || execute_redo_blocking(op_id, entry))
+                .await
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Redo task join failed: {err}"),
+                })??;
+
+        if let Some(undo) = undo_entry {
+            self.undo_journal.lock().await.push_undo_from_redo(undo);
+        }
         Ok(Some(report))
     }
 }
@@ -610,6 +658,9 @@ fn copy_items_blocking(
     result?;
     if !report.succeeded.is_empty() {
         report.undo_action = Some(UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
+        if !batch.created_pairs.is_empty() {
+            report.redo_action = Some(RedoAction::CopyFiles(batch.created_pairs));
+        }
     }
     Ok(report)
 }
@@ -627,6 +678,7 @@ struct CopyBatch<'a> {
     names: HashSet<String>,
     files: Vec<PlannedFile>,
     items: Vec<(&'a Path, OnyxResult<Option<PathBuf>>)>,
+    created_pairs: Vec<(PathBuf, PathBuf)>,
 }
 
 impl CopyBatch<'_> {
@@ -643,7 +695,11 @@ impl CopyBatch<'_> {
         let failures = execute_copy_plan(&self.files, self.items.len(), workers, cancel, progress)?;
         for ((source, planned), failure) in self.items.drain(..).zip(failures) {
             match planned.and_then(|target| failure.map_or(Ok(target), Err)) {
-                Ok(Some(target)) => report.succeeded.push(target),
+                Ok(Some(target)) => {
+                    self.created_pairs
+                        .push((source.to_path_buf(), target.clone()));
+                    report.succeeded.push(target);
+                }
                 Ok(None) => report.skipped.push(source.to_path_buf()),
                 Err(err) => report.failed.push((source.to_path_buf(), err.to_string())),
             }
@@ -1438,13 +1494,79 @@ fn permanent_delete_blocking(
     Ok(report)
 }
 
-fn execute_undo_blocking(
-    action: UndoAction,
-    recycler: &dyn Recycler,
-) -> OnyxResult<OperationReport> {
-    let mut report = OperationReport::default();
+fn apply_or_reverse_moves_blocking(
+    moves: Vec<(PathBuf, PathBuf)>,
+    report: &mut OperationReport,
+) -> OnyxResult<Vec<(PathBuf, PathBuf)>> {
+    let source_set: HashSet<String> = moves
+        .iter()
+        .map(|(from, _)| {
+            from.to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let has_overlap = moves.iter().any(|(_, to)| {
+        source_set.contains(&to.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+    });
+    let same_parent = moves.iter().all(|(from, to)| from.parent() == to.parent());
 
-    match action {
+    if has_overlap && same_parent {
+        let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(moves.len());
+        for (from, to) in moves.into_iter().rev() {
+            if let Some(name) = to.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                pairs.push((from, name));
+            }
+        }
+        let batch_report = crate::batch_rename::apply_batch_rename_blocking(&pairs)?;
+        report.succeeded.extend(batch_report.succeeded);
+        report.failed.extend(batch_report.failed);
+        let reverse = match batch_report.undo_action {
+            Some(UndoAction::ReverseMoves(rev)) => rev,
+            _ => Vec::new(),
+        };
+        return Ok(reverse);
+    }
+
+    let mut reverse = Vec::with_capacity(moves.len());
+    for (from, to) in moves.into_iter().rev() {
+        if !path_exists_any(&from) {
+            report
+                .failed
+                .push((from.clone(), OnyxError::NotFound { path: from }.to_string()));
+            continue;
+        }
+        let target = if path_exists_any(&to) && !is_same_normalized_path(&from, &to) {
+            match generate_auto_rename_path(&to) {
+                Ok(p) => p,
+                Err(err) => {
+                    report.failed.push((from, err.to_string()));
+                    continue;
+                }
+            }
+        } else {
+            to
+        };
+        match fs::rename(&from, &target) {
+            Ok(()) => {
+                reverse.push((target.clone(), from));
+                report.succeeded.push(target);
+            }
+            Err(err) => report.failed.push((from, err.to_string())),
+        }
+    }
+    reverse.reverse();
+    Ok(reverse)
+}
+
+fn execute_undo_blocking(
+    entry: UndoEntry,
+    recycler: &dyn Recycler,
+) -> OnyxResult<(OperationReport, Option<RedoEntry>)> {
+    let mut report = OperationReport::default();
+    let label = entry.label;
+
+    let redo_action = match entry.action {
         UndoAction::ReverseRename { from, to } => {
             if !path_exists_any(&from) {
                 return Err(OnyxError::NotFound { path: from });
@@ -1455,7 +1577,11 @@ fn execute_undo_blocking(
                 to
             };
             fs::rename(&from, &target)?;
-            report.succeeded.push(target);
+            report.succeeded.push(target.clone());
+            Some(RedoAction::ApplyRename {
+                from: target,
+                to: from,
+            })
         }
         UndoAction::RemoveCreatedDir(dir) => {
             if !path_exists_any(&dir) {
@@ -1464,63 +1590,12 @@ fn execute_undo_blocking(
             // Intentionally uses `remove_dir` (not `remove_dir_all`) so undo never destroys
             // files added by the user after the directory was created.
             fs::remove_dir(&dir)?;
-            report.succeeded.push(dir);
+            report.succeeded.push(dir.clone());
+            Some(RedoAction::RecreateDir(dir))
         }
         UndoAction::ReverseMoves(moves) => {
-            let source_set: HashSet<String> = moves
-                .iter()
-                .map(|(from, _)| {
-                    from.to_string_lossy()
-                        .replace('/', "\\")
-                        .to_ascii_lowercase()
-                })
-                .collect();
-            let has_overlap = moves.iter().any(|(_, to)| {
-                source_set.contains(&to.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
-            });
-            let same_parent = moves.iter().all(|(from, to)| from.parent() == to.parent());
-
-            if has_overlap && same_parent {
-                let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(moves.len());
-                for (from, to) in moves.into_iter().rev() {
-                    if let Some(name) = to.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        pairs.push((from, name));
-                    }
-                }
-                match crate::batch_rename::apply_batch_rename_blocking(&pairs) {
-                    Ok(batch_report) => {
-                        report.succeeded.extend(batch_report.succeeded);
-                        report.failed.extend(batch_report.failed);
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                }
-            } else {
-                for (from, to) in moves.into_iter().rev() {
-                    if !path_exists_any(&from) {
-                        report
-                            .failed
-                            .push((from.clone(), OnyxError::NotFound { path: from }.to_string()));
-                        continue;
-                    }
-                    let target = if path_exists_any(&to) && !is_same_normalized_path(&from, &to) {
-                        match generate_auto_rename_path(&to) {
-                            Ok(p) => p,
-                            Err(err) => {
-                                report.failed.push((from, err.to_string()));
-                                continue;
-                            }
-                        }
-                    } else {
-                        to
-                    };
-                    match fs::rename(&from, &target) {
-                        Ok(()) => report.succeeded.push(target),
-                        Err(err) => report.failed.push((from, err.to_string())),
-                    }
-                }
-            }
+            let redo_moves = apply_or_reverse_moves_blocking(moves, &mut report)?;
+            (!redo_moves.is_empty()).then_some(RedoAction::ApplyMoves(redo_moves))
         }
         UndoAction::RecycleCreatedCopies(paths) => {
             for path in paths {
@@ -1533,10 +1608,149 @@ fn execute_undo_blocking(
                     Err(err) => report.failed.push((path, err.to_string())),
                 }
             }
+            entry.redo
         }
-    }
+    };
 
-    Ok(report)
+    let redo_entry = redo_action.map(|action| RedoEntry {
+        label,
+        action,
+        timestamp_utc: Utc::now(),
+    });
+    Ok((report, redo_entry))
+}
+
+fn execute_redo_blocking(
+    op_id: u64,
+    entry: RedoEntry,
+) -> OnyxResult<(OperationReport, Option<UndoEntry>)> {
+    let mut report = OperationReport::default();
+    let label = entry.label;
+
+    let (undo_action, next_redo) = match entry.action {
+        RedoAction::ApplyRename { from, to } => {
+            if !path_exists_any(&from) {
+                return Err(OnyxError::NotFound { path: from });
+            }
+            let target = if path_exists_any(&to) && !is_same_normalized_path(&from, &to) {
+                generate_auto_rename_path(&to)?
+            } else {
+                to
+            };
+            fs::rename(&from, &target)?;
+            report.succeeded.push(target.clone());
+            (
+                Some(UndoAction::ReverseRename {
+                    from: target,
+                    to: from,
+                }),
+                None,
+            )
+        }
+        RedoAction::RecreateDir(dir) => {
+            if path_exists_any(&dir) {
+                return Err(OnyxError::AlreadyExists { path: dir });
+            }
+            fs::create_dir(&dir)?;
+            report.succeeded.push(dir.clone());
+            (Some(UndoAction::RemoveCreatedDir(dir)), None)
+        }
+        RedoAction::ApplyMoves(moves) => {
+            let reverse_moves = apply_or_reverse_moves_blocking(moves, &mut report)?;
+            let undo =
+                (!reverse_moves.is_empty()).then_some(UndoAction::ReverseMoves(reverse_moves));
+            (undo, None)
+        }
+        RedoAction::CopyFiles(pairs) => {
+            let cancel = CancellationToken::new();
+            let mut planned_files = Vec::new();
+            let mut planned_items: Vec<(PathBuf, OnyxResult<Option<PathBuf>>)> = Vec::new();
+            let mut total_bytes = 0u64;
+
+            for (src, desired_dst) in pairs {
+                if !path_exists_any(&src) {
+                    report.skipped.push(src);
+                    continue;
+                }
+                let target = if path_exists_any(&desired_dst) {
+                    generate_auto_rename_path(&desired_dst)?
+                } else {
+                    desired_dst
+                };
+                if let Some(parent) = target.parent()
+                    && !parent.is_dir()
+                {
+                    return Err(OnyxError::NotFound {
+                        path: parent.to_path_buf(),
+                    });
+                }
+                total_bytes =
+                    total_bytes.saturating_add(measure_total_bytes(std::slice::from_ref(&src)));
+                let top_idx = planned_items.len();
+                let planned = fs::symlink_metadata(&src)
+                    .map_err(OnyxError::from)
+                    .and_then(|meta| {
+                        let mut plan = CopyPlan {
+                            files: &mut planned_files,
+                            top_idx,
+                            cancel: &cancel,
+                            require_complete: false,
+                            visited: HashSet::new(),
+                        };
+                        plan.entry(&src, &target, &meta)
+                            .map(|outcome| (outcome == CopyOutcome::Copied).then_some(target))
+                    });
+                planned_items.push((src, planned));
+            }
+
+            let transfer = TransferProgress::new(
+                op_id,
+                OperationKind::Copy,
+                planned_items.len(),
+                total_bytes,
+                None,
+            );
+            let failures = execute_copy_plan(
+                &planned_files,
+                planned_items.len(),
+                onyx_windows::recommended_transfer_workers(
+                    planned_items
+                        .first()
+                        .map_or_else(|| Path::new("."), |(s, _)| s.as_path()),
+                    planned_items
+                        .first()
+                        .and_then(|(_, res)| res.as_ref().ok().and_then(|opt| opt.as_deref()))
+                        .unwrap_or_else(|| Path::new(".")),
+                ),
+                &cancel,
+                &transfer,
+            )?;
+
+            let mut created_pairs = Vec::new();
+            for ((src, planned), failure) in planned_items.into_iter().zip(failures) {
+                match planned.and_then(|target| failure.map_or(Ok(target), Err)) {
+                    Ok(Some(target)) => {
+                        created_pairs.push((src, target.clone()));
+                        report.succeeded.push(target);
+                    }
+                    Ok(None) => report.skipped.push(src),
+                    Err(err) => report.failed.push((src, err.to_string())),
+                }
+            }
+            let undo = (!report.succeeded.is_empty())
+                .then(|| UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
+            let redo = (!created_pairs.is_empty()).then_some(RedoAction::CopyFiles(created_pairs));
+            (undo, redo)
+        }
+    };
+
+    let undo_entry = undo_action.map(|action| UndoEntry {
+        label,
+        action,
+        redo: next_redo,
+        timestamp_utc: Utc::now(),
+    });
+    Ok((report, undo_entry))
 }
 
 #[cfg(test)]
@@ -2528,5 +2742,125 @@ mod tests {
             .unwrap();
         assert_eq!(move_rep.skipped, vec![file.clone()]);
         assert_eq!(fs::read(&file).unwrap(), b"precious-data");
+    }
+
+    #[tokio::test]
+    async fn full_redo_and_multi_step_history_cover_dir_rename_swap_move_copy_and_duplicate() {
+        let work = TempDir::new().unwrap();
+        let trash = TempDir::new().unwrap();
+        let (engine, recycler) = test_engine(&trash);
+
+        // 1. Create folder -> Undo -> Redo -> Undo -> Redo
+        let alpha = work.path().join("Alpha");
+        engine.create_dir(work.path(), "Alpha").await.unwrap();
+        engine.create_dir(work.path(), "Beta").await.unwrap();
+        let beta = work.path().join("Beta");
+
+        engine.undo_last().await.unwrap().unwrap();
+        assert!(!beta.exists());
+        assert!(engine.can_redo().await);
+        assert_eq!(engine.redo_len().await, 1);
+
+        engine.redo_last().await.unwrap().unwrap();
+        assert!(beta.is_dir());
+        assert!(!engine.can_redo().await);
+
+        // 2. Copy file -> Undo -> Redo -> Redo check
+        let src = alpha.join("note.txt");
+        fs::write(&src, b"rustyfiles redo payload").unwrap();
+        engine
+            .copy_items(
+                std::slice::from_ref(&src),
+                &beta,
+                ConflictPolicy::Fail,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let copied = beta.join("note.txt");
+        assert!(copied.exists());
+
+        engine.undo_last().await.unwrap().unwrap();
+        assert!(!copied.exists());
+        assert!(recycler.recycled_paths().contains(&copied));
+        assert!(engine.can_redo().await);
+
+        engine.redo_last().await.unwrap().unwrap();
+        assert!(copied.exists());
+        assert_eq!(fs::read(&copied).unwrap(), b"rustyfiles redo payload");
+
+        // 3. Duplicate -> Undo -> Redo
+        engine
+            .duplicate_item(&src, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let dup = alpha.join("note (2).txt");
+        assert!(dup.exists());
+        engine.undo_last().await.unwrap().unwrap();
+        assert!(!dup.exists());
+        engine.redo_last().await.unwrap().unwrap();
+        assert!(dup.exists());
+
+        // 4. Rename -> Undo -> Redo
+        let renamed = alpha.join("renamed.txt");
+        engine
+            .rename_item(&dup, "renamed.txt", ConflictPolicy::Fail)
+            .await
+            .unwrap();
+        assert!(renamed.exists());
+        engine.undo_last().await.unwrap().unwrap();
+        assert!(dup.exists());
+        assert!(!renamed.exists());
+        engine.redo_last().await.unwrap().unwrap();
+        assert!(renamed.exists());
+
+        // 5. Batch rename cyclic swap (a <-> b) -> Undo -> Redo
+        let swap_a = work.path().join("swap_a.txt");
+        let swap_b = work.path().join("swap_b.txt");
+        fs::write(&swap_a, b"AAA").unwrap();
+        fs::write(&swap_b, b"BBB").unwrap();
+        engine
+            .batch_rename(vec![
+                (swap_a.clone(), "swap_b.txt".to_string()),
+                (swap_b.clone(), "swap_a.txt".to_string()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&swap_a).unwrap(), b"BBB");
+        assert_eq!(fs::read(&swap_b).unwrap(), b"AAA");
+
+        engine.undo_last().await.unwrap().unwrap();
+        assert_eq!(fs::read(&swap_a).unwrap(), b"AAA");
+        assert_eq!(fs::read(&swap_b).unwrap(), b"BBB");
+
+        engine.redo_last().await.unwrap().unwrap();
+        assert_eq!(fs::read(&swap_a).unwrap(), b"BBB");
+        assert_eq!(fs::read(&swap_b).unwrap(), b"AAA");
+
+        // 6. Move -> multi-step undo/redo snapshot check -> fresh op clears redo
+        engine
+            .move_items(
+                std::slice::from_ref(&renamed),
+                &beta,
+                ConflictPolicy::Fail,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let moved = beta.join("renamed.txt");
+        assert!(moved.exists());
+
+        engine.undo_last().await.unwrap().unwrap();
+        engine.undo_last().await.unwrap().unwrap();
+        let snap = engine.undo_history_snapshot().await;
+        assert_eq!(snap.redo_items.len(), 2);
+        assert!(snap.undo_items.len() >= 4);
+
+        // Fresh action clears redo stack completely.
+        engine.create_dir(work.path(), "Gamma").await.unwrap();
+        assert!(!engine.can_redo().await);
+        assert_eq!(engine.redo_len().await, 0);
     }
 }

@@ -1138,6 +1138,295 @@ pub fn render_operation_progress_toast(
     )
 }
 
+/// Modal showing multi-step Undo & Redo stacks with 1-click Undo Top and Redo Top actions.
+pub fn render_undo_history_overlay(
+    view: &OnyxExplorer,
+    cx: &mut Context<OnyxExplorer>,
+) -> Option<impl IntoElement> {
+    if !view.undo_history_open {
+        return None;
+    }
+
+    let theme = view.theme;
+    let modal_bg = theme.bg_elevated();
+    let ring = &view.modals.undo_history;
+    ring.begin();
+    let close_focus = ring.slot();
+    let undo_focus = ring.slot();
+    let redo_focus = ring.slot();
+
+    let undo_count = view.undo_history.undo_items.len();
+    let redo_count = view.undo_history.redo_items.len();
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .w_full()
+        .px(px(18.0))
+        .py(px(14.0))
+        .border_b_1()
+        .border_color(theme.border_subtle())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(render_glyph(
+                    OnyxGlyph::Undo,
+                    px(16.0),
+                    theme.accent_bright(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(FONT_LG)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary())
+                                .child("Undo & Redo History"),
+                        )
+                        .child(
+                            div()
+                                .text_size(FONT_XS)
+                                .text_color(theme.text_muted())
+                                .child(format!(
+                                    "{undo_count} undoable · {redo_count} redoable (Ctrl+Z / Ctrl+Y)"
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            fluent_action_button(
+                ActionButtonProps {
+                    id: "undo-history-close".into(),
+                    glyph: Some(OnyxGlyph::Close),
+                    trailing_glyph: None,
+                    label: None,
+                    active: false,
+                    primary: false,
+                    danger: false,
+                    enabled: true,
+                    compact: true,
+                    min_width: px(28.0),
+                },
+                theme,
+                cx.listener(|explorer, _, window, cx| explorer.close_undo_history(window, cx)),
+            )
+            .aria_label("Close Undo & Redo History")
+            .track_focus(&close_focus)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style)),
+        );
+
+    let action_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .px(px(18.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(theme.border_subtle())
+        .child(
+            fluent_action_button(
+                ActionButtonProps {
+                    id: "undo-history-undo-top".into(),
+                    glyph: Some(OnyxGlyph::Undo),
+                    trailing_glyph: None,
+                    label: Some("Undo Top (Ctrl+Z)"),
+                    active: false,
+                    primary: view.can_undo,
+                    danger: false,
+                    enabled: view.can_undo,
+                    compact: true,
+                    min_width: px(140.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| explorer.undo(cx)),
+            )
+            .track_focus(&undo_focus)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style)),
+        )
+        .child(
+            fluent_action_button(
+                ActionButtonProps {
+                    id: "undo-history-redo-top".into(),
+                    glyph: Some(OnyxGlyph::Redo),
+                    trailing_glyph: None,
+                    label: Some("Redo Top (Ctrl+Y)"),
+                    active: false,
+                    primary: view.can_redo,
+                    danger: false,
+                    enabled: view.can_redo,
+                    compact: true,
+                    min_width: px(140.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| explorer.redo(cx)),
+            )
+            .track_focus(&redo_focus)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style)),
+        );
+
+    let render_stack =
+        |title: &str, items: &[onyx_operations::UndoHistoryItem], empty_text: &str| {
+            let mut section = div().flex().flex_col().gap(px(6.0)).w_full().child(
+                div()
+                    .text_size(FONT_XS)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted())
+                    .child(title.to_string()),
+            );
+
+            if items.is_empty() {
+                section = section.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(RADIUS_SM)
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .bg(theme.bg_surface())
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(empty_text.to_string()),
+                );
+            } else {
+                for (idx, item) in items.iter().take(12).enumerate() {
+                    let ts = item.timestamp_utc.format("%H:%M:%S UTC").to_string();
+                    let is_next = idx == 0;
+                    section = section.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(RADIUS_SM)
+                            .border_1()
+                            .border_color(if is_next {
+                                theme.accent_effective()
+                            } else {
+                                theme.border_subtle()
+                            })
+                            .bg(if is_next {
+                                theme.accent_subtle()
+                            } else {
+                                theme.bg_surface()
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_size(FONT_XS)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_next {
+                                                theme.accent_bright()
+                                            } else {
+                                                theme.text_muted()
+                                            })
+                                            .child(format!("#{}", idx + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(FONT_SM)
+                                            .text_color(theme.text_primary())
+                                            .child(item.label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(FONT_XS)
+                                    .text_color(theme.text_muted())
+                                    .child(ts),
+                            ),
+                    );
+                }
+            }
+            section
+        };
+
+    let body = div()
+        .id("undo-history-body")
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .w_full()
+        .max_h(px(380.0))
+        .overflow_y_scroll()
+        .p(px(18.0))
+        .child(render_stack(
+            "UNDO STACK (NEWEST FIRST)",
+            &view.undo_history.undo_items,
+            "No undoable operations recorded in this session.",
+        ))
+        .child(render_stack(
+            "REDO STACK (NEXT TO REDO FIRST)",
+            &view.undo_history.redo_items,
+            "No undone actions ready to redo.",
+        ));
+
+    Some(
+        deferred(
+            div()
+                .id("undo-history-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.bg_backdrop())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|explorer, _, window, cx| explorer.close_undo_history(window, cx)),
+                )
+                .child(
+                    div()
+                        .id("undo-history-card")
+                        .role(Role::Dialog)
+                        .aria_label("Undo & Redo History")
+                        .flex()
+                        .flex_col()
+                        .w(px(520.0))
+                        .max_w(px(620.0))
+                        .rounded(RADIUS_LG)
+                        .border_1()
+                        .border_color(theme.border_strong())
+                        .bg(modal_bg)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(header)
+                        .child(action_bar)
+                        .child(body),
+                ),
+        )
+        .with_priority(35),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,6 +14,8 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("terminal", "ctrl+`"),
     ("refresh", "f5"),
     ("dual", "ctrl+shift+d"),
+    ("redo", "ctrl+y"),
+    ("undo-history", "ctrl+shift+h"),
     ("go-home", "g h"),
     ("go-downloads", "g d"),
     ("go-desktop", "g k"),

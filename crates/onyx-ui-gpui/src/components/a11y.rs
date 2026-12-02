@@ -19,7 +19,7 @@ const CONFLICT_SLOTS: usize = 5;
 const PALETTE_SLOTS: usize = 1;
 /// Focus slots reserved for the settings overlay: two header controls plus one
 /// slot per selectable chip and one per excluded folder.
-const SETTINGS_SLOTS: usize = 64;
+const SETTINGS_SLOTS: usize = 96;
 /// Focus slots reserved for the context menu (the menu card itself).
 const MENU_SLOTS: usize = 1;
 /// Focus slots reserved for the archive browser: close, entry list, both actions.
@@ -29,6 +29,9 @@ const QUICK_LOOK_SLOTS: usize = 2;
 /// Focus slots reserved for Connect Network Share modal:
 /// drive letter selector, persistent checkbox, Cancel, Connect.
 const NETWORK_CONNECT_SLOTS: usize = 5;
+/// Focus slots reserved for the Undo & Redo History modal:
+/// close button, Undo Top, Redo Top.
+const UNDO_HISTORY_SLOTS: usize = 3;
 
 /// One focusable stop inside a modal surface.
 ///
@@ -131,6 +134,7 @@ pub(crate) struct Modals {
     pub(crate) archive: FocusRing,
     pub(crate) quick_look: FocusRing,
     pub(crate) network_connect: FocusRing,
+    pub(crate) undo_history: FocusRing,
 }
 
 impl Modals {
@@ -144,6 +148,7 @@ impl Modals {
             archive: FocusRing::new(ARCHIVE_SLOTS, cx),
             quick_look: FocusRing::new(QUICK_LOOK_SLOTS, cx),
             network_connect: FocusRing::new(NETWORK_CONNECT_SLOTS, cx),
+            undo_history: FocusRing::new(UNDO_HISTORY_SLOTS, cx),
         }
     }
 }
@@ -160,6 +165,7 @@ impl Modals {
             ModalSurface::Settings => &self.settings,
             ModalSurface::QuickLook => &self.quick_look,
             ModalSurface::NetworkConnect => &self.network_connect,
+            ModalSurface::UndoHistory => &self.undo_history,
         }
     }
 
@@ -173,6 +179,7 @@ impl Modals {
             ModalSurface::Settings => &mut self.settings,
             ModalSurface::QuickLook => &mut self.quick_look,
             ModalSurface::NetworkConnect => &mut self.network_connect,
+            ModalSurface::UndoHistory => &mut self.undo_history,
         }
     }
 }
@@ -188,6 +195,7 @@ pub(crate) enum ModalSurface {
     Settings,
     QuickLook,
     NetworkConnect,
+    UndoHistory,
 }
 
 /// Focus ring styling for keyboard-driven stops inside a modal.

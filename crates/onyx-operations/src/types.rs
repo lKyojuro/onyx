@@ -1,6 +1,6 @@
 //! Public value types for file operations, conflict policies, progress reporting, and results.
 
-use crate::undo::UndoAction;
+use crate::undo::{RedoAction, UndoAction};
 use std::path::PathBuf;
 
 /// Strategy applied when a destination path already exists.
@@ -159,4 +159,5 @@ pub struct OperationReport {
     pub failed: Vec<(PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
     pub undo_action: Option<UndoAction>,
+    pub redo_action: Option<RedoAction>,
 }
