@@ -17,7 +17,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
     linear_gradient, px, rgb,
 };
-use onyx_config::{FolderSizeMode, UiDensity};
+use onyx_config::{FolderSizeMode, SplitOrientation, UiDensity};
 use onyx_core::{GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
@@ -784,6 +784,128 @@ pub fn render_settings_overlay(
             theme,
             dual_controls,
         ))
+        .child(settings_row(
+            "Split orientation",
+            "Arrange dual panes side-by-side (Vertical) or top/bottom (Horizontal).",
+            theme,
+            vec![
+                fluent_chip(
+                    "settings-split-vertical".into(),
+                    "Vertical",
+                    view.split_orientation == SplitOrientation::Vertical,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.set_split_orientation(SplitOrientation::Vertical, cx);
+                    }))),
+                )
+                .into_any_element(),
+                fluent_chip(
+                    "settings-split-horizontal".into(),
+                    "Horizontal",
+                    view.split_orientation == SplitOrientation::Horizontal,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.set_split_orientation(SplitOrientation::Horizontal, cx);
+                    }))),
+                )
+                .into_any_element(),
+            ],
+        ))
+        .child({
+            let mut preset_controls: Vec<AnyElement> = vec![
+                fluent_chip(
+                    "settings-preset-focus".into(),
+                    "Focus",
+                    !view.dual_pane && !view.preview_visible,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.apply_builtin_layout_preset("focus", cx);
+                    }))),
+                )
+                .into_any_element(),
+                fluent_chip(
+                    "settings-preset-dual-v".into(),
+                    "Dual V",
+                    view.dual_pane && view.split_orientation == SplitOrientation::Vertical,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.apply_builtin_layout_preset("dual-vertical", cx);
+                    }))),
+                )
+                .into_any_element(),
+                fluent_chip(
+                    "settings-preset-dual-h".into(),
+                    "Dual H",
+                    view.dual_pane && view.split_orientation == SplitOrientation::Horizontal,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.apply_builtin_layout_preset("dual-horizontal", cx);
+                    }))),
+                )
+                .into_any_element(),
+                fluent_chip(
+                    "settings-preset-inspector".into(),
+                    "Inspector",
+                    !view.dual_pane && view.preview_visible && view.sidebar_visible,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.apply_builtin_layout_preset("inspector", cx);
+                    }))),
+                )
+                .into_any_element(),
+                fluent_chip(
+                    "settings-preset-save".into(),
+                    "+ Save Current",
+                    false,
+                    true,
+                    theme,
+                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                        explorer.save_current_layout_preset(cx);
+                    }))),
+                )
+                .into_any_element(),
+            ];
+            for (idx, preset) in view.config.workspace_presets.iter().enumerate() {
+                preset_controls.push(
+                    fluent_chip(
+                        format!("settings-saved-preset-{idx}").into(),
+                        &preset.name,
+                        false,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                            explorer.apply_saved_layout_preset(idx, cx);
+                        }))),
+                    )
+                    .into_any_element(),
+                );
+                preset_controls.push(
+                    fluent_chip(
+                        format!("settings-del-preset-{idx}").into(),
+                        "×",
+                        false,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                            explorer.delete_saved_layout_preset(idx, cx);
+                        }))),
+                    )
+                    .into_any_element(),
+                );
+            }
+            settings_row(
+                "Workspace layouts",
+                "Switch panel layouts or save the active arrangement.",
+                theme,
+                preset_controls,
+            )
+        })
         .child(settings_row(
             "Folder sizes",
             "Auto scans folders automatically; On Demand uses cache until requested.",

@@ -549,12 +549,36 @@ excluded_index_dirs = ['C:\Windows']
         let custom_cfg = AppConfig {
             ui_density: crate::model::UiDensity::Compact,
             custom_theme: Some("nord-night".to_string()),
+            workspace_presets: vec![crate::model::WorkspacePreset {
+                name: "Review".to_string(),
+                dual_pane: true,
+                split_orientation: crate::model::SplitOrientation::Horizontal,
+                split_ratio: 0.45,
+                sidebar_visible: false,
+                preview_visible: true,
+                preview_side: crate::model::PreviewSide::Left,
+            }],
             ..cfg
         };
         store.save_config(&custom_cfg).unwrap();
         let custom_loaded = store.load_config();
         assert_eq!(custom_loaded.ui_density, crate::model::UiDensity::Compact);
         assert_eq!(custom_loaded.custom_theme.as_deref(), Some("nord-night"));
+        assert_eq!(custom_loaded.workspace_presets.len(), 1);
+        assert_eq!(
+            custom_loaded.workspace_presets[0].split_orientation,
+            crate::model::SplitOrientation::Horizontal
+        );
+
+        let sess = SessionState {
+            split_orientation: crate::model::SplitOrientation::Horizontal,
+            ..SessionState::default()
+        };
+        store.save_session(&sess).unwrap();
+        assert_eq!(
+            store.load_session().split_orientation,
+            crate::model::SplitOrientation::Horizontal
+        );
 
         // Legacy removed theme names in existing config files fall back gracefully to Dark.
         let legacy_path = dir.path().join("config.toml");

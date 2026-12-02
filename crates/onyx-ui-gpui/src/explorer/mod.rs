@@ -57,9 +57,9 @@ use onyx_cache::{
 };
 use onyx_config::{
     AppConfig, ColumnConfig, ConfigStore, CustomThemeEntry, FileColumn, FolderSizeMode,
-    FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, UiDensity,
-    discover_custom_themes, is_modifier_key_name, normalize_folder_key, themes_dir_for,
-    write_sample_custom_theme,
+    FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, SplitOrientation, UiDensity,
+    WorkspacePreset, discover_custom_themes, is_modifier_key_name, normalize_folder_key,
+    themes_dir_for, write_sample_custom_theme,
 };
 use onyx_core::{
     DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
@@ -918,6 +918,7 @@ pub struct OnyxExplorer {
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_side: PreviewSide,
     pub(crate) pane_split_ratio: f32,
+    pub(crate) split_orientation: SplitOrientation,
     pub(crate) columns: ColumnConfig,
     pub(crate) default_columns: ColumnConfig,
     pub(crate) folder_views: BTreeMap<String, FolderViewOverride>,
@@ -1275,6 +1276,7 @@ impl OnyxExplorer {
             preview_width: initial_session.preview_width,
             preview_side: initial_session.preview_side,
             pane_split_ratio: initial_session.pane_split_ratio,
+            split_orientation: initial_session.split_orientation,
             columns: initial_columns,
             default_columns,
             folder_views: initial_folder_views,
@@ -2080,16 +2082,24 @@ impl OnyxExplorer {
         };
         let frame_pad_right = if self.theme.is_celestial() { 8.0 } else { 0.0 };
         let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
-        let layout = splitter::compute_workspace_layout(
+        let horizontal_split =
+            self.dual_pane && self.split_orientation == SplitOrientation::Horizontal;
+        let layout = splitter::compute_workspace_layout_with_orientation(
             (self.viewport_size.0 - frame_pad_left - frame_pad_right).max(0.0),
             self.sidebar_visible,
             self.sidebar_width,
             self.dual_pane,
+            horizontal_split,
             self.pane_split_ratio,
             self.preview_visible,
             self.preview_width,
         );
         (frame_pad_left, frame_pad_right, frame_pad_bottom, layout)
+    }
+
+    fn workspace_files_height(&self) -> f32 {
+        let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
+        (self.viewport_size.1 - 172.0 - frame_pad_bottom).max(240.0)
     }
 
     /// Returns `(left_x, width)` in viewport coordinates for `pane`.
@@ -2101,6 +2111,9 @@ impl OnyxExplorer {
         }
         if self.preview_visible && self.preview_side == PreviewSide::Left {
             left += layout.preview_w + splitter::SPLITTER_WIDTH;
+        }
+        if self.dual_pane && self.split_orientation == SplitOrientation::Horizontal {
+            return (left, layout.files_area_w);
         }
         match pane {
             PaneId::Primary => (left, layout.primary_w),
@@ -2686,51 +2699,56 @@ impl OnyxExplorer {
         &mut self,
         kind: SplitterKind,
         x: f32,
+        y: f32,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let layout = splitter::compute_workspace_layout(
-            self.viewport_size.0,
-            self.sidebar_visible,
-            self.sidebar_width,
-            self.dual_pane,
-            self.pane_split_ratio,
-            self.preview_visible,
-            self.preview_width,
-        );
+        let (_, _, _, layout) = self.workspace_frame_layout();
+        let files_area_h = (self.workspace_files_height() - splitter::SPLITTER_WIDTH).max(1.0);
         self.splitter_drag = Some(ActiveSplitterDrag {
             kind,
             start_x: x,
+            start_y: y,
             start_sidebar_w: self.sidebar_width,
             start_split_ratio: self.pane_split_ratio,
             start_preview_w: self.preview_width.unwrap_or(layout.preview_w),
             start_preview_pref: self.preview_width,
             files_area_w: layout.files_area_w,
+            files_area_h,
         });
         cx.notify();
     }
 
-    pub fn update_splitter_drag(&mut self, x: f32, cx: &mut Context<Self>) {
+    pub fn update_splitter_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(drag) = self.splitter_drag else {
             return;
         };
         self.layout_touched = true;
-        let delta = x - drag.start_x;
+        let delta_x = x - drag.start_x;
+        let delta_y = y - drag.start_y;
         match drag.kind {
             SplitterKind::Sidebar => {
-                self.sidebar_width = splitter::apply_sidebar_drag(drag.start_sidebar_w, delta);
+                self.sidebar_width = splitter::apply_sidebar_drag(drag.start_sidebar_w, delta_x);
             }
             SplitterKind::DualPane => {
-                self.pane_split_ratio = splitter::apply_dual_pane_drag(
-                    drag.start_split_ratio,
-                    drag.files_area_w,
-                    delta,
-                );
+                if self.split_orientation == SplitOrientation::Horizontal {
+                    self.pane_split_ratio = splitter::apply_dual_pane_drag(
+                        drag.start_split_ratio,
+                        drag.files_area_h,
+                        delta_y,
+                    );
+                } else {
+                    self.pane_split_ratio = splitter::apply_dual_pane_drag(
+                        drag.start_split_ratio,
+                        drag.files_area_w,
+                        delta_x,
+                    );
+                }
             }
             SplitterKind::Preview => {
                 self.preview_width = Some(splitter::apply_preview_drag(
                     drag.start_preview_w,
-                    delta,
+                    delta_x,
                     self.preview_side == PreviewSide::Left,
                 ));
             }
@@ -5831,6 +5849,7 @@ impl OnyxExplorer {
             preview_width: self.preview_width,
             preview_side: self.preview_side,
             pane_split_ratio: self.pane_split_ratio,
+            split_orientation: self.split_orientation,
             columns: self.default_columns.clone(),
             folder_views: self.folder_views.clone(),
             collapsed_groups: self.collapsed_sidebar_groups.iter().cloned().collect(),
@@ -7998,6 +8017,7 @@ impl OnyxExplorer {
         self.preview_width = None;
         self.preview_side = PreviewSide::Right;
         self.pane_split_ratio = onyx_config::DEFAULT_PANE_SPLIT_RATIO;
+        self.split_orientation = SplitOrientation::Vertical;
         self.default_columns = ColumnConfig::default();
         if !self.pane_has_folder_override(PaneId::Primary) {
             self.columns = ColumnConfig::default();
@@ -8013,7 +8033,114 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    /// Extracts the selected archive into `<active dir>/<stem>`.
+    pub fn set_split_orientation(&mut self, orientation: SplitOrientation, cx: &mut Context<Self>) {
+        let was_off = !self.dual_pane;
+        if !self.dual_pane {
+            self.toggle_dual_pane(cx);
+        }
+        if self.split_orientation == orientation && !was_off {
+            return;
+        }
+        self.split_orientation = orientation;
+        self.layout_touched = true;
+        self.persist_session();
+        self.status_message = Some(format!("Split layout: {}", orientation.label()));
+        cx.notify();
+    }
+
+    pub fn toggle_split_orientation(&mut self, cx: &mut Context<Self>) {
+        let next = self.split_orientation.toggled();
+        self.set_split_orientation(next, cx);
+    }
+
+    pub fn apply_builtin_layout_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        match preset {
+            "focus" => {
+                if self.dual_pane {
+                    self.toggle_dual_pane(cx);
+                }
+                self.sidebar_visible = false;
+                self.preview_visible = false;
+                self.status_message = Some("Layout preset: Focus".to_string());
+            }
+            "dual-vertical" => {
+                self.split_orientation = SplitOrientation::Vertical;
+                if !self.dual_pane {
+                    self.toggle_dual_pane(cx);
+                }
+                self.preview_visible = false;
+                self.status_message = Some("Layout preset: Dual Vertical".to_string());
+            }
+            "dual-horizontal" => {
+                self.split_orientation = SplitOrientation::Horizontal;
+                if !self.dual_pane {
+                    self.toggle_dual_pane(cx);
+                }
+                self.preview_visible = false;
+                self.status_message = Some("Layout preset: Dual Horizontal".to_string());
+            }
+            "inspector" => {
+                if self.dual_pane {
+                    self.toggle_dual_pane(cx);
+                }
+                self.sidebar_visible = true;
+                self.preview_visible = true;
+                self.preview_side = PreviewSide::Right;
+                self.status_message = Some("Layout preset: Inspector".to_string());
+            }
+            _ => return,
+        }
+        self.layout_touched = true;
+        self.persist_session();
+        cx.notify();
+    }
+
+    pub fn save_current_layout_preset(&mut self, cx: &mut Context<Self>) {
+        if self.config.workspace_presets.len() >= 6 {
+            self.config.workspace_presets.remove(0);
+        }
+        let next_num = self.config.workspace_presets.len() + 1;
+        let name = format!("Layout {next_num}");
+        self.config.workspace_presets.push(WorkspacePreset {
+            name: name.clone(),
+            dual_pane: self.dual_pane,
+            split_orientation: self.split_orientation,
+            split_ratio: self.pane_split_ratio,
+            sidebar_visible: self.sidebar_visible,
+            preview_visible: self.preview_visible,
+            preview_side: self.preview_side,
+        });
+        self.persist_config();
+        self.status_message = Some(format!("Saved workspace preset: {name}"));
+        cx.notify();
+    }
+
+    pub fn apply_saved_layout_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(preset) = self.config.workspace_presets.get(index).cloned() else {
+            return;
+        };
+        if self.dual_pane != preset.dual_pane {
+            self.toggle_dual_pane(cx);
+        }
+        self.split_orientation = preset.split_orientation;
+        self.pane_split_ratio = onyx_config::clamp_pane_split_ratio(preset.split_ratio);
+        self.sidebar_visible = preset.sidebar_visible;
+        self.preview_visible = preset.preview_visible;
+        self.preview_side = preset.preview_side;
+        self.layout_touched = true;
+        self.persist_session();
+        self.status_message = Some(format!("Applied preset: {}", preset.name));
+        cx.notify();
+    }
+
+    pub fn delete_saved_layout_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.config.workspace_presets.len() {
+            let removed = self.config.workspace_presets.remove(index);
+            self.persist_config();
+            self.status_message = Some(format!("Removed preset: {}", removed.name));
+            cx.notify();
+        }
+    }
     pub fn extract_selection_to_folder(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_entry() else {
             return;
@@ -8720,6 +8847,11 @@ impl OnyxExplorer {
             "system-files" => self.set_show_system(!self.config.show_system, cx),
             "sidebar" => self.toggle_sidebar(cx),
             "dual" => self.toggle_dual_pane(cx),
+            "split-orientation" => self.toggle_split_orientation(cx),
+            "layout-focus" => self.apply_builtin_layout_preset("focus", cx),
+            "layout-dual-vertical" => self.apply_builtin_layout_preset("dual-vertical", cx),
+            "layout-dual-horizontal" => self.apply_builtin_layout_preset("dual-horizontal", cx),
+            "layout-save-preset" => self.save_current_layout_preset(cx),
             "swap-panes" => self.swap_panes(cx),
             "preview" => self.set_preview_visible(!self.preview_visible, cx),
             "preview-side" => self.toggle_preview_side(cx),
@@ -9721,25 +9853,71 @@ impl Render for OnyxExplorer {
                 ));
             }
         }
-        workspace = workspace.child(file_pane::render_file_pane(
-            self,
-            PaneId::Primary,
-            layout.primary_w,
-            cx,
-        ));
-        if self.dual_pane {
-            workspace = workspace.child(splitter::render_splitter(
-                SplitterKind::DualPane,
-                dragging_kind == Some(SplitterKind::DualPane),
-                theme,
-                cx,
-            ));
+        if self.dual_pane && self.split_orientation == SplitOrientation::Horizontal {
+            let avail_h = (self.workspace_files_height() - splitter::SPLITTER_WIDTH).max(240.0);
+            let max_primary_h = (avail_h - 120.0).max(120.0);
+            let primary_h = (avail_h * self.pane_split_ratio).clamp(120.0, max_primary_h);
+            let stacked = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .h_full()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(primary_h))
+                        .flex_shrink_0()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(file_pane::render_file_pane(
+                            self,
+                            PaneId::Primary,
+                            layout.primary_w,
+                            cx,
+                        )),
+                )
+                .child(splitter::render_horizontal_splitter(
+                    dragging_kind == Some(SplitterKind::DualPane),
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(file_pane::render_file_pane(
+                            self,
+                            PaneId::Secondary,
+                            layout.secondary_w,
+                            cx,
+                        )),
+                );
+            workspace = workspace.child(stacked);
+        } else {
             workspace = workspace.child(file_pane::render_file_pane(
                 self,
-                PaneId::Secondary,
-                layout.secondary_w,
+                PaneId::Primary,
+                layout.primary_w,
                 cx,
             ));
+            if self.dual_pane {
+                workspace = workspace.child(splitter::render_splitter(
+                    SplitterKind::DualPane,
+                    dragging_kind == Some(SplitterKind::DualPane),
+                    theme,
+                    cx,
+                ));
+                workspace = workspace.child(file_pane::render_file_pane(
+                    self,
+                    PaneId::Secondary,
+                    layout.secondary_w,
+                    cx,
+                ));
+            }
         }
         if self.preview_side == PreviewSide::Right {
             if self.preview_visible {
@@ -9800,7 +9978,7 @@ impl Render for OnyxExplorer {
                     }
                 } else if explorer.splitter_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
-                        explorer.update_splitter_drag(pointer.0, cx);
+                        explorer.update_splitter_drag(pointer.0, pointer.1, cx);
                     } else {
                         explorer.end_splitter_drag(cx);
                     }
@@ -10097,6 +10275,7 @@ struct SessionLayoutSnapshot {
     preview_width: Option<f32>,
     preview_side: PreviewSide,
     pane_split_ratio: f32,
+    split_orientation: SplitOrientation,
     columns: ColumnConfig,
     folder_views: BTreeMap<String, FolderViewOverride>,
     collapsed_groups: Vec<String>,
@@ -10115,6 +10294,7 @@ fn save_session_snapshot(store: &ConfigStore, gate: &Mutex<()>, snapshot: Sessio
     session.preview_width = snapshot.preview_width;
     session.preview_side = snapshot.preview_side;
     session.pane_split_ratio = snapshot.pane_split_ratio;
+    session.split_orientation = snapshot.split_orientation;
     session.col_date_width = snapshot.columns.width_for(FileColumn::Modified);
     session.col_type_width = snapshot.columns.width_for(FileColumn::Kind);
     session.col_size_width = snapshot.columns.width_for(FileColumn::Size);

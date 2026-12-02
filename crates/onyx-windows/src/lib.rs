@@ -91,8 +91,9 @@ pub use transfer::{
 };
 pub use tray::{TrayCommand, TrayIcon, start_tray_icon};
 pub use usn::{
-    UsnBatch, UsnCapability, UsnReadError, UsnRecord, UsnVolumeReader, extract_volume_letter,
-    parse_usn_v2_buffer, probe_ntfs_usn_capability,
+    MftEntry, UsnBatch, UsnCapability, UsnReadError, UsnRecord, UsnVolumeReader,
+    build_mft_subtree_counts, enumerate_mft_volume_entries, extract_volume_letter,
+    get_file_reference_number, parse_usn_v2_buffer, probe_ntfs_usn_capability,
 };
 pub use window_state::{hide_window, is_window_visible, restore_window, trim_process_working_set};
 

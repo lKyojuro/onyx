@@ -88,7 +88,7 @@ impl UiDensity {
 }
 
 /// Persistent user configuration for Onyx.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
@@ -125,6 +125,9 @@ pub struct AppConfig {
     /// Active custom `.toml` theme identifier (file stem under `<config_dir>/themes/`).
     #[serde(default)]
     pub custom_theme: Option<String>,
+    /// User-saved workspace panel/split presets.
+    #[serde(default)]
+    pub workspace_presets: Vec<WorkspacePreset>,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -158,6 +161,7 @@ impl Default for AppConfig {
             keybindings: KeyBindingsConfig::default(),
             ui_density: UiDensity::default(),
             custom_theme: None,
+            workspace_presets: Vec::new(),
             recent_locations: Vec::new(),
         }
     }
@@ -329,6 +333,49 @@ impl PreviewSide {
             Self::Right => Self::Left,
         }
     }
+}
+
+/// Direction in which dual file panes split the workspace area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitOrientation {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+impl SplitOrientation {
+    /// Returns the opposite split orientation.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Vertical => Self::Horizontal,
+            Self::Horizontal => Self::Vertical,
+        }
+    }
+
+    /// Display label used in settings and status notifications.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vertical => "Vertical",
+            Self::Horizontal => "Horizontal",
+        }
+    }
+}
+
+/// User-saved panel/split layout preset persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspacePreset {
+    pub name: String,
+    pub dual_pane: bool,
+    #[serde(default)]
+    pub split_orientation: SplitOrientation,
+    pub split_ratio: f32,
+    pub sidebar_visible: bool,
+    pub preview_visible: bool,
+    #[serde(default)]
+    pub preview_side: PreviewSide,
 }
 
 /// Clamps a sidebar width to `[MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH]`, falling back to
@@ -726,6 +773,8 @@ pub struct SessionState {
     pub sidebar_width: f32,
     pub preview_width: Option<f32>,
     pub pane_split_ratio: f32,
+    #[serde(default)]
+    pub split_orientation: SplitOrientation,
     pub collapsed_sidebar_groups: Vec<String>,
     pub preview_side: PreviewSide,
     pub col_date_width: f32,
@@ -750,6 +799,7 @@ impl Default for SessionState {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             preview_width: None,
             pane_split_ratio: DEFAULT_PANE_SPLIT_RATIO,
+            split_orientation: SplitOrientation::default(),
             collapsed_sidebar_groups: Vec::new(),
             preview_side: PreviewSide::Right,
             col_date_width: DEFAULT_COL_DATE_WIDTH,

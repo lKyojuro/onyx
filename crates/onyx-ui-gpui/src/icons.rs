@@ -251,4 +251,76 @@ impl ShellIconStore {
             }
         }
     }
+
+    fn is_pinned_key(key: &str) -> bool {
+        key == "directory"
+            || key.starts_with(RECYCLE_BIN_ICON_PREFIX)
+            || (key.starts_with("path:") && key.len() <= 8)
+    }
+
+    /// Trims decoded icon images and redundant raw RGBA buffers while retaining pinned shell icons.
+    pub fn trim_non_pinned(&mut self, max_transient_icons: usize) {
+        let mut transient_keys: Vec<String> = self
+            .gpui_images
+            .keys()
+            .filter(|key| !Self::is_pinned_key(key))
+            .cloned()
+            .collect();
+        if transient_keys.len() > max_transient_icons {
+            transient_keys.sort_unstable();
+            let remove_count = transient_keys.len() - max_transient_icons;
+            for key in transient_keys.into_iter().take(remove_count) {
+                self.gpui_images.remove(&key);
+            }
+        }
+        self.gpui_images.shrink_to_fit();
+        self.missing.clear();
+        self.missing.shrink_to_fit();
+        // Raw icon RGBA buffers are redundant once decoded into `RenderImage`.
+        self.raw_cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RECYCLE_BIN_ICON_PREFIX, ShellIconStore};
+    use onyx_windows::RgbaIcon;
+
+    fn dummy_icon() -> RgbaIcon {
+        RgbaIcon {
+            width: 2,
+            height: 2,
+            pixels: vec![255; 16],
+        }
+    }
+
+    #[test]
+    fn trim_non_pinned_retains_pinned_keys_and_caps_transient_icons() {
+        let mut store = ShellIconStore::default();
+        let mut batch = vec![
+            ("directory".to_string(), Some(dummy_icon())),
+            (
+                format!("{RECYCLE_BIN_ICON_PREFIX}:empty"),
+                Some(dummy_icon()),
+            ),
+            ("path:C:\\".to_string(), Some(dummy_icon())),
+        ];
+        for idx in 0..8 {
+            batch.push((format!("extension:t{idx}"), Some(dummy_icon())));
+        }
+        store.insert_batch(batch);
+        assert_eq!(store.gpui_images.len(), 11);
+
+        store.trim_non_pinned(3);
+
+        assert!(store.get("directory").is_some());
+        assert!(
+            store
+                .get(&format!("{RECYCLE_BIN_ICON_PREFIX}:empty"))
+                .is_some()
+        );
+        assert!(store.get("path:C:\\").is_some());
+        assert_eq!(store.gpui_images.len(), 6);
+        assert!(store.raw_cache.is_empty());
+    }
 }

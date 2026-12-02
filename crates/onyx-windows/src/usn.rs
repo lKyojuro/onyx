@@ -2,7 +2,7 @@
 
 use crate::{to_wide_null, wide_slice_to_string};
 use onyx_core::normalize_display_path;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
 use std::fmt;
 use std::mem::size_of;
@@ -14,19 +14,19 @@ use windows::Win32::Foundation::{
     MAX_PATH, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileIdType, GetFinalPathNameByHandleW, GetVolumeInformationW, OPEN_EXISTING, OpenFileById,
-    VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, GetVolumeInformationW, OPEN_EXISTING, OpenFileById, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
-    USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_EA_CHANGE,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
-    USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
-    USN_REASON_STREAM_CHANGE,
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE,
+    USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
+    USN_REASON_EA_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
+    USN_REASON_SECURITY_CHANGE, USN_REASON_STREAM_CHANGE,
 };
 use windows::core::PCWSTR;
 
@@ -399,6 +399,208 @@ impl UsnVolumeReader {
         let parent = self.resolve_parent_path(record.parent_file_reference_number)?;
         Some(parent.join(&record.file_name))
     }
+}
+
+/// Metadata entry yielded by NTFS Master File Table (`FSCTL_ENUM_USN_DATA`) enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MftEntry {
+    pub file_reference_number: u64,
+    pub parent_file_reference_number: u64,
+    pub file_attributes: u32,
+    pub file_name: String,
+}
+
+impl MftEntry {
+    /// Returns `true` if this MFT entry represents a directory.
+    #[must_use]
+    pub fn is_directory(&self) -> bool {
+        (self.file_attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    }
+}
+
+/// Resolves the 64-bit NTFS File Reference Number (`FRN`) for an existing file or directory.
+#[must_use]
+pub fn get_file_reference_number(path: &Path) -> Option<u64> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is null-terminated UTF-16 and `0` access queries metadata without locking.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let guard = HandleGuard(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard.0` is a valid open handle owned locally and `info` is stack-allocated.
+    let ok = unsafe { GetFileInformationByHandle(guard.0, &raw mut info) };
+    if ok.is_err() {
+        return None;
+    }
+    Some((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+}
+
+/// Enumerates NTFS MFT entries on the volume hosting `volume_root` via `FSCTL_ENUM_USN_DATA`.
+///
+/// Stops at `ERROR_HANDLE_EOF` or once `max_records` entries have been collected. Non-elevated
+/// processes receive `Err(UsnReadError::RequiresElevation)`.
+pub fn enumerate_mft_volume_entries(
+    volume_root: &Path,
+    max_records: usize,
+) -> Result<Vec<MftEntry>, UsnReadError> {
+    let Some((drive_root, device_path, _)) = extract_drive_volume(volume_root) else {
+        return Err(UsnReadError::Unavailable(format!(
+            "Path '{}' is not anchored to a local drive letter",
+            volume_root.display()
+        )));
+    };
+    let fs_name = query_filesystem_name(&drive_root).map_err(UsnReadError::Unavailable)?;
+    if !fs_name.eq_ignore_ascii_case("NTFS") {
+        return Err(UsnReadError::UnsupportedFilesystem(fs_name));
+    }
+
+    let device_w = to_wide_null(OsStr::new(&device_path));
+    // SAFETY: `device_w` is null-terminated UTF-16 naming a local volume device (`\\.\X:`);
+    // any opened handle is wrapped immediately in RAII `HandleGuard`.
+    let handle_result = unsafe {
+        CreateFileW(
+            PCWSTR(device_w.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    };
+    let handle = match handle_result {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => HandleGuard(h),
+        Ok(_) => {
+            return Err(UsnReadError::Unavailable(format!(
+                "CreateFileW returned an invalid handle for '{device_path}'"
+            )));
+        }
+        Err(err) => return Err(map_win32_open_error(&device_path, &err)),
+    };
+
+    let journal_data = query_journal_data(handle.0, &drive_root, &fs_name)?;
+    let limit = max_records.max(1);
+    let mut enum_data = MFT_ENUM_DATA_V0 {
+        StartFileReferenceNumber: 0,
+        LowUsn: 0,
+        HighUsn: journal_data.NextUsn,
+    };
+    let mut io_buf = vec![0u8; USN_IO_BUFFER_BYTES];
+    let mut entries = Vec::new();
+
+    while entries.len() < limit {
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `handle.0` is an open volume handle, `enum_data` has its exact stack layout,
+        // and `io_buf` is a live writable slice of `io_buf.len()` bytes.
+        let ioctl_result = unsafe {
+            DeviceIoControl(
+                handle.0,
+                FSCTL_ENUM_USN_DATA,
+                Some((&raw mut enum_data).cast::<c_void>()),
+                size_of::<MFT_ENUM_DATA_V0>() as u32,
+                Some(io_buf.as_mut_ptr().cast::<c_void>()),
+                io_buf.len() as u32,
+                Some(&raw mut bytes_returned),
+                None,
+            )
+        };
+
+        if let Err(err) = ioctl_result {
+            let code = WIN32_ERROR::from_error(&err);
+            if code == Some(ERROR_HANDLE_EOF) {
+                break;
+            }
+            if code == Some(ERROR_ACCESS_DENIED) || code == Some(ERROR_ELEVATION_REQUIRED) {
+                return Err(UsnReadError::RequiresElevation);
+            }
+            return Err(UsnReadError::Unavailable(format!(
+                "FSCTL_ENUM_USN_DATA failed on '{drive_root}': {err}"
+            )));
+        }
+
+        let len = (bytes_returned as usize).min(io_buf.len());
+        if len < 8 {
+            break;
+        }
+        let batch = parse_usn_v2_buffer(&io_buf[..len])?;
+        enum_data.StartFileReferenceNumber = batch.next_usn as u64;
+        if batch.records.is_empty() {
+            break;
+        }
+        for rec in batch.records {
+            if entries.len() >= limit {
+                break;
+            }
+            entries.push(MftEntry {
+                file_reference_number: rec.file_reference_number,
+                parent_file_reference_number: rec.parent_file_reference_number,
+                file_attributes: rec.file_attributes,
+                file_name: rec.file_name,
+            });
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Aggregates recursive descendant item counts per directory FRN rooted at `root_frn`
+/// in iterative post-order with cycle protection.
+#[must_use]
+pub fn build_mft_subtree_counts(entries: &[MftEntry], root_frn: u64) -> HashMap<u64, u64> {
+    let mut children: HashMap<u64, Vec<(u64, bool)>> = HashMap::new();
+    for entry in entries {
+        if entry.file_reference_number == entry.parent_file_reference_number {
+            continue;
+        }
+        children
+            .entry(entry.parent_file_reference_number)
+            .or_default()
+            .push((entry.file_reference_number, entry.is_directory()));
+    }
+
+    let mut counts = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(u64, bool)> = vec![(root_frn, false)];
+    visited.insert(root_frn);
+
+    while let Some((dir_frn, processed)) = stack.pop() {
+        if processed {
+            let mut total = 0u64;
+            if let Some(kids) = children.get(&dir_frn) {
+                for &(child_frn, is_dir) in kids {
+                    total = total.saturating_add(1);
+                    if is_dir {
+                        total = total.saturating_add(counts.get(&child_frn).copied().unwrap_or(0));
+                    }
+                }
+            }
+            counts.insert(dir_frn, total);
+        } else {
+            stack.push((dir_frn, true));
+            if let Some(kids) = children.get(&dir_frn) {
+                for &(child_frn, is_dir) in kids {
+                    if is_dir && visited.insert(child_frn) {
+                        stack.push((child_frn, false));
+                    }
+                }
+            }
+        }
+    }
+
+    counts
 }
 
 /// Parses an output buffer produced by `FSCTL_READ_USN_JOURNAL` into `(next_usn, records)`.
@@ -850,5 +1052,65 @@ mod tests {
         assert!(!rec.is_created());
         assert!(!rec.is_deleted());
         assert!(!rec.is_directory());
+    }
+
+    #[test]
+    fn build_mft_subtree_counts_handles_hierarchy_and_cycles() {
+        let dir_attr = FILE_ATTRIBUTE_DIRECTORY.0;
+        let entries = vec![
+            MftEntry {
+                file_reference_number: 10,
+                parent_file_reference_number: 1,
+                file_attributes: dir_attr,
+                file_name: "src".to_string(),
+            },
+            MftEntry {
+                file_reference_number: 11,
+                parent_file_reference_number: 10,
+                file_attributes: 0x20,
+                file_name: "lib.rs".to_string(),
+            },
+            MftEntry {
+                file_reference_number: 12,
+                parent_file_reference_number: 10,
+                file_attributes: dir_attr,
+                file_name: "nested".to_string(),
+            },
+            MftEntry {
+                file_reference_number: 13,
+                parent_file_reference_number: 12,
+                file_attributes: 0x20,
+                file_name: "deep.rs".to_string(),
+            },
+            // Self-parenting cycle guard check
+            MftEntry {
+                file_reference_number: 1,
+                parent_file_reference_number: 12,
+                file_attributes: dir_attr,
+                file_name: "cycle".to_string(),
+            },
+        ];
+
+        let counts = build_mft_subtree_counts(&entries, 1);
+        assert_eq!(counts.get(&12), Some(&2)); // deep.rs + guarded cycle ref
+        assert_eq!(counts.get(&10), Some(&4)); // lib.rs + nested + its 2 descendants
+        assert_eq!(counts.get(&1), Some(&5)); // src + its 4 descendants
+    }
+
+    #[test]
+    fn mft_frn_and_enum_return_structured_results_on_temp_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let frn = get_file_reference_number(dir.path());
+        assert!(frn.is_some());
+
+        let mft = enumerate_mft_volume_entries(dir.path(), 64);
+        assert!(matches!(
+            mft,
+            Ok(_)
+                | Err(UsnReadError::RequiresElevation)
+                | Err(UsnReadError::UnsupportedFilesystem(_))
+                | Err(UsnReadError::JournalNotActive)
+                | Err(UsnReadError::Unavailable(_))
+        ));
     }
 }

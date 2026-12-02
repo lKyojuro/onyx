@@ -23,9 +23,21 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 - **Warm System Tray Background Mode & Cold-Start Optimizations** (`onyx-windows::tray`, `startup`, `window_state`):
   - `--background` Win32 system tray mode with `SW_HIDE`/`SW_RESTORE` reopen in `~14.8 ms` via Named-Pipe IPC, HKCU startup registration, preflight `FsEngine::enumerate_dir` before Frame 1, synchronous pre-window theme/bounds load, and persistent `SidebarIconStore`.
 - **Three-State Folder Size Calculation** (`Auto` / `On Demand` / `Off` in `onyx-config::FolderSizeMode`):
-  - Instant cached size display in `Auto` and `On Demand` modes plus Command Palette on-demand recalculation (`calculate-folder-sizes`).
+  - Instant cached size display in `Auto` and `On Demand` modes plus Command Palette on-demand recalculation (`calculate-folder-sizes`), with `notify` watcher deduplication when NTFS USN monitoring covers a volume.
+- **Flattened Subtree Mode & Extension Filter Chips** (`onyx-fs`, `onyx-ui-gpui`):
+  - Recursive directory flattening (`Ctrl+Shift+F`, bounded depth/entry caps) with top-extension filter chips, relative subfolder badges, and flattened fuzzy matching.
+- **Batch Rename Tokens & Regex Mode** (`onyx-ui-gpui::explorer::batch_rename`):
+  - Dynamic tokens (`{name}`, `{ext}`, `{parent}`, `{date}`, `{time}`, `{mtime}`, `{seq}`, `{seq:N}`, `{uuid}`), interactive token/regex chips, and regex search/replace with capture groups.
+- **Custom Hotkeys & 2-Key Sequences** (`onyx-config::keybindings`, `onyx-ui-gpui::explorer::keybindings`):
+  - User-configurable `KeyChord` / `KeySequence` bindings in `config.toml` (including Vi-style `G H`, `G D`, `G K`, `G O`, `G G`, `Shift+G`), live Settings rebinding UI, and dynamic Command Palette shortcut badges.
+- **Configurable UI Density & Custom `.toml` Themes** (`onyx-config::custom_theme`, `onyx-ui-gpui::theme`):
+  - `Compact` (26 px) / `Cozy` (33 px) / `Comfortable` (40 px) density modes and user `.toml` theme loading with sample theme generator (`create-sample-theme`).
+- **Horizontal/Vertical Split Presets & NTFS MFT Fast Enumeration** (`onyx-config`, `onyx-windows::usn`, `onyx-ui-gpui`):
+  - Switchable `Vertical` / `Horizontal` dual-pane splits, built-in & user-saved `WorkspacePreset`s (`Focus`, `Dual V`, `Dual H`, `Inspector`), and `FSCTL_ENUM_USN_DATA` MFT volume enumeration helpers (`enumerate_mft_volume_entries`, `build_mft_subtree_counts`).
 
 ### Changed
+- **Explorer Module Split & Non-Pinned Icon Cache Trimming** (`crates/onyx-ui-gpui/src/explorer/`, `icons.rs`):
+  - Refactored `explorer.rs` into focused submodules (`mod.rs`, `folder_sizes.rs`, `batch_rename.rs`, `tags.rs`, `keybindings.rs`) and added `ShellIconStore::trim_non_pinned` to drop transient decoded icons/raw RGBA buffers on aggressive idle trim (`17.68 MB` 4 s idle `WorkingSet64`).
 - **Idle Working-Set Optimization (`< 50 MB` Target Met)**:
   - Tuned bounded LRU cache defaults (`DirectoryCache` 64 -> 32, `ThumbnailCache` 128 -> 64), added `PRAGMA shrink_memory` helpers across SQLite stores, and wired Win32 `SetProcessWorkingSetSize` trimming on tray hide and settled startup (measured 4 s idle `WorkingSet64` of `17.36 MB`).
 - **Packaging & Release Verification**:

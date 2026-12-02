@@ -53,11 +53,13 @@ impl SplitterKind {
 pub struct ActiveSplitterDrag {
     pub kind: SplitterKind,
     pub start_x: f32,
+    pub start_y: f32,
     pub start_sidebar_w: f32,
     pub start_split_ratio: f32,
     pub start_preview_w: f32,
     pub start_preview_pref: Option<f32>,
     pub files_area_w: f32,
+    pub files_area_h: f32,
 }
 
 /// Computed logical widths of workspace regions for the current viewport width.
@@ -82,6 +84,32 @@ pub fn compute_workspace_layout(
     preview_visible: bool,
     preview_pref_w: Option<f32>,
 ) -> WorkspaceLayout {
+    compute_workspace_layout_with_orientation(
+        workspace_w,
+        sidebar_visible,
+        sidebar_pref_w,
+        dual_pane,
+        false,
+        split_ratio,
+        preview_visible,
+        preview_pref_w,
+    )
+}
+
+/// Computes responsive workspace column widths supporting both side-by-side vertical
+/// splits and stacked top/bottom horizontal splits.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_workspace_layout_with_orientation(
+    workspace_w: f32,
+    sidebar_visible: bool,
+    sidebar_pref_w: f32,
+    dual_pane: bool,
+    horizontal_split: bool,
+    split_ratio: f32,
+    preview_visible: bool,
+    preview_pref_w: Option<f32>,
+) -> WorkspaceLayout {
     let workspace_w = if workspace_w.is_finite() {
         workspace_w.max(0.0)
     } else {
@@ -89,10 +117,14 @@ pub fn compute_workspace_layout(
     };
 
     let splitters_total_w = (if sidebar_visible { SPLITTER_WIDTH } else { 0.0 })
-        + (if dual_pane { SPLITTER_WIDTH } else { 0.0 })
+        + (if dual_pane && !horizontal_split {
+            SPLITTER_WIDTH
+        } else {
+            0.0
+        })
         + (if preview_visible { SPLITTER_WIDTH } else { 0.0 });
 
-    let min_files_total_w = if dual_pane {
+    let min_files_total_w = if dual_pane && !horizontal_split {
         FILE_PANE_MIN_WIDTH * 2.0
     } else {
         FILE_PANE_MIN_WIDTH
@@ -159,13 +191,15 @@ pub fn compute_workspace_layout(
     let effective_min_pane_w = FILE_PANE_MIN_WIDTH.min(files_area_w / 2.0);
     let clamped_ratio = clamp_pane_split_ratio(split_ratio);
 
-    let primary_w = if dual_pane {
+    let primary_w = if dual_pane && !horizontal_split {
         let max_primary = (files_area_w - effective_min_pane_w).max(effective_min_pane_w);
         (files_area_w * clamped_ratio).clamp(effective_min_pane_w, max_primary)
     } else {
         files_area_w
     };
-    let secondary_w = if dual_pane {
+    let secondary_w = if dual_pane && horizontal_split {
+        files_area_w
+    } else if dual_pane {
         (files_area_w - primary_w).max(0.0)
     } else {
         0.0
@@ -243,11 +277,66 @@ pub fn render_splitter(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
-                explorer.begin_splitter_drag(kind, ev.position.x.into(), window, cx);
+                explorer.begin_splitter_drag(
+                    kind,
+                    ev.position.x.into(),
+                    ev.position.y.into(),
+                    window,
+                    cx,
+                );
                 cx.stop_propagation();
             }),
         )
         .child(div().w(hairline_w).h_full().bg(hairline_bg))
+}
+
+/// Renders a 6px horizontal drag splitter between top and bottom stacked panes.
+pub fn render_horizontal_splitter(
+    is_dragging: bool,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    let hairline_h = if is_dragging { px(2.0) } else { px(1.0) };
+    let hairline_bg = if is_dragging {
+        theme.accent_bright()
+    } else if theme.is_celestial() {
+        gpui_kit::transparent_black()
+    } else {
+        theme.border_subtle()
+    };
+
+    div()
+        .id("splitter-dual-pane-horizontal")
+        .role(Role::Splitter)
+        .aria_label("Resize top and bottom file panes")
+        .aria_orientation(Orientation::Horizontal)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(SPLITTER_WIDTH))
+        .flex_shrink_0()
+        .cursor_row_resize()
+        .bg(if is_dragging {
+            theme.accent_subtle()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(move |s| s.bg(theme.accent_subtle()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                explorer.begin_splitter_drag(
+                    SplitterKind::DualPane,
+                    ev.position.x.into(),
+                    ev.position.y.into(),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .child(div().h(hairline_h).w_full().bg(hairline_bg))
 }
 
 #[cfg(test)]
@@ -383,5 +472,16 @@ mod tests {
         assert!((left_no_sidebar.preview_splitter_x - 280.0).abs() < 1e-4);
         assert!((left_no_sidebar.files_x - (280.0 + SPLITTER_WIDTH)).abs() < 1e-4);
         assert!((left_no_sidebar.files_x + no_sidebar_layout.files_area_w - 1000.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn horizontal_split_gives_both_panes_full_files_area_width() {
+        let layout = compute_workspace_layout_with_orientation(
+            1200.0, true, 240.0, true, true, 0.4, false, None,
+        );
+        let expected_files = 1200.0 - 240.0 - SPLITTER_WIDTH;
+        assert!((layout.files_area_w - expected_files).abs() < 1e-4);
+        assert!((layout.primary_w - expected_files).abs() < 1e-4);
+        assert!((layout.secondary_w - expected_files).abs() < 1e-4);
     }
 }

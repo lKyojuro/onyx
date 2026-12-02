@@ -18,7 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px, uniform_list,
 };
-use onyx_config::{ColumnConfig, FileColumn};
+use onyx_config::{ColumnConfig, FileColumn, SplitOrientation};
 use onyx_core::{
     BreadcrumbSegment, FileEntry, FileTag, GridSize, GroupByMode, SortColumn, SortDirection,
     TreeRow, ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
@@ -222,7 +222,10 @@ pub fn render_file_pane(
             });
     }
 
-    if is_dual {
+    let is_horizontal_split = is_dual && view.split_orientation == SplitOrientation::Horizontal;
+    if is_horizontal_split {
+        pane = pane.flex_1().w_full().min_w(px(0.0)).min_h(px(0.0));
+    } else if is_dual {
         pane = pane.w(px(pane_w)).flex_shrink_0();
     } else {
         pane = pane.flex_1().min_w(px(0.0));
@@ -231,9 +234,11 @@ pub fn render_file_pane(
     // Symmetrical Dual-Pane header: inline pane tabs + inline mini-nav & clickable breadcrumbs
     if is_dual {
         let display_path = view.pane_location_label(pane_id);
-        let pane_label = match pane_id {
-            PaneId::Primary => "Left",
-            PaneId::Secondary => "Right",
+        let pane_label = match (pane_id, view.split_orientation) {
+            (PaneId::Primary, SplitOrientation::Vertical) => "Left",
+            (PaneId::Secondary, SplitOrientation::Vertical) => "Right",
+            (PaneId::Primary, SplitOrientation::Horizontal) => "Top",
+            (PaneId::Secondary, SplitOrientation::Horizontal) => "Bottom",
         };
         let count_label = if entries.len() == 1 {
             "1 item".to_string()

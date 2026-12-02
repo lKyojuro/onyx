@@ -11,6 +11,17 @@
 | Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
 | Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
 
+## File Pilot Parity Release (Block 4, `target/release/onyx.exe`)
+
+Measured directly on the 2026-12-02 `release` build (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, stripped) after completing File Pilot Parity Blocks 1–4 (`FolderSizeMode::OnDemand` SQLite hydration, USN/`notify` dedup, flattened recursive mode + extension chips, Batch Rename tokens/regex, custom keybinding sequences, `UiDensity` + `.toml` custom themes, horizontal/vertical workspace layout presets, NTFS MFT enumeration helpers, and non-pinned icon cache trimming):
+
+| Metric | Measured Result | Notes |
+|---|---|---|
+| Release executable size | `26.91 MB` (`28,214,272` bytes) | Standalone single binary (`onyx.exe`) |
+| GUI startup (`CreateProcess` -> `MainWindowHandle`, `--new-window`) | **`295.77 ms`** | 2 ms `.NET` poll; `< 300 ms` target met |
+| Idle `WorkingSet64` (4 s idle, after auto-trim) | **`17.68 MB`** (`18,538,496` bytes) | Meets **`< 50 MB` Working Set target** |
+| Idle `PrivateMemorySize64` (4 s idle) | `75.51 MB` (`79,179,776` bytes) | Committed private virtual memory (incl. DX11/GPUI shader & GPU heaps) |
+
 ## Phase 8 v1.0 Feature & Working-Set Trim Release (`target/release/onyx.exe`)
 
 Measured directly on the 2026-12-02 `release` build (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, stripped) after adding NTFS USN indexing, `.7z` creation, SQLite color tags, drag-reorderable columns, 3-state folder size mode, SQLite `PRAGMA shrink_memory`, tighter LRU defaults, and Win32 `SetProcessWorkingSetSize` idle trimming:

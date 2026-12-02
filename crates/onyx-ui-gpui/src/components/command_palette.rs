@@ -223,6 +223,36 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "View",
     },
     PaletteCommand {
+        id: "split-orientation",
+        title: "Toggle Split Orientation (Vertical / Horizontal)",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "layout-focus",
+        title: "Layout Preset: Focus (Single Pane, No Inspector)",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "layout-dual-vertical",
+        title: "Layout Preset: Dual Vertical Split",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "layout-dual-horizontal",
+        title: "Layout Preset: Dual Horizontal Split",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "layout-save-preset",
+        title: "Save Current Workspace Layout Preset",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
         id: "swap-panes",
         title: "Swap Panes",
         shortcut: "Ctrl+Shift+S",

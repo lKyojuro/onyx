@@ -428,7 +428,10 @@ impl OnyxExplorer {
     pub fn trim_idle_memory(&mut self, aggressive: bool, cx: &mut Context<Self>) {
         if aggressive {
             self.thumbnails.clear();
+            self.thumbnails.shrink_to_fit();
+            self.icons.trim_non_pinned(64);
             self.directories.trim_to(4);
+            self.folder_sizes.trim_to(128);
             if self.entry_tags.len() > 256 {
                 self.entry_tags.clear();
                 self.refresh_tags_for_visible_entries(cx);
