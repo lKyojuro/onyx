@@ -462,6 +462,31 @@ excluded_index_dirs = ['C:\Windows']
     }
 
     #[test]
+    fn folder_size_mode_roundtrips_and_honors_legacy_bool() {
+        use crate::FolderSizeMode;
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(tmp.path().to_path_buf());
+
+        let legacy_off = AppConfig {
+            calculate_folder_sizes: false,
+            folder_size_mode: None,
+            ..AppConfig::default()
+        };
+        assert_eq!(legacy_off.effective_folder_size_mode(), FolderSizeMode::Off);
+
+        let mut on_demand = AppConfig::default();
+        on_demand.set_folder_size_mode(FolderSizeMode::OnDemand);
+        assert!(on_demand.calculate_folder_sizes);
+        store.save_config(&on_demand).unwrap();
+
+        let loaded = store.load_config();
+        assert_eq!(
+            loaded.effective_folder_size_mode(),
+            FolderSizeMode::OnDemand
+        );
+    }
+
+    #[test]
     fn default_terminal_and_excluded_dir_helpers() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.default_terminal, "wt");

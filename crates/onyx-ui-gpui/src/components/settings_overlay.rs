@@ -17,6 +17,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
     linear_gradient, px, rgb,
 };
+use onyx_config::FolderSizeMode;
 use onyx_core::{GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
@@ -191,7 +192,7 @@ pub fn render_settings_overlay(
     let show_system = config.show_system;
     let preview_visible = view.preview_visible;
     let dual_pane_default = config.dual_pane_default;
-    let calculate_folder_sizes = view.calculate_folder_sizes;
+    let folder_size_mode = view.folder_size_mode;
     let terminal = config.normalized_terminal().to_string();
     let excluded_labels = excluded_dir_labels(&config.excluded_index_dirs);
     let hidden_excluded = hidden_excluded_count(&config.excluded_index_dirs);
@@ -487,12 +488,32 @@ pub fn render_settings_overlay(
         dual_pane_default,
         OnyxExplorer::set_dual_pane_default,
     );
-    let size_controls = boolean_controls(
-        "settings-sizes",
-        "Calculate folder sizes",
-        calculate_folder_sizes,
-        OnyxExplorer::set_calculate_folder_sizes,
-    );
+    let size_controls: Vec<AnyElement> = FolderSizeMode::ALL
+        .iter()
+        .map(|&mode| {
+            let handle = ring.slot();
+            fluent_chip(
+                format!(
+                    "settings-sizes-{}",
+                    mode.label().to_ascii_lowercase().replace(' ', "-")
+                )
+                .into(),
+                mode.label(),
+                folder_size_mode == mode,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_folder_size_mode(mode, cx);
+                }))),
+            )
+            .role(Role::RadioButton)
+            .aria_label(format!("Folder size calculation: {}", mode.label()))
+            .aria_selected(folder_size_mode == mode)
+            .track_focus(&handle)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+            .into_any_element()
+        })
+        .collect();
 
     let terminal_controls: Vec<AnyElement> = TERMINAL_CHOICES
         .iter()
@@ -683,8 +704,8 @@ pub fn render_settings_overlay(
             dual_controls,
         ))
         .child(settings_row(
-            "Calculate folder sizes",
-            "Recursively size folders in the background.",
+            "Folder sizes",
+            "Auto scans folders automatically; On Demand uses cache until requested.",
             theme,
             size_controls,
         ))

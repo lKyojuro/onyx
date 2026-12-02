@@ -747,6 +747,13 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Releases freeable SQLite cache memory held by the search index.
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn total_db_changes(&self) -> OnyxResult<u64> {
         let conn = self.lock_conn()?;

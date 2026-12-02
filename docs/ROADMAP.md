@@ -81,9 +81,9 @@
 - [x] Extended archive formats (`.zip`, `.tar.gz`/`.tgz`, and `.7z` list/extract/create via `sevenz-rust2` with Zip-Slip, symlink, and bomb guards)
 - [x] Color File Tags persisted in SQLite (`MetadataStore` `file_tags` + Sidebar Tags filter + Details/Grid dots + Context Menu strip & Palette)
 - [x] Asynchronous Git repository status & file status badges in Details/Grid/Status Bar (`onyx-fs::query_git_dir_status`)
-- [ ] Idle memory footprint optimization (stretch target `< 50 MB` working set)
+- [x] Idle memory footprint optimization (meets `< 50 MB` stretch target: `17.36 MB` 4 s idle `WorkingSet64` via tighter LRU cache caps, SQLite `PRAGMA shrink_memory`, and Win32 `SetProcessWorkingSetSize` trimming on idle & tray hide)
 - [x] Near-instant startup (preflight `FsEngine::enumerate_dir`, sync pre-Window theme/bounds load, post-Frame-1 deferred init, persistent `SidebarIconStore`, `--background` Win32 system tray mode with `< 40 ms` Named-Pipe IPC)
-- [x] Low-overhead fast folder-size scanner (Win32 `FindFirstFileExW`, `THREAD_MODE_BACKGROUND_BEGIN` low CPU/I/O priority, bottom-up SQLite subtree caching; optional NTFS MFT live sizes pending)
+- [x] Low-overhead fast folder-size scanner (Win32 `FindFirstFileExW`, `THREAD_MODE_BACKGROUND_BEGIN` low CPU/I/O priority, bottom-up SQLite subtree caching, plus 3-state `Auto` / `On Demand` / `Off` mode)
 - [x] High-speed file transfer engine (SSD-aware parallel copy for small files, `CopyFile2` + `COPY_FILE_NO_BUFFERING` + pre-allocation for large files, ReFS block cloning & SMB server-side copy)
 - [x] Full NTFS USN Journal real-time indexing integration (`onyx-windows::usn` v2 parser & `UsnVolumeReader` + `onyx-search` SQLite `usn_checkpoints` & `UsnVolumePool` with automatic non-elevated `notify` fallback + GPUI `IndexBackendMode` status)
-- [ ] Code-signed MSI/MSIX installers and official GitHub `v0.2.0` / `v1.0.0` release
+- [ ] Code-signed MSI/MSIX installers and official GitHub `v0.2.0` / `v1.0.0` release (Portable ZIP script + SHA-256 checksum & WiX `onyx.wxs` XML verified locally; CI tag workflow builds `.msi`; code signing & `git tag v*` pending release publish)

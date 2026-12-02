@@ -51,8 +51,8 @@ use onyx_cache::{
     RgbaImageData, SidebarIconStore, dir_mtime_secs,
 };
 use onyx_config::{
-    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderViewOverride, PreviewSide,
-    SessionState, normalize_folder_key,
+    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderSizeMode, FolderViewOverride,
+    PreviewSide, SessionState, normalize_folder_key,
 };
 use onyx_core::{
     DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
@@ -87,7 +87,7 @@ use onyx_windows::{
     launch_terminal_with_profile, open_file, open_with_dialog, recycle_bin_icon_rgba,
     restore_recycle_bin_items, restore_window, set_clipboard_files, show_context_menu,
     show_properties_dialog, start_external_file_drag, start_single_instance_server,
-    start_tray_icon, start_volume_hotplug_watcher,
+    start_tray_icon, start_volume_hotplug_watcher, trim_process_working_set,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -869,6 +869,7 @@ pub struct OnyxExplorer {
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) show_hidden: bool,
     pub(crate) calculate_folder_sizes: bool,
+    pub(crate) folder_size_mode: FolderSizeMode,
     pub(crate) sort_spec: SortSpec,
     pub(crate) all_entries: Vec<FileEntry>,
     pub(crate) entries: Vec<FileEntry>,
@@ -1227,7 +1228,9 @@ impl OnyxExplorer {
             group_by: initial_group_by,
             collapsed_groups: HashSet::new(),
             show_hidden: initial_config.show_hidden,
-            calculate_folder_sizes: initial_config.calculate_folder_sizes,
+            calculate_folder_sizes: initial_config.effective_folder_size_mode()
+                != FolderSizeMode::Off,
+            folder_size_mode: initial_config.effective_folder_size_mode(),
             sort_spec: initial_sort,
             all_entries: Vec::new(),
             entries: Vec::new(),
@@ -1533,6 +1536,24 @@ impl OnyxExplorer {
             self.sync_tray_icon(cx);
         }
         self.start_volume_hotplug_listener(cx);
+
+        // Gently trim SQLite page caches and reclaimed OS pages shortly after startup settles.
+        let trim_runtime = Arc::clone(&self.runtime);
+        let (trim_tx, trim_rx) = tokio::sync::oneshot::channel::<()>();
+        trim_runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = trim_tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            if trim_rx.await.is_err() {
+                return;
+            }
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.trim_idle_memory(false, cx);
+            });
+        })
+        .detach();
+
         cx.notify();
     }
 
@@ -1710,6 +1731,7 @@ impl OnyxExplorer {
                 && let Some(hwnd) = self.window_hwnd
                 && hide_window(hwnd).is_ok()
             {
+                self.trim_idle_memory(true, cx);
                 self.persist_session();
                 return false;
             }
@@ -6659,7 +6681,16 @@ impl OnyxExplorer {
     }
 
     fn queue_folder_sizes_for(&mut self, pane: PaneId, cx: &mut Context<Self>) {
-        if !self.calculate_folder_sizes {
+        self.queue_folder_sizes_for_pane(pane, false, cx);
+    }
+
+    fn queue_folder_sizes_for_pane(
+        &mut self,
+        pane: PaneId,
+        force_scan: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_size_mode == FolderSizeMode::Off && !force_scan {
             return;
         }
 
@@ -6723,7 +6754,7 @@ impl OnyxExplorer {
             cx.notify();
         }
 
-        if pending.is_empty() {
+        if pending.is_empty() || (self.folder_size_mode != FolderSizeMode::Auto && !force_scan) {
             return;
         }
 
@@ -9018,7 +9049,20 @@ impl OnyxExplorer {
             "swap-panes" => self.swap_panes(cx),
             "preview" => self.set_preview_visible(!self.preview_visible, cx),
             "preview-side" => self.toggle_preview_side(cx),
-            "folder-sizes" => self.set_calculate_folder_sizes(!self.calculate_folder_sizes, cx),
+            "folder-sizes" => {
+                let next = match self.folder_size_mode {
+                    FolderSizeMode::Auto => FolderSizeMode::OnDemand,
+                    FolderSizeMode::OnDemand => FolderSizeMode::Off,
+                    FolderSizeMode::Off => FolderSizeMode::Auto,
+                };
+                self.set_folder_size_mode(next, cx);
+            }
+            "calculate-folder-sizes" => self.calculate_folder_sizes_now(cx),
+            "trim-memory" => {
+                self.trim_idle_memory(true, cx);
+                self.status_message = Some("Trimmed idle memory and caches.".to_string());
+                cx.notify();
+            }
             "new-folder" => self.prompt_new_folder(window, cx),
             "rename" => self.prompt_rename(window, cx),
             "batch-rename" => self.open_batch_rename(window, cx),
@@ -10164,21 +10208,61 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    pub fn set_calculate_folder_sizes(&mut self, value: bool, cx: &mut Context<Self>) {
-        if self.calculate_folder_sizes == value {
+    pub fn set_folder_size_mode(&mut self, mode: FolderSizeMode, cx: &mut Context<Self>) {
+        if self.folder_size_mode == mode {
             return;
         }
-        self.calculate_folder_sizes = value;
-        self.config.calculate_folder_sizes = value;
+        self.folder_size_mode = mode;
+        self.calculate_folder_sizes = mode != FolderSizeMode::Off;
+        self.config.set_folder_size_mode(mode);
         self.persist_config();
-        if value {
-            self.queue_folder_sizes(cx);
-        } else {
-            self.folder_size_cancel.cancel();
-            self.secondary.folder_size_cancel.cancel();
-            self.active_folder_size_tasks = 0;
-            self.secondary.active_folder_size_tasks = 0;
+        match mode {
+            FolderSizeMode::Auto | FolderSizeMode::OnDemand => {
+                self.queue_folder_sizes(cx);
+            }
+            FolderSizeMode::Off => {
+                self.folder_size_cancel.cancel();
+                self.secondary.folder_size_cancel.cancel();
+                self.active_folder_size_tasks = 0;
+                self.secondary.active_folder_size_tasks = 0;
+            }
         }
+        self.status_message = Some(format!("Folder sizes: {}", mode.label()));
+        cx.notify();
+    }
+
+    pub fn calculate_folder_sizes_now(&mut self, cx: &mut Context<Self>) {
+        self.queue_folder_sizes_for_pane(self.active_pane, true, cx);
+        self.status_message = Some("Calculating folder sizes...".to_string());
+        cx.notify();
+    }
+
+    pub fn trim_idle_memory(&mut self, aggressive: bool, cx: &mut Context<Self>) {
+        if aggressive {
+            self.thumbnails.clear();
+            self.directories.trim_to(4);
+            if self.entry_tags.len() > 256 {
+                self.entry_tags.clear();
+                self.refresh_tags_for_visible_entries(cx);
+            }
+        }
+        let size_store = self.folder_size_store.clone();
+        let metadata_store = self.metadata_store.clone();
+        let search_index = self.search_index.clone();
+        self.runtime.spawn_blocking(move || {
+            if let Some(store) = size_store {
+                store.shrink_memory();
+            }
+            if let Some(store) = metadata_store {
+                store.shrink_memory();
+            }
+            if let Some(index) = search_index
+                && let Ok(guard) = index.lock()
+            {
+                guard.shrink_memory();
+            }
+            let _ = trim_process_working_set();
+        });
         cx.notify();
     }
 

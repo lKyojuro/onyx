@@ -94,7 +94,7 @@ pub use usn::{
     UsnBatch, UsnCapability, UsnReadError, UsnRecord, UsnVolumeReader, extract_volume_letter,
     parse_usn_v2_buffer, probe_ntfs_usn_capability,
 };
-pub use window_state::{hide_window, is_window_visible, restore_window};
+pub use window_state::{hide_window, is_window_visible, restore_window, trim_process_working_set};
 
 use onyx_core::{OnyxError, OnyxResult};
 use std::ffi::OsStr;

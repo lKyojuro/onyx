@@ -445,6 +445,12 @@ impl MetadataStore {
         Ok(())
     }
 
+    /// Releases freeable SQLite cache memory held by this metadata store.
+    pub fn shrink_memory(&self) {
+        let conn = lock_unpoisoned(&self.conn);
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     /// Moves persisted tags from `old_path` to `new_path` when an item is renamed.
     pub fn rename_tagged_path(&self, old_path: &Path, new_path: &Path) -> OnyxResult<()> {
         let old_key = normalize_tag_key(old_path);
@@ -711,5 +717,6 @@ mod tests {
 
         store.clear_tags_for_path(&file_a_renamed).unwrap();
         assert!(store.tags_for_path(&file_a_renamed).unwrap().is_empty());
+        store.shrink_memory();
     }
 }

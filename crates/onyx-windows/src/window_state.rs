@@ -3,7 +3,8 @@
 use onyx_core::OnyxResult;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
@@ -54,6 +55,15 @@ pub fn is_window_visible(hwnd: isize) -> OnyxResult<bool> {
     let window = crate::own_window(hwnd)?;
     // SAFETY: `window` was validated by `own_window` to belong to the current process.
     Ok(unsafe { IsWindowVisible(window).as_bool() })
+}
+
+/// Asks Windows to trim reclaimable pages from the current process's working set.
+///
+/// Useful after hiding to the system tray or finishing a burst of background scans.
+pub fn trim_process_working_set() -> bool {
+    // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process and passing
+    // `(usize::MAX, usize::MAX)` is the documented Win32 sentinel to empty/trim the working set.
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX).is_ok() }
 }
 
 /// Attaches briefly to the current foreground window's thread queue when Windows'
@@ -158,5 +168,10 @@ mod tests {
 
         hide_window(raw).unwrap();
         assert!(!is_window_visible(raw).unwrap());
+    }
+
+    #[test]
+    fn trim_process_working_set_succeeds_for_current_process() {
+        assert!(trim_process_working_set());
     }
 }

@@ -13,6 +13,34 @@ pub const DEFAULT_TERMINAL: &str = "wt";
 /// Supported terminal profile identifiers for [`AppConfig::default_terminal`].
 pub const SUPPORTED_TERMINALS: &[&str] = &["wt", "pwsh", "cmd"];
 
+/// Strategy for background folder size calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSizeMode {
+    /// Automatically compute recursive folder sizes in the background when opening directories.
+    #[default]
+    Auto,
+    /// Show cached folder sizes immediately and scan folders only when explicitly requested.
+    OnDemand,
+    /// Never calculate or display background folder sizes.
+    Off,
+}
+
+impl FolderSizeMode {
+    /// Ordered list of all modes for settings controls.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::OnDemand, Self::Off];
+
+    /// Display label used in the Settings overlay.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::OnDemand => "On Demand",
+            Self::Off => "Off",
+        }
+    }
+}
+
 /// Persistent user configuration for Onyx.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +56,8 @@ pub struct AppConfig {
     pub show_preview_pane: bool,
     #[serde(default = "default_true")]
     pub calculate_folder_sizes: bool,
+    #[serde(default)]
+    pub folder_size_mode: Option<FolderSizeMode>,
     #[serde(default = "default_terminal_value")]
     pub default_terminal: String,
     pub favorites: Vec<FavoriteItem>,
@@ -63,6 +93,7 @@ impl Default for AppConfig {
             dual_pane_default: false,
             show_preview_pane: true,
             calculate_folder_sizes: true,
+            folder_size_mode: None,
             default_terminal: default_terminal_value(),
             favorites: Vec::new(),
             excluded_index_dirs: Vec::new(),
@@ -75,6 +106,28 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns the effective folder size calculation mode, honouring legacy `calculate_folder_sizes`
+    /// when `folder_size_mode` was not explicitly saved.
+    #[must_use]
+    pub const fn effective_folder_size_mode(&self) -> FolderSizeMode {
+        match self.folder_size_mode {
+            Some(mode) => mode,
+            None => {
+                if self.calculate_folder_sizes {
+                    FolderSizeMode::Auto
+                } else {
+                    FolderSizeMode::Off
+                }
+            }
+        }
+    }
+
+    /// Updates both `folder_size_mode` and legacy `calculate_folder_sizes` consistently.
+    pub fn set_folder_size_mode(&mut self, mode: FolderSizeMode) {
+        self.folder_size_mode = Some(mode);
+        self.calculate_folder_sizes = mode != FolderSizeMode::Off;
+    }
+
     /// Returns the normalized terminal profile identifier (`"wt"`, `"pwsh"`, or `"cmd"`).
     #[must_use]
     pub fn normalized_terminal(&self) -> &str {

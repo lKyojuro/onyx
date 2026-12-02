@@ -194,9 +194,21 @@ pub const COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand {
         id: "folder-sizes",
-        title: "Toggle Folder Size Calculation",
+        title: "Cycle Folder Sizes Mode (Auto / On Demand / Off)",
         shortcut: "",
         category: "View",
+    },
+    PaletteCommand {
+        id: "calculate-folder-sizes",
+        title: "Calculate Folder Sizes Now",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "trim-memory",
+        title: "Trim Idle Memory",
+        shortcut: "",
+        category: "System",
     },
     PaletteCommand {
         id: "new-folder",

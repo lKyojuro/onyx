@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Default maximum number of cached directory listings.
-pub const DEFAULT_DIRECTORY_CACHE_CAPACITY: usize = 64;
+pub const DEFAULT_DIRECTORY_CACHE_CAPACITY: usize = 32;
 /// Default maximum number of cached icons.
 pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 512;
 /// Default maximum number of cached thumbnails.
-pub const DEFAULT_THUMBNAIL_CACHE_CAPACITY: usize = 128;
+pub const DEFAULT_THUMBNAIL_CACHE_CAPACITY: usize = 64;
 /// Default maximum number of cached folder size calculations.
 pub const DEFAULT_FOLDER_SIZE_CACHE_CAPACITY: usize = 512;
 
@@ -85,6 +85,16 @@ impl DirectoryCache {
     pub fn clear(&self) {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.clear();
+    }
+
+    /// Evicts least-recently-used directory listings until at most `max_entries` remain.
+    pub fn trim_to(&self, max_entries: usize) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        while guard.len() > max_entries {
+            if guard.pop_lru().is_none() {
+                break;
+            }
+        }
     }
 
     /// Number of directories currently cached.
@@ -387,6 +397,16 @@ impl FolderSizeCache {
         guard.clear();
     }
 
+    /// Evicts least-recently-used folder size entries until at most `max_entries` remain.
+    pub fn trim_to(&self, max_entries: usize) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        while guard.len() > max_entries {
+            if guard.pop_lru().is_none() {
+                break;
+            }
+        }
+    }
+
     /// Number of folder sizes currently cached.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -529,5 +549,27 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn directory_cache_and_folder_size_cache_trim_to_cap() {
+        let dirs = DirectoryCache::new(10);
+        for idx in 0..8 {
+            dirs.put(PathBuf::from(format!(r"C:\Dir{idx}")), Vec::new());
+        }
+        dirs.trim_to(3);
+        assert_eq!(dirs.len(), 3);
+        dirs.trim_to(0);
+        assert!(dirs.is_empty());
+
+        let sizes = FolderSizeCache::new(10);
+        for idx in 0..6 {
+            sizes.put(
+                PathBuf::from(format!(r"C:\Size{idx}")),
+                CachedFolderSize::new(idx as u64, 1, false),
+            );
+        }
+        sizes.trim_to(2);
+        assert_eq!(sizes.len(), 2);
     }
 }

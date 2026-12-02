@@ -11,6 +11,17 @@
 | Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
 | Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
 
+## Phase 8 v1.0 Feature & Working-Set Trim Release (`target/release/onyx.exe`)
+
+Measured directly on the 2026-12-02 `release` build (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, stripped) after adding NTFS USN indexing, `.7z` creation, SQLite color tags, drag-reorderable columns, 3-state folder size mode, SQLite `PRAGMA shrink_memory`, tighter LRU defaults, and Win32 `SetProcessWorkingSetSize` idle trimming:
+
+| Metric | Measured Result | Notes |
+|---|---|---|
+| Release executable size | `26.51 MB` (`27,799,552` bytes) | Includes `sevenz-rust2` LZMA2/AES, SMB/WNet, USN, SQLite FTS5, and DX11 GPUI |
+| GUI startup (`CreateProcess` -> `MainWindowHandle`, `--new-window`) | **`193.98 ms`** | 2 ms `.NET` poll; `< 300 ms` target met |
+| Idle `WorkingSet64` (4 s idle, after 2 s auto-trim) | **`17.36 MB`** (`18,206,720` bytes) | Down from `77.57 MB`; meets **`< 50 MB` stretch target** |
+| Idle `PrivateMemorySize64` (4 s idle) | `75.27 MB` (`78,925,824` bytes) | Committed private memory |
+
 ## GPUI Release Baseline vs. Performance & Feature Sprint (`zeron/onyx-performance-feature-sprint-a94df3`)
 
 Measurements taken on 2026-11-26 against the `gpui-kit` + `gpui-fast` GPUI binary. Release profile: `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, stripped. **Before** is commit `3ca58fe` (`D:\Onyx\target\release\onyx.exe`), **After** is the sprint build in `target\release\onyx.exe`.

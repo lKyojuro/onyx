@@ -257,6 +257,12 @@ impl FolderSizeStore {
             .map_err(map_sqlite_err)?;
         Ok(())
     }
+
+    /// Releases freeable SQLite cache memory held by this store.
+    pub fn shrink_memory(&self) {
+        let conn = self.lock();
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    }
 }
 
 fn open_and_initialize_file(path: &Path) -> OnyxResult<Connection> {
