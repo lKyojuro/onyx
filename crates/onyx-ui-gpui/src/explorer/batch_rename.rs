@@ -4,6 +4,7 @@ impl OnyxExplorer {
     pub fn open_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_in_recycle_bin("Renaming recycled items", cx)
             || self.refuse_in_virtual_archive("Batch renaming items inside an archive", cx)
+            || self.refuse_in_remote("Batch renaming remote items", cx)
         {
             return;
         }

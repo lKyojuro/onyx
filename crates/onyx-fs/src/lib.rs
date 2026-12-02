@@ -3,6 +3,7 @@
 mod engine;
 mod folder_size;
 mod git;
+pub mod remote;
 mod watcher;
 
 pub use engine::{
@@ -16,4 +17,5 @@ pub use git::{
     GitDirStatus, GitFileStatus, find_git_repo_root, normalize_git_lookup_path,
     parse_git_status_porcelain, query_git_dir_status, read_git_branch,
 };
+pub use remote::{RemoteClient, RemoteCredentials};
 pub use watcher::{DEFAULT_DEBOUNCE_DURATION, DirectoryWatcher, WatchEvent};

@@ -38,7 +38,7 @@ raw-window-handle = "0.6"
 winresource = "0.1"
 
 # Async & Parallelism
-tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 rayon = "1.12"
 

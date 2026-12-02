@@ -415,6 +415,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Network",
     },
     PaletteCommand {
+        id: "connect-remote",
+        title: "Connect Remote Server (FTP / SFTP)",
+        shortcut: "",
+        category: "Network",
+    },
+    PaletteCommand {
         id: "compress-zip",
         title: "Compress to ZIP",
         shortcut: "",

@@ -15,6 +15,7 @@ use crate::components::overlays::{
     conflict_resolution_from_policy, detect_conflicts, operation_kind_title,
 };
 use crate::components::preview_pane::{DecodedPreview, PreviewKind, PreviewState};
+use crate::components::remote_dialog::{self, RemoteConnectDialogState};
 use crate::components::selection::{
     self, InlineRenameState, MarqueeState, PaneSelection, RectF32, filename_stem_range,
     marquee_hit_test_details, marquee_hit_test_grid,
@@ -37,6 +38,7 @@ use crate::theme::OnyxTheme;
 mod batch_rename;
 mod folder_sizes;
 mod keybindings;
+mod remote;
 mod tags;
 
 use gpui_kit::{
@@ -64,15 +66,15 @@ use onyx_config::{
 use onyx_core::{
     ArchiveVirtualPath, DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
     GenerationId, GridSize, GroupByMode, KnownFolder, KnownFolderKind, NavHistory, OnyxError,
-    OnyxResult, SortColumn, SortDirection, SortSpec, TabManager, TabState, ThemeMode, TreeRow,
-    TreeState, TreeToggleAction, ViewMode, expand_env_vars, format_bytes, fuzzy_match,
-    group_entries, natural_cmp, normalize_display_path, parent_row_index, sort_entries,
-    split_autocomplete_prefix,
+    OnyxResult, RemoteVirtualPath, SortColumn, SortDirection, SortSpec, TabManager, TabState,
+    ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode, expand_env_vars, format_bytes,
+    fuzzy_match, group_entries, natural_cmp, normalize_display_path, parent_row_index,
+    sort_entries, split_autocomplete_prefix,
 };
 use onyx_fs::{
     DEFAULT_FLATTEN_MAX_DEPTH, DEFAULT_FLATTEN_MAX_ENTRIES, DEFAULT_MAX_FOLDER_SIZE_ENTRIES,
     DirectoryWatcher, EnumerationOptions, FolderSizeResult, FolderSizeScanOutput, FsEngine,
-    GitDirStatus, GitFileStatus, WatchEvent, compute_folder_size_with_subtrees,
+    GitDirStatus, GitFileStatus, RemoteCredentials, WatchEvent, compute_folder_size_with_subtrees,
     query_git_dir_status,
 };
 use onyx_operations::{
@@ -276,6 +278,30 @@ enum FileOperation {
         inner_paths: Vec<String>,
         dest_dir: PathBuf,
     },
+    RemoteDownload {
+        sources: Vec<(RemoteVirtualPath, bool)>,
+        creds: RemoteCredentials,
+        dest_dir: PathBuf,
+    },
+    RemoteUpload {
+        sources: Vec<PathBuf>,
+        dest_dir: RemoteVirtualPath,
+        creds: RemoteCredentials,
+    },
+    RemoteCreateDir {
+        parent: RemoteVirtualPath,
+        name: String,
+        creds: RemoteCredentials,
+    },
+    RemoteRename {
+        source: RemoteVirtualPath,
+        name: String,
+        creds: RemoteCredentials,
+    },
+    RemoteDelete {
+        targets: Vec<(RemoteVirtualPath, bool)>,
+        creds: RemoteCredentials,
+    },
     RestoreRecycleItems(Vec<RecycleBinItem>),
     EmptyRecycleBin,
     Undo,
@@ -299,6 +325,11 @@ impl FileOperation {
             },
             Self::ExtractArchive { .. } => "Extract archive",
             Self::ExtractArchiveMembers { .. } => "Extract from archive",
+            Self::RemoteDownload { .. } => "Download remote items",
+            Self::RemoteUpload { .. } => "Upload to remote",
+            Self::RemoteCreateDir { .. } => "New remote folder",
+            Self::RemoteRename { .. } => "Rename remote item",
+            Self::RemoteDelete { .. } => "Delete remote items",
             Self::RestoreRecycleItems(_) => "Restore",
             Self::EmptyRecycleBin => "Empty Recycle Bin",
             Self::Undo => "Undo",
@@ -319,6 +350,11 @@ impl FileOperation {
             Self::CreateArchive { .. } => "Compressing",
             Self::ExtractArchive { .. } => "Extracting",
             Self::ExtractArchiveMembers { .. } => "Extracting from archive",
+            Self::RemoteDownload { .. } => "Downloading remote items",
+            Self::RemoteUpload { .. } => "Uploading to remote",
+            Self::RemoteCreateDir { .. } => "Creating remote folder",
+            Self::RemoteRename { .. } => "Renaming remote item",
+            Self::RemoteDelete { .. } => "Deleting remote items",
             Self::RestoreRecycleItems(_) => "Restoring",
             Self::EmptyRecycleBin => "Emptying Recycle Bin",
             Self::Undo => "Undoing",
@@ -328,12 +364,18 @@ impl FileOperation {
 
     const fn operation_kind(&self) -> Option<OperationKind> {
         match self {
-            Self::Create { .. } => Some(OperationKind::CreateDir),
-            Self::Rename { .. } | Self::BatchRename(_) => Some(OperationKind::Rename),
+            Self::Create { .. } | Self::RemoteCreateDir { .. } => Some(OperationKind::CreateDir),
+            Self::Rename { .. } | Self::BatchRename(_) | Self::RemoteRename { .. } => {
+                Some(OperationKind::Rename)
+            }
             Self::Duplicate(_) => Some(OperationKind::Duplicate),
             Self::Recycle(_) => Some(OperationKind::Recycle),
-            Self::PermanentDelete(_) => Some(OperationKind::PermanentDelete),
-            Self::CopyItems { .. } => Some(OperationKind::Copy),
+            Self::PermanentDelete(_) | Self::RemoteDelete { .. } => {
+                Some(OperationKind::PermanentDelete)
+            }
+            Self::CopyItems { .. } | Self::RemoteDownload { .. } | Self::RemoteUpload { .. } => {
+                Some(OperationKind::Copy)
+            }
             Self::MoveItems { .. } => Some(OperationKind::Move),
             Self::CreateArchive { .. } => Some(OperationKind::CreateArchive),
             Self::ExtractArchive { .. } | Self::ExtractArchiveMembers { .. } => {
@@ -530,6 +572,35 @@ impl FileOperation {
                     cancel,
                 )
                 .await
+            }
+            Self::RemoteDownload {
+                sources,
+                creds,
+                dest_dir,
+            } => {
+                remote::run_remote_download_op(sources, creds, dest_dir, cancel, progress, affected)
+                    .await
+            }
+            Self::RemoteUpload {
+                sources,
+                dest_dir,
+                creds,
+            } => {
+                remote::run_remote_upload_op(sources, dest_dir, creds, cancel, progress, affected)
+                    .await
+            }
+            Self::RemoteCreateDir {
+                parent,
+                name,
+                creds,
+            } => remote::run_remote_create_dir_op(parent, name, creds, cancel, affected).await,
+            Self::RemoteRename {
+                source,
+                name,
+                creds,
+            } => remote::run_remote_rename_op(source, name, creds, cancel, affected).await,
+            Self::RemoteDelete { targets, creds } => {
+                remote::run_remote_delete_op(targets, creds, cancel, progress, affected).await
             }
             Self::RestoreRecycleItems(items) => {
                 let mut restored_paths = Vec::with_capacity(items.len());
@@ -977,6 +1048,10 @@ pub struct OnyxExplorer {
     pub(crate) network_connect_dialog: Option<NetworkConnectDialogState>,
     network_connect_generation: GenerationId,
     network_disconnect_generation: GenerationId,
+    pub(crate) remote_connect_dialog: Option<RemoteConnectDialogState>,
+    remote_connect_generation: GenerationId,
+    remote_credentials: HashMap<String, RemoteCredentials>,
+    remote_clipboard: Option<Vec<(RemoteVirtualPath, bool)>>,
     #[allow(dead_code)]
     archive_generation: GenerationId,
     archive_cancel: CancellationToken,
@@ -1342,6 +1417,10 @@ impl OnyxExplorer {
             network_connect_dialog: None,
             network_connect_generation: GenerationId::new(0),
             network_disconnect_generation: GenerationId::new(0),
+            remote_connect_dialog: None,
+            remote_connect_generation: GenerationId::new(0),
+            remote_credentials: HashMap::new(),
+            remote_clipboard: None,
             archive_generation: GenerationId::new(0),
             archive_cancel: CancellationToken::new(),
             drag: None,
@@ -3921,7 +4000,9 @@ impl OnyxExplorer {
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
         let current = self.pane_path(self.active_pane);
-        let parent = if let Some(vpath) = ArchiveVirtualPath::parse(current) {
+        let parent = if let Some(rpath) = RemoteVirtualPath::parse(current) {
+            rpath.parent()
+        } else if let Some(vpath) = ArchiveVirtualPath::parse(current) {
             Some(vpath.parent())
         } else {
             current
@@ -3988,18 +4069,21 @@ impl OnyxExplorer {
             self.extension_filter = None;
         }
         let virtual_archive = ArchiveVirtualPath::parse(&path);
-        let watch_target = virtual_archive
-            .as_ref()
-            .and_then(|vp| vp.archive_path.parent().map(Path::to_path_buf))
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| path.clone());
-        if self
-            .watched_path
-            .as_deref()
-            .is_none_or(|watched| !same_path(watched, &watch_target))
-        {
-            self.watched_path = Some(watch_target.clone());
-            let _ = self.watch_cmd_tx.send(watch_target);
+        let virtual_remote = RemoteVirtualPath::parse(&path);
+        if virtual_remote.is_none() {
+            let watch_target = virtual_archive
+                .as_ref()
+                .and_then(|vp| vp.archive_path.parent().map(Path::to_path_buf))
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| path.clone());
+            if self
+                .watched_path
+                .as_deref()
+                .is_none_or(|watched| !same_path(watched, &watch_target))
+            {
+                self.watched_path = Some(watch_target.clone());
+                let _ = self.watch_cmd_tx.send(watch_target);
+            }
         }
 
         self.cancel_token.cancel();
@@ -4042,7 +4126,7 @@ impl OnyxExplorer {
         self.is_loading = true;
         self.git_status = None;
         self.update_preview(cx);
-        if virtual_archive.is_none() {
+        if virtual_archive.is_none() && virtual_remote.is_none() {
             self.spawn_git_status_for(
                 PaneId::Primary,
                 path.clone(),
@@ -4099,7 +4183,15 @@ impl OnyxExplorer {
         let (tx, rx) = tokio::sync::oneshot::channel::<
             OnyxResult<(Vec<FileEntry>, bool, ArchiveListingUpdate)>,
         >();
-        if let Some(vpath) = virtual_archive {
+        if let Some(vpath) = virtual_remote {
+            let creds = self.credentials_for_remote(&vpath);
+            runtime.spawn(async move {
+                let res = remote::load_remote_dir_async(vpath, creds, show_hidden, cancel)
+                    .await
+                    .map(|entries| (entries, false, None));
+                let _ = tx.send(res);
+            });
+        } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
                 let res = load_archive_dir_async(vpath, cached_archive, cancel)
                     .await
@@ -4674,17 +4766,22 @@ impl OnyxExplorer {
         }
 
         let expanded = expand_env_vars(unquoted);
-        let candidate = PathBuf::from(expanded.trim());
+        let trimmed_expanded = expanded.trim();
         let target_pane = if self.dual_pane {
             self.active_pane
         } else {
             PaneId::Primary
         };
-        let resolved = if candidate.is_absolute() {
-            candidate
+        let resolved = if let Some(rpath) = RemoteVirtualPath::parse_str(trimmed_expanded) {
+            rpath.to_path_buf()
         } else {
-            let joined = self.pane_path(target_pane).join(candidate);
-            std::path::absolute(&joined).unwrap_or(joined)
+            let candidate = PathBuf::from(trimmed_expanded);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                let joined = self.pane_path(target_pane).join(candidate);
+                std::path::absolute(&joined).unwrap_or(joined)
+            }
         };
         match target_pane {
             PaneId::Primary => self.load_directory(resolved, true, true, cx),
@@ -5761,6 +5858,19 @@ impl OnyxExplorer {
         };
 
         let virtual_archive = ArchiveVirtualPath::parse(&entry.path);
+        let virtual_remote = RemoteVirtualPath::parse(&entry.path);
+        if virtual_remote.is_some() && entry.is_dir() {
+            let summary = onyx_preview::PreviewContent::DirectorySummary {
+                item_count: 0,
+                dir_count: 0,
+                file_count: 0,
+                immediate_size_bytes: 0,
+                truncated: false,
+            };
+            self.preview
+                .apply_decoded(DecodedPreview::from_content(summary));
+            return;
+        }
         if let Some(ref vpath) = virtual_archive
             && entry.is_dir()
         {
@@ -5801,10 +5911,32 @@ impl OnyxExplorer {
         }
 
         let runtime = Arc::clone(&self.runtime);
+        let remote_creds = virtual_remote
+            .as_ref()
+            .map(|vp| self.credentials_for_remote(vp));
+        let remote_entry_size = entry.size;
         let original_path = entry.path;
         let (tx, rx) = oneshot::channel::<Result<DecodedPreview, OnyxError>>();
         runtime.spawn(async move {
-            let path = if let Some(vpath) = virtual_archive {
+            let path = if let Some(vpath) = virtual_remote {
+                if remote_entry_size > remote::MAX_REMOTE_PREVIEW_BYTES {
+                    let _ = tx.send(Err(OnyxError::OperationFailed {
+                        message: format!(
+                            "Remote file exceeds {} MiB preview limit — copy locally to inspect.",
+                            remote::MAX_REMOTE_PREVIEW_BYTES / (1024 * 1024)
+                        ),
+                    }));
+                    return;
+                }
+                let creds = remote_creds.unwrap_or_default();
+                match remote::download_remote_to_temp_async(vpath, creds, cancel.clone()).await {
+                    Ok(temp_path) => temp_path,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            } else if let Some(vpath) = virtual_archive {
                 let temp_root = std::env::temp_dir().join("onyx-archive-preview");
                 match extract_archive_member_to_temp(
                     vpath.archive_path,
@@ -6106,7 +6238,8 @@ impl OnyxExplorer {
         self.sync_secondary_watcher();
         self.update_preview(cx);
         let virtual_archive = ArchiveVirtualPath::parse(&path);
-        if virtual_archive.is_none() {
+        let virtual_remote = RemoteVirtualPath::parse(&path);
+        if virtual_archive.is_none() && virtual_remote.is_none() {
             self.spawn_git_status_for(
                 PaneId::Secondary,
                 path.clone(),
@@ -6159,7 +6292,16 @@ impl OnyxExplorer {
         type SecArchiveCache = Option<(PathBuf, u64, u64, Vec<ArchiveEntry>)>;
         let (tx, rx) =
             tokio::sync::oneshot::channel::<OnyxResult<(Vec<FileEntry>, SecArchiveCache)>>();
-        if let Some(vpath) = virtual_archive {
+        if let Some(vpath) = virtual_remote {
+            let creds = self.credentials_for_remote(&vpath);
+            let show_hidden = self.show_hidden;
+            runtime.spawn(async move {
+                let res = remote::load_remote_dir_async(vpath, creds, show_hidden, cancel)
+                    .await
+                    .map(|entries| (entries, None));
+                let _ = tx.send(res);
+            });
+        } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
                 let res = load_archive_dir_async(vpath, cached_archive, cancel).await;
                 let _ = tx.send(res);
@@ -6286,6 +6428,9 @@ impl OnyxExplorer {
 
     fn sync_secondary_watcher(&mut self) {
         if !self.dual_pane {
+            return;
+        }
+        if RemoteVirtualPath::parse(&self.secondary.path).is_some() {
             return;
         }
         let path = ArchiveVirtualPath::parse(&self.secondary.path)
@@ -6559,6 +6704,32 @@ impl OnyxExplorer {
                 }
             })
             .detach();
+        } else if let Some(vpath) = RemoteVirtualPath::parse(&entry.path) {
+            let creds = self.credentials_for_remote(&vpath);
+            let runtime = Arc::clone(&self.runtime);
+            let cancel = CancellationToken::new();
+            let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
+            runtime.spawn(async move {
+                let res = match remote::download_remote_to_temp_async(vpath, creds, cancel).await {
+                    Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
+                        .await
+                        .map_err(|err| OnyxError::OperationFailed {
+                            message: format!("Open remote file task failed: {err}"),
+                        })
+                        .and_then(|inner| inner),
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(err)) = rx.await {
+                    let _ = this.update(cx, |explorer, cx| {
+                        explorer.status_message = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         } else {
             let path = entry.path;
             self.runtime.spawn_blocking(move || {
@@ -6679,6 +6850,7 @@ impl OnyxExplorer {
             for entry in self.pane_entries(*pane) {
                 if entry.is_dir()
                     || ArchiveVirtualPath::parse(&entry.path).is_some()
+                    || RemoteVirtualPath::parse(&entry.path).is_some()
                     || !is_thumbnail_supported(&entry.path)
                     || self.thumbnails.contains_key(&entry.path)
                 {
@@ -6775,6 +6947,9 @@ impl OnyxExplorer {
         for pane in panes {
             for entry in self.pane_entries(pane) {
                 let key = entry_icon_key(entry);
+                if RemoteVirtualPath::parse(&entry.path).is_some() && key.starts_with("path:") {
+                    continue;
+                }
                 if self.icons.needs_fetch(&key) {
                     candidates
                         .entry(key)
@@ -7048,6 +7223,25 @@ impl OnyxExplorer {
             cx.notify();
             return;
         }
+        if let Some(rpath) = RemoteVirtualPath::parse(&rename.path) {
+            if let Some(parent_vp) = rpath.parent().and_then(|p| RemoteVirtualPath::parse(&p)) {
+                let renamed_path = parent_vp.join(&new_name).to_path_buf();
+                match rename.pane {
+                    PaneId::Primary => self.pending_selection = Some(renamed_path),
+                    PaneId::Secondary => self.secondary.pending_selection = Some(renamed_path),
+                }
+            }
+            let creds = self.credentials_for_remote(&rpath);
+            self.start_operation(
+                FileOperation::RemoteRename {
+                    source: rpath,
+                    name: new_name,
+                    creds,
+                },
+                cx,
+            );
+            return;
+        }
         if let Some(parent) = rename.path.parent() {
             let renamed_path = parent.join(&new_name);
             match rename.pane {
@@ -7189,16 +7383,52 @@ impl OnyxExplorer {
         a11y::close_modal(self, ModalSurface::Prompt, window, cx);
 
         let operation = match prompt.kind {
-            PromptKind::NewFolder(parent) => FileOperation::Create {
-                parent,
-                name: input_text,
-            },
-            PromptKind::Rename(source) => FileOperation::Rename {
-                source,
-                name: input_text,
-            },
+            PromptKind::NewFolder(parent) => {
+                if let Some(rpath) = RemoteVirtualPath::parse(&parent) {
+                    let creds = self.credentials_for_remote(&rpath);
+                    FileOperation::RemoteCreateDir {
+                        parent: rpath,
+                        name: input_text,
+                        creds,
+                    }
+                } else {
+                    FileOperation::Create {
+                        parent,
+                        name: input_text,
+                    }
+                }
+            }
+            PromptKind::Rename(source) => {
+                if let Some(rpath) = RemoteVirtualPath::parse(&source) {
+                    let creds = self.credentials_for_remote(&rpath);
+                    FileOperation::RemoteRename {
+                        source: rpath,
+                        name: input_text,
+                        creds,
+                    }
+                } else {
+                    FileOperation::Rename {
+                        source,
+                        name: input_text,
+                    }
+                }
+            }
             PromptKind::PermanentDelete(paths) => {
-                FileOperation::PermanentDelete(PermanentDeleteRequest::confirmed(paths))
+                let first_remote = paths.first().and_then(|p| RemoteVirtualPath::parse(p));
+                if let Some(first) = first_remote {
+                    let creds = self.credentials_for_remote(&first);
+                    let pane = self.active_pane;
+                    let targets = paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            RemoteVirtualPath::parse(&p)
+                                .map(|rp| (rp, self.pane_remote_entry_is_dir(pane, &p)))
+                        })
+                        .collect();
+                    FileOperation::RemoteDelete { targets, creds }
+                } else {
+                    FileOperation::PermanentDelete(PermanentDeleteRequest::confirmed(paths))
+                }
             }
             PromptKind::EmptyRecycleBin => FileOperation::EmptyRecycleBin,
         };
@@ -7216,6 +7446,35 @@ impl OnyxExplorer {
     fn write_selection_to_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
         if paths.is_empty() {
+            return;
+        }
+        if self.is_remote_pane(self.active_pane) {
+            if cut {
+                self.status_message = Some(
+                    "Cut is not supported on remote servers — copy items and delete manually if needed."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let pane = self.active_pane;
+            let items: Vec<(RemoteVirtualPath, bool)> = paths
+                .iter()
+                .filter_map(|p| {
+                    RemoteVirtualPath::parse(p)
+                        .map(|rp| (rp, self.pane_remote_entry_is_dir(pane, p)))
+                })
+                .collect();
+            if !items.is_empty() {
+                let count = items.len();
+                self.archive_clipboard = None;
+                self.remote_clipboard = Some(items);
+                self.can_paste = true;
+                self.status_message = Some(format!(
+                    "Copied {count} remote item(s) — Paste (Ctrl+V) in a local folder to download."
+                ));
+                cx.notify();
+            }
             return;
         }
         if self.is_virtual_archive_pane(self.active_pane) {
@@ -7243,6 +7502,7 @@ impl OnyxExplorer {
                 && !inner_paths.is_empty()
             {
                 let count = inner_paths.len();
+                self.remote_clipboard = None;
                 self.archive_clipboard = Some((archive_path, inner_paths));
                 self.can_paste = true;
                 self.status_message = Some(format!(
@@ -7253,6 +7513,7 @@ impl OnyxExplorer {
             return;
         }
         self.archive_clipboard = None;
+        self.remote_clipboard = None;
         self.can_paste = true;
         let _ = self
             .clipboard_tx
@@ -7273,7 +7534,37 @@ impl OnyxExplorer {
             self.refuse_in_virtual_archive("Pasting into an archive", cx);
             return;
         }
+        if let Some(remote_items) = self.remote_clipboard.clone() {
+            if RemoteVirtualPath::parse(&destination).is_some() {
+                self.status_message = Some(
+                    "Direct server-to-server copy is not supported — paste into a local folder first."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if let Some((first, _)) = remote_items.first() {
+                let creds = self.credentials_for_remote(first);
+                self.start_operation(
+                    FileOperation::RemoteDownload {
+                        sources: remote_items,
+                        creds,
+                        dest_dir: destination,
+                    },
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some((archive_path, inner_paths)) = self.archive_clipboard.clone() {
+            if RemoteVirtualPath::parse(&destination).is_some() {
+                self.status_message = Some(
+                    "Extract archive items to a local folder before uploading to a remote server."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
             self.start_operation(
                 FileOperation::ExtractArchiveMembers {
                     archive_path,
@@ -7290,6 +7581,41 @@ impl OnyxExplorer {
         {
             self.status_message = Some("A file operation is already in progress.".to_string());
             cx.notify();
+            return;
+        }
+        if let Some(dest_vpath) = RemoteVirtualPath::parse(&destination) {
+            self.pending_conflict_check = true;
+            let clipboard = self.clipboard_tx.clone();
+            let runtime = Arc::clone(&self.runtime);
+            let creds = self.credentials_for_remote(&dest_vpath);
+            let (tx, rx) = oneshot::channel();
+            runtime.spawn(async move {
+                let (reply, answer) = oneshot::channel();
+                let _ = clipboard.send(ClipboardCommand::Read(reply));
+                let files = answer.await.ok().flatten().map(|(sources, _cut)| sources);
+                let _ = tx.send(files);
+            });
+            cx.spawn(async move |this, cx| {
+                let sources = rx.await.ok().flatten().unwrap_or_default();
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.pending_conflict_check = false;
+                    if sources.is_empty() {
+                        explorer.status_message =
+                            Some("The clipboard has no local files to upload.".to_string());
+                        cx.notify();
+                        return;
+                    }
+                    explorer.start_operation(
+                        FileOperation::RemoteUpload {
+                            sources,
+                            dest_dir: dest_vpath,
+                            creds,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
             return;
         }
         self.pending_conflict_check = true;
@@ -7510,7 +7836,9 @@ impl OnyxExplorer {
     }
 
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_in_virtual_archive("Duplicating items", cx) {
+        if self.refuse_in_virtual_archive("Duplicating items", cx)
+            || self.refuse_in_remote("Duplicating remote items", cx)
+        {
             return;
         }
         let Some(entry) = self.selected_entry().cloned() else {
@@ -7522,6 +7850,14 @@ impl OnyxExplorer {
     /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete).
     pub fn recycle_selection(&mut self, cx: &mut Context<Self>) {
         if self.refuse_in_virtual_archive("Deleting items", cx) {
+            return;
+        }
+        if self.is_remote_pane(self.active_pane) {
+            self.status_message = Some(
+                "Remote servers have no Recycle Bin — press Shift+Delete to delete permanently."
+                    .to_string(),
+            );
+            cx.notify();
             return;
         }
         let paths = self.selected_paths();
@@ -7796,6 +8132,8 @@ impl OnyxExplorer {
         if self.refuse_in_recycle_bin("That Shell action", cx)
             || ArchiveVirtualPath::parse(&path).is_some()
                 && self.refuse_in_virtual_archive("That Shell action", cx)
+            || RemoteVirtualPath::parse(&path).is_some()
+                && self.refuse_in_remote("That Shell action", cx)
         {
             return;
         }
@@ -8333,6 +8671,9 @@ impl OnyxExplorer {
     }
 
     fn compress_selection_with_ext(&mut self, format_ext: &'static str, cx: &mut Context<Self>) {
+        if self.refuse_in_remote("Compressing items", cx) {
+            return;
+        }
         let selected = self.selected_entries();
         if selected.is_empty() {
             self.status_message = Some("Select a file or folder to compress.".to_string());
@@ -8361,6 +8702,9 @@ impl OnyxExplorer {
 
     /// Extracts the selected archive into the active directory.
     pub fn extract_selected_archive(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_remote("Extracting archives", cx) {
+            return;
+        }
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -8542,6 +8886,9 @@ impl OnyxExplorer {
 
     /// Opens the selected archive seamlessly as a virtual folder in the active pane.
     pub fn browse_selected_archive(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_remote("Browsing archives in place", cx) {
+            return;
+        }
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -8684,6 +9031,15 @@ impl OnyxExplorer {
             }
             return;
         }
+        if drag
+            .sources
+            .iter()
+            .any(|src| RemoteVirtualPath::parse(src).is_some())
+            || RemoteVirtualPath::parse(&destination_dir).is_some()
+        {
+            self.handle_remote_drop_to(drag.sources, destination_dir, cx);
+            return;
+        }
         let mut valid_sources = Vec::with_capacity(drag.sources.len());
         let mut last_reject = None;
         for source in drag.sources {
@@ -8781,6 +9137,16 @@ impl OnyxExplorer {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        if drag
+            .sources
+            .iter()
+            .any(|src| RemoteVirtualPath::parse(src).is_some())
+        {
+            self.status_message =
+                Some("Drag onto another Onyx pane or folder to download remote files.".to_string());
+            cx.notify();
+            return;
+        }
         cx.notify();
         // The pointer already left the client area, so the drag image is anchored
         // at the point the drag started from: that is where the held item sits.
@@ -8824,6 +9190,10 @@ impl OnyxExplorer {
         }
         let raw_paths = paths.paths();
         if raw_paths.is_empty() {
+            return;
+        }
+        if RemoteVirtualPath::parse(&destination).is_some() {
+            self.handle_remote_drop_to(raw_paths.to_vec(), destination, cx);
             return;
         }
         let mut valid_sources = Vec::with_capacity(raw_paths.len());
@@ -9314,6 +9684,7 @@ impl OnyxExplorer {
             "reset-folder-view" => self.reset_folder_view_in(self.active_pane, cx),
             "collapse-all-tree" => self.collapse_all_tree_folders(cx),
             "connect-network" => self.open_network_connect_dialog(window, cx),
+            "connect-remote" => self.open_remote_connect_dialog(window, cx),
             "compress-zip" => self.compress_selection_to_zip(cx),
             "compress-7z" => self.compress_selection_to_7z(cx),
             "extract-here" => self.extract_selected_archive(cx),
@@ -10567,6 +10938,9 @@ impl Render for OnyxExplorer {
         }
         if let Some(network_dialog) = network_dialog::render_network_connect_dialog(self, cx) {
             root = root.child(network_dialog);
+        }
+        if let Some(remote_dialog) = remote_dialog::render_remote_connect_dialog(self, cx) {
+            root = root.child(remote_dialog);
         }
         if let Some(conflict_dialog) = overlays::render_conflict_dialog(self, cx) {
             root = root.child(conflict_dialog);
@@ -12200,6 +12574,39 @@ mod tests {
         assert_eq!(
             archive_destination_with_ext(&sources, dir, "7z", move |p| p == taken),
             PathBuf::from("C:/data/docs (2).7z")
+        );
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn remote_profile_virtual_path_and_connection_key_match() {
+        let profile = onyx_config::RemoteConnectionProfile {
+            name: "Prod SFTP".to_string(),
+            protocol: "sftp".to_string(),
+            host: "Files.Example.com".to_string(),
+            port: 2222,
+            username: "deploy".to_string(),
+            initial_path: "/var/www".to_string(),
+            key_path: Some(r"C:\keys\id_ed25519".to_string()),
+        };
+        let vpath = profile.to_virtual_path().expect("valid remote profile");
+        assert_eq!(vpath.protocol, onyx_core::RemoteProtocol::Sftp);
+        assert_eq!(
+            vpath.to_uri_string(),
+            "sftp://deploy@Files.Example.com:2222/var/www"
+        );
+        let root = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            Some("deploy".to_string()),
+            "files.example.com",
+            Some(2222),
+            "/",
+        )
+        .expect("valid remote root");
+        assert_eq!(vpath.connection_key(), root.connection_key());
+        assert_eq!(
+            vpath.parent().expect("parent"),
+            PathBuf::from("sftp://deploy@Files.Example.com:2222/var")
         );
     }
 }

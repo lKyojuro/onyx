@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 notify.workspace = true
 onyx-core.workspace = true
 onyx-windows.workspace = true

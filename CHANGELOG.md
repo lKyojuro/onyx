@@ -34,6 +34,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   - `Compact` (26 px) / `Cozy` (33 px) / `Comfortable` (40 px) density modes and user `.toml` theme loading with sample theme generator (`create-sample-theme`).
 - **Horizontal/Vertical Split Presets & NTFS MFT Fast Enumeration** (`onyx-config`, `onyx-windows::usn`, `onyx-ui-gpui`):
   - Switchable `Vertical` / `Horizontal` dual-pane splits, built-in & user-saved `WorkspacePreset`s (`Focus`, `Dual V`, `Dual H`, `Inspector`), and `FSCTL_ENUM_USN_DATA` MFT volume enumeration helpers (`enumerate_mft_volume_entries`, `build_mft_subtree_counts`).
+- **Full `Redo`, Multi-Step Undo History & `Win+E` Intercept** (`onyx-operations`, `onyx-windows::default_explorer`, `onyx-config::keybindings`, `onyx-ui-gpui`):
+  - Dual Undo/Redo journal (`redo_last`, `undo_history_snapshot`), Undo History modal (`Ctrl+Shift+H`), toolbar `Redo`/`History` buttons, and HKCU `Win+E` Explorer intercept toggle + 1-click Windows Explorer defaults rollback in Settings.
+- **Archives as Virtual Folders & `.rar` Support** (`onyx-core`, `onyx-operations::archive`, `onyx-ui-gpui`):
+  - Seamless in-pane browsing of `.zip`, `.tar.gz`/`.tgz`, `.7z`, and `.rar` containers via `<archive>::<inner>` virtual paths, bounded archive listing cache, direct preview/Quick Look & file open, copy-out (`Ctrl+C`/`Ctrl+V` + drag-out), and read/extract for RAR4/RAR5 via Windows `bsdtar` (`CREATE_NO_WINDOW`).
+- **Direct FTP (`ftp://`) & SFTP (`sftp://`) Client and Sidebar Manager** (`onyx-core`, `onyx-config`, `onyx-fs::remote`, `onyx-ui-gpui`):
+  - Pure-Rust async RFC 959 FTP client and Windows OpenSSH `sftp.exe` batch backend, `RemoteVirtualPath` address-bar navigation & breadcrumbs, in-memory-only credentials (never written to `config.toml`), Sidebar **REMOTE** connection profiles (`RemoteConnectionProfile`), remote preview/open, copy/drag upload & download, mkdir, rename, and delete.
 
 ### Changed
 - **Explorer Module Split & Non-Pinned Icon Cache Trimming** (`crates/onyx-ui-gpui/src/explorer/`, `icons.rs`):

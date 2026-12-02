@@ -128,6 +128,9 @@ pub struct AppConfig {
     /// User-saved workspace panel/split presets.
     #[serde(default)]
     pub workspace_presets: Vec<WorkspacePreset>,
+    /// Saved remote FTP / SFTP connection profiles (credentials stored only in memory or SSH agent).
+    #[serde(default)]
+    pub remote_connections: Vec<RemoteConnectionProfile>,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -162,6 +165,7 @@ impl Default for AppConfig {
             ui_density: UiDensity::default(),
             custom_theme: None,
             workspace_presets: Vec::new(),
+            remote_connections: Vec::new(),
             recent_locations: Vec::new(),
         }
     }
@@ -299,6 +303,8 @@ pub const SIDEBAR_GROUP_CLOUD: &str = "cloud";
 pub const SIDEBAR_GROUP_LINUX: &str = "linux";
 /// Stable sidebar group identifier for Network locations / shares.
 pub const SIDEBAR_GROUP_NETWORK: &str = "network";
+/// Stable sidebar group identifier for Remote (FTP / SFTP) server profiles.
+pub const SIDEBAR_GROUP_REMOTE: &str = "remote";
 /// Stable sidebar group identifier for Color Tags.
 pub const SIDEBAR_GROUP_TAGS: &str = "tags";
 /// All valid sidebar group identifiers.
@@ -309,8 +315,59 @@ pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_CLOUD,
     SIDEBAR_GROUP_LINUX,
     SIDEBAR_GROUP_NETWORK,
+    SIDEBAR_GROUP_REMOTE,
     SIDEBAR_GROUP_TAGS,
 ];
+
+/// Saved FTP / SFTP connection profile persisted in `config.toml` without plaintext secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConnectionProfile {
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default = "default_remote_initial_path")]
+    pub initial_path: String,
+    #[serde(default)]
+    pub key_path: Option<String>,
+}
+
+fn default_remote_initial_path() -> String {
+    "/".to_string()
+}
+
+impl RemoteConnectionProfile {
+    /// Parses `protocol` (`"ftp"` / `"sftp"`) and builds a [`onyx_core::RemoteVirtualPath`].
+    #[must_use]
+    pub fn to_virtual_path(&self) -> Option<onyx_core::RemoteVirtualPath> {
+        let proto = onyx_core::RemoteProtocol::from_scheme(&self.protocol)?;
+        onyx_core::RemoteVirtualPath::new(
+            proto,
+            (!self.username.trim().is_empty()).then(|| self.username.clone()),
+            self.host.clone(),
+            Some(self.port),
+            &self.initial_path,
+        )
+    }
+
+    /// Concise display label shown in the Sidebar Remote list.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        let proto = onyx_core::RemoteProtocol::from_scheme(&self.protocol)
+            .map_or("REMOTE", onyx_core::RemoteProtocol::label);
+        if self.username.trim().is_empty() {
+            format!("{} ({proto})", self.host)
+        } else {
+            format!("{}@{} ({proto})", self.username, self.host)
+        }
+    }
+}
 
 /// Maximum number of per-folder view overrides retained in [`SessionState::folder_views`].
 pub const MAX_FOLDER_VIEW_OVERRIDES: usize = 256;

@@ -13,6 +13,7 @@ pub mod nav_bar;
 pub mod network_dialog;
 pub mod overlays;
 pub mod preview_pane;
+pub mod remote_dialog;
 pub mod selection;
 pub mod settings_overlay;
 pub mod sidebar;

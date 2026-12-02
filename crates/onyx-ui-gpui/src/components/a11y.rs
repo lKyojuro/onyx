@@ -29,6 +29,9 @@ const QUICK_LOOK_SLOTS: usize = 2;
 /// Focus slots reserved for Connect Network Share modal:
 /// drive letter selector, persistent checkbox, Cancel, Connect.
 const NETWORK_CONNECT_SLOTS: usize = 5;
+/// Focus slots reserved for the Connect Remote Server (FTP / SFTP) modal:
+/// FTP toggle, SFTP toggle, save toggle, Cancel, Connect.
+const REMOTE_CONNECT_SLOTS: usize = 6;
 /// Focus slots reserved for the Undo & Redo History modal:
 /// close button, Undo Top, Redo Top.
 const UNDO_HISTORY_SLOTS: usize = 3;
@@ -134,6 +137,7 @@ pub(crate) struct Modals {
     pub(crate) archive: FocusRing,
     pub(crate) quick_look: FocusRing,
     pub(crate) network_connect: FocusRing,
+    pub(crate) remote_connect: FocusRing,
     pub(crate) undo_history: FocusRing,
 }
 
@@ -148,6 +152,7 @@ impl Modals {
             archive: FocusRing::new(ARCHIVE_SLOTS, cx),
             quick_look: FocusRing::new(QUICK_LOOK_SLOTS, cx),
             network_connect: FocusRing::new(NETWORK_CONNECT_SLOTS, cx),
+            remote_connect: FocusRing::new(REMOTE_CONNECT_SLOTS, cx),
             undo_history: FocusRing::new(UNDO_HISTORY_SLOTS, cx),
         }
     }
@@ -165,6 +170,7 @@ impl Modals {
             ModalSurface::Settings => &self.settings,
             ModalSurface::QuickLook => &self.quick_look,
             ModalSurface::NetworkConnect => &self.network_connect,
+            ModalSurface::RemoteConnect => &self.remote_connect,
             ModalSurface::UndoHistory => &self.undo_history,
         }
     }
@@ -179,6 +185,7 @@ impl Modals {
             ModalSurface::Settings => &mut self.settings,
             ModalSurface::QuickLook => &mut self.quick_look,
             ModalSurface::NetworkConnect => &mut self.network_connect,
+            ModalSurface::RemoteConnect => &mut self.remote_connect,
             ModalSurface::UndoHistory => &mut self.undo_history,
         }
     }
@@ -195,6 +202,7 @@ pub(crate) enum ModalSurface {
     Settings,
     QuickLook,
     NetworkConnect,
+    RemoteConnect,
     UndoHistory,
 }
 

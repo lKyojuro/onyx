@@ -84,6 +84,7 @@ impl OnyxExplorer {
     ) {
         if (self.folder_size_mode == FolderSizeMode::Off && !force_scan)
             || self.is_virtual_archive_pane(pane)
+            || self.is_remote_pane(pane)
         {
             return;
         }

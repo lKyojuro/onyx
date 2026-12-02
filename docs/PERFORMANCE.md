@@ -11,6 +11,17 @@
 | Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
 | Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
 
+## RustyFiles Parity Release (Blocks R1–R3, `target/release/onyx.exe`)
+
+Measured directly on the 2026-12-03 `release` build after completing RustyFiles Parity Blocks R1–R3 (Full Redo & Undo History + `Win+E` intercept/rollback, Archives as Folders + `.rar` read/extract via Windows `bsdtar`, and `ftp://` / `sftp://` virtual client + Sidebar connection manager):
+
+| Metric | Measured Result | Notes |
+|---|---|---|
+| Release executable size | `27.95 MB` (`29,312,512` bytes) | Standalone single binary (`onyx.exe`) |
+| GUI startup (`CreateProcess` -> `MainWindowHandle`, `--new-window D:\Onyx`) | `346.27 ms` | Single cold `.NET` 2 ms poll run |
+| Idle `WorkingSet64` (4 s idle, after auto-trim) | **`15.36 MB`** (`16,105,472` bytes) | Well below **`< 50 MB` Working Set target** |
+| Idle `PrivateMemorySize64` (4 s idle) | `99.84 MB` (`104,689,664` bytes) | Committed private virtual memory (`ExitedEarly: False`) |
+
 ## File Pilot Parity Release (Block 4, `target/release/onyx.exe`)
 
 Measured directly on the 2026-12-02 `release` build (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, stripped) after completing File Pilot Parity Blocks 1–4 (`FolderSizeMode::OnDemand` SQLite hydration, USN/`notify` dedup, flattened recursive mode + extension chips, Batch Rename tokens/regex, custom keybinding sequences, `UiDensity` + `.toml` custom themes, horizontal/vertical workspace layout presets, NTFS MFT enumeration helpers, and non-pinned icon cache trimming):

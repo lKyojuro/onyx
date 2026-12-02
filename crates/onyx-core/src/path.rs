@@ -153,6 +153,309 @@ impl ArchiveVirtualPath {
     }
 }
 
+/// Supported remote virtual filesystem transport protocols (`ftp://` and `sftp://`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteProtocol {
+    Ftp,
+    Sftp,
+}
+
+impl RemoteProtocol {
+    /// URI scheme prefix without `"://"`.
+    #[must_use]
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Self::Ftp => "ftp",
+            Self::Sftp => "sftp",
+        }
+    }
+
+    /// Standard TCP port for the protocol (`21` for FTP, `22` for SFTP).
+    #[must_use]
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Ftp => 21,
+            Self::Sftp => 22,
+        }
+    }
+
+    /// Short uppercase UI label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ftp => "FTP",
+            Self::Sftp => "SFTP",
+        }
+    }
+
+    /// Parses a case-insensitive protocol name (`"ftp"` or `"sftp"`).
+    #[must_use]
+    pub fn from_scheme(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ftp" => Some(Self::Ftp),
+            "sftp" => Some(Self::Sftp),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized representation of a directory or file accessed over `ftp://` or `sftp://`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteVirtualPath {
+    pub protocol: RemoteProtocol,
+    pub username: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub remote_path: String,
+}
+
+impl RemoteVirtualPath {
+    /// Constructs a validated [`RemoteVirtualPath`], normalizing host and UNIX remote path (`/`).
+    #[must_use]
+    pub fn new(
+        protocol: RemoteProtocol,
+        username: Option<String>,
+        host: impl Into<String>,
+        port: Option<u16>,
+        remote_path: impl AsRef<str>,
+    ) -> Option<Self> {
+        let host = host.into().trim().to_string();
+        if host.is_empty()
+            || host.contains('/')
+            || host.contains('\\')
+            || host.chars().any(char::is_whitespace)
+            || host.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let clean_user = username
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && !u.chars().any(char::is_control));
+        let port = match port {
+            Some(0) | None => protocol.default_port(),
+            Some(p) => p,
+        };
+        let remote_path = Self::normalize_remote_path(remote_path.as_ref());
+        Some(Self {
+            protocol,
+            username: clean_user,
+            host,
+            port,
+            remote_path,
+        })
+    }
+
+    fn normalize_remote_path(raw: &str) -> String {
+        let mut stack: Vec<String> = Vec::new();
+        for seg in raw.replace('\\', "/").split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other.to_string()),
+            }
+        }
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    }
+
+    /// Parses a `ftp://...` or `sftp://...` [`Path`].
+    #[must_use]
+    pub fn parse(path: &Path) -> Option<Self> {
+        Self::parse_str(&normalize_display_path(path))
+    }
+
+    /// Parses a raw string URI such as `"sftp://alice@host:2222/var/www"` or `"ftp://host/pub"`.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().replace('\\', "/");
+        let (scheme, rest) = trimmed.split_once("://")?;
+        let protocol = RemoteProtocol::from_scheme(scheme)?;
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((auth, path_tail)) => (auth, path_tail),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return None;
+        }
+
+        let (username, host_port) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u.to_string()), hp),
+            None => (None, authority),
+        };
+        if host_port.is_empty() {
+            return None;
+        }
+
+        let (host, port) = if let Some(bracket_rest) = host_port.strip_prefix('[') {
+            let (ipv6, tail) = bracket_rest.split_once(']')?;
+            let port = if let Some(port_str) = tail.strip_prefix(':') {
+                if port_str.is_empty() {
+                    None
+                } else {
+                    Some(port_str.parse::<u16>().ok()?)
+                }
+            } else if tail.is_empty() {
+                None
+            } else {
+                return None;
+            };
+            (ipv6.to_string(), port)
+        } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
+            let port = if port_str.is_empty() {
+                None
+            } else {
+                Some(port_str.parse::<u16>().ok()?)
+            };
+            (h.to_string(), port)
+        } else {
+            (host_port.to_string(), None)
+        };
+
+        Self::new(protocol, username, host, port, path_part)
+    }
+
+    /// Formats the canonical remote URI, omitting the port when it equals `protocol.default_port()`.
+    #[must_use]
+    pub fn to_uri_string(&self) -> String {
+        let host_fmt = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let auth = match &self.username {
+            Some(user) if !user.is_empty() => format!("{user}@{host_fmt}"),
+            _ => host_fmt,
+        };
+        let port_suffix = if self.port == self.protocol.default_port() {
+            String::new()
+        } else {
+            format!(":{}", self.port)
+        };
+        format!(
+            "{}://{auth}{port_suffix}{}",
+            self.protocol.scheme(),
+            self.remote_path
+        )
+    }
+
+    /// Converts the canonical remote URI into a [`PathBuf`] for tabs, history, and breadcrumbs.
+    #[must_use]
+    pub fn to_path_buf(&self) -> PathBuf {
+        PathBuf::from(self.to_uri_string())
+    }
+
+    /// Stable session credential lookup key (`protocol://user@host:port`).
+    #[must_use]
+    pub fn connection_key(&self) -> String {
+        format!(
+            "{}://{}@{}:{}",
+            self.protocol.scheme(),
+            self.username.as_deref().unwrap_or("").to_ascii_lowercase(),
+            self.host.to_ascii_lowercase(),
+            self.port
+        )
+    }
+
+    /// Returns the parent directory URI, or `None` when already at remote root `"/"`.
+    #[must_use]
+    pub fn parent(&self) -> Option<PathBuf> {
+        if self.remote_path == "/" {
+            return None;
+        }
+        let parent_remote = match self.remote_path.rsplit_once('/') {
+            Some(("", _)) | None => "/",
+            Some((prefix, _)) => prefix,
+        };
+        Some(
+            Self {
+                protocol: self.protocol,
+                username: self.username.clone(),
+                host: self.host.clone(),
+                port: self.port,
+                remote_path: parent_remote.to_string(),
+            }
+            .to_path_buf(),
+        )
+    }
+
+    /// Appends a child name or relative subpath onto `self.remote_path`.
+    #[must_use]
+    pub fn join(&self, child: &str) -> Self {
+        let combined = if self.remote_path == "/" {
+            format!("/{}", child.trim_start_matches(['/', '\\']))
+        } else {
+            format!(
+                "{}/{}",
+                self.remote_path,
+                child.trim_start_matches(['/', '\\'])
+            )
+        };
+        Self {
+            protocol: self.protocol,
+            username: self.username.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            remote_path: Self::normalize_remote_path(&combined),
+        }
+    }
+
+    /// Returns the concise label for tabs and location titles.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        if self.remote_path != "/"
+            && let Some((_, leaf)) = self.remote_path.rsplit_once('/')
+            && !leaf.is_empty()
+        {
+            return leaf.to_string();
+        }
+        format!("{} ({})", self.host, self.protocol.label())
+    }
+
+    /// Builds clickable breadcrumbs from the server root through `remote_path`.
+    #[must_use]
+    pub fn breadcrumbs(&self) -> Vec<BreadcrumbSegment> {
+        let root_vpath = Self {
+            protocol: self.protocol,
+            username: self.username.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            remote_path: "/".to_string(),
+        };
+        let mut segments = vec![BreadcrumbSegment {
+            label: format!("{} ({})", self.host, self.protocol.label()),
+            path: root_vpath.to_path_buf(),
+        }];
+
+        let mut acc = String::new();
+        for seg in self.remote_path.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(seg);
+            segments.push(BreadcrumbSegment {
+                label: seg.to_string(),
+                path: Self {
+                    protocol: self.protocol,
+                    username: self.username.clone(),
+                    host: self.host.clone(),
+                    port: self.port,
+                    remote_path: acc.clone(),
+                }
+                .to_path_buf(),
+            });
+        }
+        segments
+    }
+}
+
 /// A clickable segment in the breadcrumb address bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreadcrumbSegment {
@@ -260,6 +563,9 @@ pub fn split_autocomplete_prefix(expanded: &str) -> Option<(PathBuf, String)> {
 /// Builds clickable breadcrumb segments from an absolute Windows or UNC path.
 #[must_use]
 pub fn build_breadcrumbs(path: &Path) -> Vec<BreadcrumbSegment> {
+    if let Some(rp) = RemoteVirtualPath::parse(path) {
+        return rp.breadcrumbs();
+    }
     if let Some(vp) = ArchiveVirtualPath::parse(path) {
         return vp.breadcrumbs();
     }
@@ -529,5 +835,45 @@ mod tests {
         assert_eq!(crumbs[2].path, PathBuf::from(r"C:\Temp\bundle.zip::"));
         assert_eq!(crumbs[3].path, PathBuf::from(r"C:\Temp\bundle.zip::src"));
         assert_eq!(crumbs[4].path, PathBuf::from(r"C:\Temp\bundle.zip::src/ui"));
+    }
+
+    #[test]
+    fn remote_virtual_path_parses_parent_joins_and_breadcrumbs() {
+        assert!(RemoteVirtualPath::parse_str("https://example.com").is_none());
+        assert!(RemoteVirtualPath::parse_str("ftp://").is_none());
+        assert!(RemoteVirtualPath::parse_str(r"C:\Users\me").is_none());
+
+        let Some(root) = RemoteVirtualPath::parse_str("SFTP://deploy@prod.example.com") else {
+            panic!("expected parsed SFTP URL");
+        };
+        assert_eq!(root.protocol, RemoteProtocol::Sftp);
+        assert_eq!(root.port, 22);
+        assert_eq!(root.username.as_deref(), Some("deploy"));
+        assert_eq!(root.remote_path, "/");
+        assert_eq!(root.to_uri_string(), "sftp://deploy@prod.example.com/");
+        assert!(root.parent().is_none());
+
+        let nested = root.join("var/www/app");
+        assert_eq!(
+            nested.to_uri_string(),
+            "sftp://deploy@prod.example.com/var/www/app"
+        );
+        assert_eq!(nested.display_label(), "app");
+        assert_eq!(
+            nested.parent(),
+            Some(PathBuf::from("sftp://deploy@prod.example.com/var/www"))
+        );
+
+        let crumbs = build_breadcrumbs(&nested.to_path_buf());
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["prod.example.com (SFTP)", "var", "www", "app"]);
+
+        let Some(custom_ftp) = RemoteVirtualPath::parse_str("ftp://127.0.0.1:2121/files/sub/")
+        else {
+            panic!("expected parsed FTP URL with custom port");
+        };
+        assert_eq!(custom_ftp.port, 2121);
+        assert_eq!(custom_ftp.to_uri_string(), "ftp://127.0.0.1:2121/files/sub");
+        assert_eq!(custom_ftp.connection_key(), "ftp://@127.0.0.1:2121");
     }
 }

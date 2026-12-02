@@ -12,10 +12,11 @@ use gpui_kit::{
 };
 use onyx_config::{
     SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_LINUX,
-    SIDEBAR_GROUP_NETWORK, SIDEBAR_GROUP_QUICK_ACCESS, SIDEBAR_GROUP_TAGS,
+    SIDEBAR_GROUP_NETWORK, SIDEBAR_GROUP_QUICK_ACCESS, SIDEBAR_GROUP_REMOTE, SIDEBAR_GROUP_TAGS,
 };
 use onyx_core::{
-    DriveInfo, DriveKind, FileTag, KnownFolderKind, format_bytes, normalize_display_path,
+    DriveInfo, DriveKind, FileTag, KnownFolderKind, RemoteVirtualPath, format_bytes,
+    normalize_display_path,
 };
 use onyx_windows::NetworkConnection;
 use std::path::PathBuf;
@@ -445,6 +446,108 @@ pub fn render_sidebar(
         }
     }
 
+    // Remote (FTP / SFTP) section with saved connection profiles
+    let remote_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_REMOTE);
+    let remote_header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .gap(px(4.0))
+        .child(div().flex_1().min_w(px(0.0)).child(section_header(
+            "hdr-remote",
+            "REMOTE",
+            remote_collapsed,
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_sidebar_group(SIDEBAR_GROUP_REMOTE, cx);
+            }),
+        )))
+        .child(with_tooltip(
+            div()
+                .id("sidebar-connect-remote")
+                .role(Role::Button)
+                .aria_label("Connect remote server (FTP / SFTP)")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|explorer, _, window, cx| {
+                    cx.stop_propagation();
+                    explorer.open_remote_connect_dialog(window, cx);
+                }))
+                .child(render_glyph(OnyxGlyph::Plus, px(12.0), theme.text_muted())),
+            "Connect FTP / SFTP…",
+            None,
+            theme,
+        ));
+
+    let mut remote_col = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(2.0))
+        .child(remote_header_row);
+    if !remote_collapsed {
+        let active_remote_key = RemoteVirtualPath::parse(current).map(|r| r.connection_key());
+        if view.config.remote_connections.is_empty() {
+            remote_col = remote_col.child(sidebar_nav_row(
+                "sidebar-connect-remote-empty".into(),
+                "Connect to FTP / SFTP…",
+                OnyxGlyph::Plus,
+                None,
+                false,
+                false,
+                theme,
+                cx.listener(|explorer, _, window, cx| {
+                    explorer.open_remote_connect_dialog(window, cx);
+                }),
+                None,
+                false,
+                None,
+                None,
+                cx,
+            ));
+        } else {
+            for (idx, profile) in view.config.remote_connections.iter().enumerate() {
+                let Some(vpath) = profile.to_virtual_path() else {
+                    continue;
+                };
+                let target = vpath.to_path_buf();
+                let active = active_remote_key
+                    .as_ref()
+                    .is_some_and(|key| key == &vpath.connection_key());
+                let label = profile.display_label();
+                remote_col = remote_col.child(sidebar_nav_row(
+                    ("sidebar-remote-profile", idx).into(),
+                    &label,
+                    OnyxGlyph::Globe,
+                    None,
+                    active,
+                    true,
+                    theme,
+                    cx.listener(move |explorer, _, _, cx| {
+                        explorer.navigate_to(target.clone(), cx);
+                    }),
+                    Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                        explorer.remove_remote_connection(idx, cx);
+                    }))),
+                    false,
+                    None,
+                    None,
+                    cx,
+                ));
+            }
+        }
+    }
+
     // Cloud Storage section (OneDrive, iCloud, Dropbox, Google Drive, etc.)
     let cloud_col = if cloud_entries.is_empty() {
         None
@@ -613,6 +716,7 @@ pub fn render_sidebar(
         .child(recycle_row)
         .child(drives_col)
         .child(network_col)
+        .child(remote_col)
         .child(tags_col);
 
     if let Some(cloud) = cloud_col {

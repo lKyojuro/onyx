@@ -20,9 +20,9 @@ pub use group::{
 };
 pub use navigation::{NavHistory, TabManager, TabState};
 pub use path::{
-    ARCHIVE_PATH_DELIMITER, ArchiveVirtualPath, BreadcrumbSegment, build_breadcrumbs,
-    expand_env_vars, format_bytes, format_timestamp, infer_type_label, normalize_display_path,
-    split_autocomplete_prefix, to_extended_length_path,
+    ARCHIVE_PATH_DELIMITER, ArchiveVirtualPath, BreadcrumbSegment, RemoteProtocol,
+    RemoteVirtualPath, build_breadcrumbs, expand_env_vars, format_bytes, format_timestamp,
+    infer_type_label, normalize_display_path, split_autocomplete_prefix, to_extended_length_path,
 };
 pub use sort::{SortColumn, SortDirection, SortSpec, natural_cmp, sort_entries};
 pub use tree::{

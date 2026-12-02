@@ -329,6 +329,40 @@ impl OnyxExplorer {
             return;
         }
 
+        if self.remote_connect_dialog.is_some() {
+            match key {
+                "escape" => {
+                    self.close_remote_connect_dialog(window, cx);
+                    cx.stop_propagation();
+                }
+                "enter" | "space" => {
+                    if let Some(slot) =
+                        a11y::modal_focused_slot(self, ModalSurface::RemoteConnect, window)
+                    {
+                        match slot {
+                            0 => self.set_remote_dialog_protocol(
+                                onyx_core::RemoteProtocol::Ftp,
+                                window,
+                                cx,
+                            ),
+                            1 => self.set_remote_dialog_protocol(
+                                onyx_core::RemoteProtocol::Sftp,
+                                window,
+                                cx,
+                            ),
+                            2 => self.toggle_remote_dialog_save_profile(cx),
+                            3 => self.close_remote_connect_dialog(window, cx),
+                            4 => self.submit_remote_connect_dialog(window, cx),
+                            _ => {}
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // The command palette stays modal: it owns the keyboard while open and
         // routes Escape/arrows/Enter itself.
         if self.command_palette.is_some() {

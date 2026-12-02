@@ -28,10 +28,14 @@ pub fn render_nav_bar(
     let active_path = view.pane_path(active_pane);
     let can_back = view.active_history().is_some_and(|h| h.can_go_back());
     let can_forward = view.active_history().is_some_and(|h| h.can_go_forward());
-    let can_up = onyx_core::ArchiveVirtualPath::parse(active_path).is_some()
-        || active_path
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty());
+    let can_up = if let Some(remote) = onyx_core::RemoteVirtualPath::parse(active_path) {
+        remote.parent().is_some()
+    } else {
+        onyx_core::ArchiveVirtualPath::parse(active_path).is_some()
+            || active_path
+                .parent()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+    };
     let is_fav = view.is_current_favorite();
     let search_focused = view
         .search_input

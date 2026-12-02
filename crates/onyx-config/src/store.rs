@@ -558,6 +558,15 @@ excluded_index_dirs = ['C:\Windows']
                 preview_visible: true,
                 preview_side: crate::model::PreviewSide::Left,
             }],
+            remote_connections: vec![crate::model::RemoteConnectionProfile {
+                name: "Build Box".to_string(),
+                protocol: "sftp".to_string(),
+                host: "build.example.com".to_string(),
+                port: 2222,
+                username: "deploy".to_string(),
+                initial_path: "/srv/releases".to_string(),
+                key_path: Some(r"C:\Users\me\.ssh\id_ed25519".to_string()),
+            }],
             ..cfg
         };
         store.save_config(&custom_cfg).unwrap();
@@ -565,6 +574,14 @@ excluded_index_dirs = ['C:\Windows']
         assert_eq!(custom_loaded.ui_density, crate::model::UiDensity::Compact);
         assert_eq!(custom_loaded.custom_theme.as_deref(), Some("nord-night"));
         assert_eq!(custom_loaded.workspace_presets.len(), 1);
+        assert_eq!(custom_loaded.remote_connections.len(), 1);
+        assert_eq!(
+            custom_loaded.remote_connections[0]
+                .to_virtual_path()
+                .unwrap()
+                .to_uri_string(),
+            "sftp://deploy@build.example.com:2222/srv/releases"
+        );
         assert_eq!(
             custom_loaded.workspace_presets[0].split_orientation,
             crate::model::SplitOrientation::Horizontal

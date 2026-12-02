@@ -40,7 +40,7 @@ impl std::fmt::Debug for NetworkConnectDialogState {
     }
 }
 
-fn dialog_input_row(
+pub(crate) fn dialog_input_row(
     label: &str,
     hint: Option<&str>,
     field: impl IntoElement,

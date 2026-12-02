@@ -5046,6 +5046,7 @@ dependencies = [
 name = "onyx-fs"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "notify 9.0.0",
  "onyx-core",
  "onyx-windows",
