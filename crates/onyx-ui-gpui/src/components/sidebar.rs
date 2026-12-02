@@ -7,13 +7,16 @@ use crate::icons::{OnyxGlyph, RECYCLE_BIN_ICON_PREFIX, path_icon_key, render_gly
 use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img, px,
+    ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img,
+    prelude::FluentBuilder, px,
 };
 use onyx_config::{
     SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_LINUX,
-    SIDEBAR_GROUP_NETWORK, SIDEBAR_GROUP_QUICK_ACCESS,
+    SIDEBAR_GROUP_NETWORK, SIDEBAR_GROUP_QUICK_ACCESS, SIDEBAR_GROUP_TAGS,
 };
-use onyx_core::{DriveInfo, DriveKind, KnownFolderKind, format_bytes, normalize_display_path};
+use onyx_core::{
+    DriveInfo, DriveKind, FileTag, KnownFolderKind, format_bytes, normalize_display_path,
+};
 use onyx_windows::NetworkConnection;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -496,6 +499,105 @@ pub fn render_sidebar(
         Some(col)
     };
 
+    let tags_collapsed = view.is_sidebar_group_collapsed(SIDEBAR_GROUP_TAGS);
+    let active_tag = view.active_tag_filter();
+    let mut tags_col = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(2.0))
+        .child(section_header(
+            "hdr-tags",
+            "TAGS",
+            tags_collapsed,
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.toggle_sidebar_group(SIDEBAR_GROUP_TAGS, cx);
+            }),
+        ));
+    if !tags_collapsed {
+        for tag in FileTag::ALL {
+            let count = view.tag_count(tag);
+            let is_active = active_tag == Some(tag);
+            tags_col = tags_col.child(
+                div()
+                    .id(("sb-tag", tag as usize))
+                    .role(Role::Button)
+                    .aria_label(format!("Tag {}", tag.label()))
+                    .aria_selected(is_active)
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .pl(px(10.0))
+                    .pr(px(8.0))
+                    .gap(px(9.0))
+                    .rounded(RADIUS_SM)
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.accent_border()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if is_active {
+                        theme.bg_selected()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if !is_active {
+                            s.bg(theme.bg_hover())
+                        } else {
+                            s
+                        }
+                    })
+                    .on_click(cx.listener(move |explorer, _, _, cx| {
+                        explorer.open_tag_view(tag, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(gpui_kit::rgb(tag.hex_color())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(FONT_SM)
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                theme.text_primary()
+                            } else {
+                                theme.text_secondary()
+                            })
+                            .child(tag.label()),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(RADIUS_SM)
+                                .bg(theme.bg_badge())
+                                .text_size(FONT_XS)
+                                .text_color(theme.text_muted())
+                                .child(count.to_string()),
+                        )
+                    }),
+            );
+        }
+    }
+
     let mut scroll_content = div()
         .id("onyx-sidebar-scroll")
         .flex()
@@ -510,7 +612,8 @@ pub fn render_sidebar(
         .child(qa_col)
         .child(recycle_row)
         .child(drives_col)
-        .child(network_col);
+        .child(network_col)
+        .child(tags_col);
 
     if let Some(cloud) = cloud_col {
         scroll_content = scroll_content.child(cloud);

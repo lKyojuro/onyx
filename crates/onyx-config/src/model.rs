@@ -184,6 +184,8 @@ pub const SIDEBAR_GROUP_CLOUD: &str = "cloud";
 pub const SIDEBAR_GROUP_LINUX: &str = "linux";
 /// Stable sidebar group identifier for Network locations / shares.
 pub const SIDEBAR_GROUP_NETWORK: &str = "network";
+/// Stable sidebar group identifier for Color Tags.
+pub const SIDEBAR_GROUP_TAGS: &str = "tags";
 /// All valid sidebar group identifiers.
 pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_FAVORITES,
@@ -192,6 +194,7 @@ pub const VALID_SIDEBAR_GROUPS: &[&str] = &[
     SIDEBAR_GROUP_CLOUD,
     SIDEBAR_GROUP_LINUX,
     SIDEBAR_GROUP_NETWORK,
+    SIDEBAR_GROUP_TAGS,
 ];
 
 /// Maximum number of per-folder view overrides retained in [`SessionState::folder_views`].

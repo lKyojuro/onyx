@@ -1,5 +1,6 @@
-use onyx_core::{OnyxError, OnyxResult};
+use onyx_core::{OnyxError, OnyxResult, normalize_display_path};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,16 @@ CREATE TABLE IF NOT EXISTS dir_metadata (
     modified_at INTEGER,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS file_tags (
+    path TEXT NOT NULL,
+    display_path TEXT NOT NULL,
+    tag_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (path, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id
+    ON file_tags (tag_id, updated_at DESC);
 ";
 
 /// Recorded folder visit frequency and timestamp.
@@ -278,6 +289,204 @@ impl MetadataStore {
             .map_err(db_err)?;
         Ok(())
     }
+
+    /// Toggles `tag_id` on `path`. Returns `true` if the tag was added, `false` if removed.
+    pub fn toggle_tag(&self, path: &Path, tag_id: &str) -> OnyxResult<bool> {
+        let key = normalize_tag_key(path);
+        let display = normalize_display_path(path);
+        let tag = tag_id.trim().to_ascii_lowercase();
+        if key.is_empty() || tag.is_empty() {
+            return Ok(false);
+        }
+        let now = current_unix_secs();
+        let conn = lock_unpoisoned(&self.conn);
+        let deleted = conn
+            .execute(
+                "DELETE FROM file_tags WHERE path = ?1 AND tag_id = ?2",
+                params![key, tag],
+            )
+            .map_err(db_err)?;
+        if deleted > 0 {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO file_tags (path, display_path, tag_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path, tag_id) DO UPDATE SET
+                 display_path = excluded.display_path,
+                 updated_at = excluded.updated_at",
+            params![key, display, tag, now],
+        )
+        .map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// Returns all persisted tag IDs attached to `path`.
+    pub fn tags_for_path(&self, path: &Path) -> OnyxResult<Vec<String>> {
+        let key = normalize_tag_key(path);
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT tag_id FROM file_tags WHERE path = ?1 ORDER BY tag_id ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![key], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut tags = Vec::new();
+        for tag in rows {
+            tags.push(tag.map_err(db_err)?);
+        }
+        Ok(tags)
+    }
+
+    /// Batch-fetches tag IDs for every path in `paths`, chunked safely below SQLite's bind limit.
+    pub fn tags_for_paths(&self, paths: &[PathBuf]) -> OnyxResult<HashMap<PathBuf, Vec<String>>> {
+        let mut result = HashMap::new();
+        if paths.is_empty() {
+            return Ok(result);
+        }
+
+        let mut key_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut keys = Vec::new();
+        for p in paths {
+            let key = normalize_tag_key(p);
+            if key.is_empty() {
+                continue;
+            }
+            if !key_to_paths.contains_key(&key) {
+                keys.push(key.clone());
+            }
+            key_to_paths.entry(key).or_default().push(p.clone());
+        }
+
+        let conn = lock_unpoisoned(&self.conn);
+        for chunk in keys.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT path, tag_id FROM file_tags WHERE path IN ({placeholders}) ORDER BY tag_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt
+                .query_map(params_vec.as_slice(), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (key, tag) = row.map_err(db_err)?;
+                if let Some(orig_paths) = key_to_paths.get(&key) {
+                    for orig in orig_paths {
+                        result
+                            .entry(orig.clone())
+                            .or_insert_with(Vec::new)
+                            .push(tag.clone());
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns all file/folder paths tagged with `tag_id`, ordered most recently tagged first.
+    pub fn paths_with_tag(&self, tag_id: &str) -> OnyxResult<Vec<PathBuf>> {
+        let tag = tag_id.trim().to_ascii_lowercase();
+        if tag.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT display_path FROM file_tags WHERE tag_id = ?1 ORDER BY updated_at DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![tag], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut paths = Vec::new();
+        for p in rows {
+            paths.push(PathBuf::from(p.map_err(db_err)?));
+        }
+        Ok(paths)
+    }
+
+    /// Returns item counts grouped by persisted `tag_id`.
+    pub fn tag_counts(&self) -> OnyxResult<HashMap<String, usize>> {
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT tag_id, COUNT(*) FROM file_tags GROUP BY tag_id")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_err)?;
+        let mut counts = HashMap::new();
+        for row in rows {
+            let (tag, count) = row.map_err(db_err)?;
+            counts.insert(tag, usize::try_from(count).unwrap_or(0));
+        }
+        Ok(counts)
+    }
+
+    /// Removes all color tags attached to `path`.
+    pub fn clear_tags_for_path(&self, path: &Path) -> OnyxResult<()> {
+        let key = normalize_tag_key(path);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let conn = lock_unpoisoned(&self.conn);
+        conn.execute("DELETE FROM file_tags WHERE path = ?1", params![key])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Moves persisted tags from `old_path` to `new_path` when an item is renamed.
+    pub fn rename_tagged_path(&self, old_path: &Path, new_path: &Path) -> OnyxResult<()> {
+        let old_key = normalize_tag_key(old_path);
+        let new_key = normalize_tag_key(new_path);
+        let new_display = normalize_display_path(new_path);
+        if old_key.is_empty() || new_key.is_empty() {
+            return Ok(());
+        }
+        let now = current_unix_secs();
+        let mut conn = lock_unpoisoned(&self.conn);
+        let tx = conn.transaction().map_err(db_err)?;
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT tag_id FROM file_tags WHERE path = ?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![old_key], |row| row.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(db_err)?);
+            }
+            list
+        };
+        if !existing.is_empty() {
+            tx.execute("DELETE FROM file_tags WHERE path = ?1", params![old_key])
+                .map_err(db_err)?;
+            for tag_id in existing {
+                tx.execute(
+                    "INSERT INTO file_tags (path, display_path, tag_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(path, tag_id) DO UPDATE SET
+                         display_path = excluded.display_path,
+                         updated_at = excluded.updated_at",
+                    params![new_key, new_display, tag_id, now],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for MetadataStore {
@@ -339,6 +548,25 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn path_to_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn normalize_tag_key(path: &Path) -> String {
+    let display = normalize_display_path(path);
+    #[cfg(windows)]
+    {
+        display.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        display
+    }
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn row_to_folder_visit(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderVisit> {
@@ -432,5 +660,56 @@ mod tests {
             .query_row("PRAGMA cache_size;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(cache_size, MAX_PAGE_CACHE_KIB);
+    }
+
+    #[test]
+    fn file_tags_crud_batch_counts_and_rename() {
+        let store = MetadataStore::open_in_memory().unwrap();
+        let file_a = PathBuf::from(r"D:\Work\Alpha.rs");
+        let file_a_case = PathBuf::from(r"d:\work\alpha.rs");
+        let file_b = PathBuf::from(r"D:\Work\Beta.md");
+
+        assert!(store.toggle_tag(&file_a, "red").unwrap());
+        assert!(store.toggle_tag(&file_a, "blue").unwrap());
+        assert!(store.toggle_tag(&file_b, "red").unwrap());
+
+        assert_eq!(
+            store.tags_for_path(&file_a_case).unwrap(),
+            vec!["blue".to_string(), "red".to_string()]
+        );
+
+        let batch = store
+            .tags_for_paths(&[file_a_case.clone(), file_b.clone()])
+            .unwrap();
+        assert_eq!(batch.get(&file_a_case).unwrap().len(), 2);
+        assert_eq!(batch.get(&file_b).unwrap(), &vec!["red".to_string()]);
+
+        let red_paths = store.paths_with_tag("red").unwrap();
+        assert_eq!(red_paths.len(), 2);
+        assert!(red_paths.contains(&file_a));
+        assert!(red_paths.contains(&file_b));
+
+        let counts = store.tag_counts().unwrap();
+        assert_eq!(counts.get("red"), Some(&2));
+        assert_eq!(counts.get("blue"), Some(&1));
+
+        // Toggle removes when already set.
+        assert!(!store.toggle_tag(&file_a_case, "red").unwrap());
+        assert_eq!(
+            store.tags_for_path(&file_a).unwrap(),
+            vec!["blue".to_string()]
+        );
+
+        // Rename migrates remaining tags to new path.
+        let file_a_renamed = PathBuf::from(r"D:\Work\Gamma.rs");
+        store.rename_tagged_path(&file_a, &file_a_renamed).unwrap();
+        assert!(store.tags_for_path(&file_a).unwrap().is_empty());
+        assert_eq!(
+            store.tags_for_path(&file_a_renamed).unwrap(),
+            vec!["blue".to_string()]
+        );
+
+        store.clear_tags_for_path(&file_a_renamed).unwrap();
+        assert!(store.tags_for_path(&file_a_renamed).unwrap().is_empty());
     }
 }

@@ -295,6 +295,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Archive",
     },
     PaletteCommand {
+        id: "compress-7z",
+        title: "Compress to 7z Archive",
+        shortcut: "",
+        category: "Archive",
+    },
+    PaletteCommand {
         id: "extract-here",
         title: "Extract Here",
         shortcut: "",
@@ -311,6 +317,54 @@ pub const COMMANDS: &[PaletteCommand] = &[
         title: "Browse Archive",
         shortcut: "",
         category: "Archive",
+    },
+    PaletteCommand {
+        id: "tag-red",
+        title: "Tag: Toggle Red",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-orange",
+        title: "Tag: Toggle Orange",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-yellow",
+        title: "Tag: Toggle Yellow",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-green",
+        title: "Tag: Toggle Green",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-blue",
+        title: "Tag: Toggle Blue",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-purple",
+        title: "Tag: Toggle Purple",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-gray",
+        title: "Tag: Toggle Gray",
+        shortcut: "",
+        category: "Tags",
+    },
+    PaletteCommand {
+        id: "tag-clear",
+        title: "Tag: Clear Tags",
+        shortcut: "",
+        category: "Tags",
     },
     PaletteCommand {
         id: "index",
@@ -955,6 +1009,7 @@ mod tests {
         let ids: Vec<&str> = COMMANDS.iter().map(|command| command.id).collect();
         for required in [
             "compress-zip",
+            "compress-7z",
             "extract-here",
             "extract-to-folder",
             "browse-archive",

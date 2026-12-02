@@ -10,10 +10,12 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, deferred, div, prelude::FluentBuilder, px,
 };
 use onyx_config::{ColumnConfig, FileColumn};
+use onyx_core::FileTag;
 use std::path::PathBuf;
 
 const MENU_WIDTH: f32 = 248.0;
 const ROW_HEIGHT: f32 = 30.0;
+const TAG_STRIP_HEIGHT: f32 = 34.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const MENU_PADDING: f32 = 10.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
@@ -59,6 +61,10 @@ pub enum ContextMenuAction {
     Rename,
     BatchRename,
     Duplicate,
+    CompressZip,
+    Compress7z,
+    ToggleTag(FileTag),
+    ClearTags,
     OpenInTerminal,
     Properties,
     RecycleBin,
@@ -109,7 +115,7 @@ impl ContextMenuState {
             .into_iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Item(spec) => Some(spec),
-                MenuEntry::Separator => None,
+                MenuEntry::TagStrip(_) | MenuEntry::Separator => None,
             })
             .collect()
     }
@@ -162,16 +168,17 @@ pub struct MenuItemSpec {
     pub danger: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuEntry {
     Item(MenuItemSpec),
+    TagStrip(PathBuf),
     Separator,
 }
 
 fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEntry> {
     match target {
-        ContextMenuTarget::Item { is_dir, .. } => {
-            let mut entries = Vec::with_capacity(16);
+        ContextMenuTarget::Item { path, is_dir, .. } => {
+            let mut entries = Vec::with_capacity(20);
             entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::Open,
                 label: "Open",
@@ -256,6 +263,24 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                 enabled: true,
                 danger: false,
             }));
+            if *is_dir || !onyx_operations::is_supported_archive_path(path) {
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::CompressZip,
+                    label: "Compress to ZIP",
+                    glyph: OnyxGlyph::Archive,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }));
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::Compress7z,
+                    label: "Compress to 7z",
+                    glyph: OnyxGlyph::Archive,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }));
+            }
             entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::OpenInTerminal,
                 label: "Open in Terminal",
@@ -280,6 +305,8 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                 enabled: true,
                 danger: true,
             }));
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::TagStrip(path.clone()));
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::ShowMoreOptions,
@@ -467,6 +494,7 @@ fn estimate_menu_height(entries: &[MenuEntry]) -> f32 {
     for entry in entries {
         height += match entry {
             MenuEntry::Item(_) => ROW_HEIGHT + 1.0,
+            MenuEntry::TagStrip(_) => TAG_STRIP_HEIGHT + 1.0,
             MenuEntry::Separator => SEPARATOR_HEIGHT + 1.0,
         };
     }
@@ -562,6 +590,10 @@ pub fn render_context_menu_overlay(
                 let is_highlighted = state.focused_index == Some(action_idx);
                 card = card.child(render_menu_row(action_idx, spec, is_highlighted, theme, cx));
                 action_idx += 1;
+            }
+            MenuEntry::TagStrip(ref item_path) => {
+                let active_tags = view.tags_for_entry(item_path);
+                card = card.child(render_tag_strip_row(active_tags, theme, cx));
             }
         }
     }
@@ -707,6 +739,104 @@ fn render_menu_row(
     row
 }
 
+fn render_tag_strip_row(
+    active_tags: &[FileTag],
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    let mut dots_row = div()
+        .id("ctx-tag-strip")
+        .role(Role::Toolbar)
+        .aria_label("Tags")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .h(px(TAG_STRIP_HEIGHT))
+        .px(px(10.0))
+        .gap(px(4.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .text_size(FONT_XS)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted())
+                .child("Tags"),
+        );
+
+    let mut palette = div().flex().flex_row().items_center().gap(px(5.0));
+    for tag in FileTag::ALL {
+        let is_set = active_tags.contains(&tag);
+        let action = ContextMenuAction::ToggleTag(tag);
+        palette = palette.child(
+            div()
+                .id(("ctx-tag-dot", tag as usize))
+                .role(Role::Button)
+                .aria_label(format!("Tag {}", tag.label()))
+                .aria_selected(is_set)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if is_set {
+                    theme.text_primary()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |explorer, _, window, cx| {
+                    cx.stop_propagation();
+                    explorer.execute_context_menu_action(action, window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .bg(gpui_kit::rgb(tag.hex_color())),
+                ),
+        );
+    }
+
+    if !active_tags.is_empty() {
+        palette = palette.child(
+            div()
+                .id("ctx-tag-clear")
+                .role(Role::Button)
+                .aria_label("Clear tags")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|explorer, _, window, cx| {
+                    cx.stop_propagation();
+                    explorer.execute_context_menu_action(ContextMenuAction::ClearTags, window, cx);
+                }))
+                .child(render_glyph(OnyxGlyph::Close, px(11.0), theme.text_muted())),
+        );
+    }
+
+    dots_row = dots_row.child(palette);
+    dots_row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,7 +897,34 @@ mod tests {
             .map(|item| item.action)
             .collect();
         assert!(!file_actions.contains(&ContextMenuAction::OpenInNewTab));
+        assert!(file_actions.contains(&ContextMenuAction::CompressZip));
+        assert!(file_actions.contains(&ContextMenuAction::Compress7z));
         assert!(file_actions.contains(&ContextMenuAction::ShowMoreOptions));
+
+        let archive_state = ContextMenuState::new(
+            ContextMenuTarget::Item {
+                index: 2,
+                path: PathBuf::from(r"C:\Temp\bundle.7z"),
+                is_dir: false,
+            },
+            40.0,
+            40.0,
+            false,
+        );
+        let archive_actions: Vec<ContextMenuAction> = archive_state
+            .actionable_items()
+            .into_iter()
+            .map(|item| item.action)
+            .collect();
+        assert!(!archive_actions.contains(&ContextMenuAction::CompressZip));
+        assert!(!archive_actions.contains(&ContextMenuAction::Compress7z));
+
+        let item_entries = build_menu_entries(&file_state.target, false);
+        assert!(
+            item_entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::TagStrip(_)))
+        );
 
         let bg_state = ContextMenuState::new(
             ContextMenuTarget::Background {
@@ -778,6 +935,12 @@ mod tests {
             40.0,
             40.0,
             false,
+        );
+        let bg_entries = build_menu_entries(&bg_state.target, false);
+        assert!(
+            !bg_entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::TagStrip(_)))
         );
         let bg_actions: Vec<ContextMenuAction> = bg_state
             .actionable_items()

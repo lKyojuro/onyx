@@ -10,7 +10,7 @@
 //! query runs on the Tokio pool, so the UI thread only ever sends commands and
 //! receives events.
 
-use onyx_core::{FileEntry, GenerationId, OnyxError, OnyxResult};
+use onyx_core::{FileEntry, FileTag, GenerationId, OnyxError, OnyxResult};
 use onyx_search::{
     IncrementalIndexer, IndexBackendMode, SearchIndex, SearchQuery, SearchResult,
     UnifiedSearchEngine,
@@ -54,6 +54,8 @@ pub enum ListMode {
     /// Items of the Windows Recycle Bin, enumerated through the Shell namespace.
     /// That folder has no filesystem path, so the browse listing cannot fill it.
     RecycleBin,
+    /// Cross-folder items sharing a persisted color [`FileTag`].
+    Tagged(FileTag),
 }
 
 /// State of one indexed search run.

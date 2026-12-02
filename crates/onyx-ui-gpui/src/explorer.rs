@@ -47,15 +47,15 @@ use gpui_kit::{
     div, point, px, size,
 };
 use onyx_cache::{
-    CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, RgbaImageData,
-    SidebarIconStore, dir_mtime_secs,
+    CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, MetadataStore,
+    RgbaImageData, SidebarIconStore, dir_mtime_secs,
 };
 use onyx_config::{
     AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderViewOverride, PreviewSide,
     SessionState, normalize_folder_key,
 };
 use onyx_core::{
-    DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, GenerationId, GridSize,
+    DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
     GroupByMode, KnownFolder, NavHistory, OnyxError, OnyxResult, SortColumn, SortDirection,
     SortSpec, TabManager, TabState, ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode,
     expand_env_vars, format_bytes, fuzzy_match, group_entries, natural_cmp, normalize_display_path,
@@ -254,6 +254,7 @@ enum FileOperation {
     CreateArchive {
         sources: Vec<PathBuf>,
         current_dir: PathBuf,
+        format_ext: &'static str,
     },
     ExtractArchive {
         archive_path: PathBuf,
@@ -265,7 +266,7 @@ enum FileOperation {
 }
 
 impl FileOperation {
-    const fn title(&self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::Create { .. } => "New folder",
             Self::Rename { .. } => "Rename",
@@ -275,7 +276,10 @@ impl FileOperation {
             Self::PermanentDelete(_) => "Permanent delete",
             Self::CopyItems { .. } => "Copy",
             Self::MoveItems { .. } => "Move",
-            Self::CreateArchive { .. } => "Compress to ZIP",
+            Self::CreateArchive { format_ext, .. } => match *format_ext {
+                "7z" => "Compress to 7z",
+                _ => "Compress to ZIP",
+            },
             Self::ExtractArchive { .. } => "Extract archive",
             Self::RestoreRecycleItems(_) => "Restore",
             Self::EmptyRecycleBin => "Empty Recycle Bin",
@@ -449,6 +453,7 @@ impl FileOperation {
             Self::CreateArchive {
                 sources,
                 current_dir,
+                format_ext,
             } => {
                 affected.push(current_dir.clone());
                 let sources_for_dest = sources.clone();
@@ -457,9 +462,10 @@ impl FileOperation {
                     if cancel_for_dest.is_cancelled() {
                         return Err(OnyxError::Cancelled);
                     }
-                    Ok(archive_destination(
+                    Ok(archive_destination_with_ext(
                         &sources_for_dest,
                         &current_dir,
+                        format_ext,
                         |path| path.exists(),
                     ))
                 })
@@ -893,6 +899,10 @@ pub struct OnyxExplorer {
     pub(crate) directories: DirectoryCache,
     pub(crate) folder_sizes: FolderSizeCache,
     pub(crate) folder_size_store: Option<Arc<FolderSizeStore>>,
+    pub(crate) metadata_store: Option<Arc<MetadataStore>>,
+    pub(crate) entry_tags: HashMap<String, Vec<FileTag>>,
+    pub(crate) tag_counts: HashMap<FileTag, usize>,
+    tag_load_generation: GenerationId,
     pub(crate) icons: ShellIconStore,
     pub(crate) address_input: Entity<InputState>,
     pub(crate) address_editing: bool,
@@ -967,6 +977,8 @@ pub struct OnyxExplorer {
     pub(crate) folder_views: BTreeMap<String, FolderViewOverride>,
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
     pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
+    pub(crate) column_reorder: Option<file_pane::ActiveColumnReorder>,
+    suppress_next_header_click: bool,
     pub(crate) tab_drag: Option<crate::components::tab_bar::TabDragState>,
     pub(crate) git_status: Option<GitDirStatus>,
     pub(crate) command_palette: Option<CommandPaletteState>,
@@ -1245,6 +1257,10 @@ impl OnyxExplorer {
             directories: DirectoryCache::default(),
             folder_sizes: FolderSizeCache::default(),
             folder_size_store: None,
+            metadata_store: None,
+            entry_tags: HashMap::new(),
+            tag_counts: HashMap::new(),
+            tag_load_generation: GenerationId::new(0),
             icons: ShellIconStore::default(),
             address_input,
             address_editing: false,
@@ -1301,6 +1317,8 @@ impl OnyxExplorer {
             folder_views: initial_folder_views,
             splitter_drag: None,
             column_resize: None,
+            column_reorder: None,
+            suppress_next_header_click: false,
             tab_drag: None,
             git_status: None,
             command_palette: None,
@@ -2821,6 +2839,95 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    pub fn begin_column_reorder(
+        &mut self,
+        pane: PaneId,
+        column: FileColumn,
+        x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if column == FileColumn::Name {
+            return;
+        }
+        self.suppress_next_header_click = false;
+        self.column_reorder = Some(file_pane::ActiveColumnReorder {
+            pane,
+            column,
+            start_x: x,
+            current_x: x,
+            dragging: false,
+            target_column: Some(column),
+        });
+        let _ = cx;
+    }
+
+    pub fn update_column_reorder(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(reorder) = self.column_reorder.as_mut() else {
+            return;
+        };
+        reorder.current_x = x;
+        if !reorder.dragging && (x - reorder.start_x).abs() >= 6.0 {
+            reorder.dragging = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_column_reorder_target(
+        &mut self,
+        pane: PaneId,
+        target: FileColumn,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reorder) = self.column_reorder.as_mut() else {
+            return;
+        };
+        if !reorder.dragging || reorder.pane != pane || target == FileColumn::Name {
+            return;
+        }
+        if reorder.target_column != Some(target) {
+            reorder.target_column = Some(target);
+            cx.notify();
+        }
+    }
+
+    pub fn end_column_reorder(&mut self, cx: &mut Context<Self>) {
+        let Some(reorder) = self.column_reorder.take() else {
+            return;
+        };
+        if !reorder.dragging {
+            return;
+        }
+        self.suppress_next_header_click = true;
+        if let Some(target) = reorder.target_column
+            && target != reorder.column
+            && reorder_columns_to_target(
+                self.pane_columns_mut(reorder.pane),
+                reorder.column,
+                target,
+            )
+        {
+            self.layout_touched = true;
+            if !self.pane_has_folder_override(reorder.pane) {
+                self.default_columns = self.pane_columns(reorder.pane).clone();
+            } else {
+                self.record_folder_override_in(reorder.pane);
+            }
+            self.persist_session();
+        }
+        cx.notify();
+    }
+
+    fn cancel_column_reorder(&mut self, cx: &mut Context<Self>) {
+        if self.column_reorder.take().is_some() {
+            self.suppress_next_header_click = true;
+            cx.notify();
+        }
+    }
+
+    pub fn consume_suppressed_header_click(&mut self) -> bool {
+        std::mem::take(&mut self.suppress_next_header_click)
+    }
+
     pub fn reset_detail_column_width_in(
         &mut self,
         pane: PaneId,
@@ -3153,6 +3260,13 @@ impl OnyxExplorer {
             let cache_dir = store.dir().join("cache");
             let db_path = cache_dir.join("folder_sizes.db");
             let size_store = FolderSizeStore::open(&db_path).ok().map(Arc::new);
+            let meta_db_path = cache_dir.join("metadata.sqlite");
+            let metadata_store = MetadataStore::open(&meta_db_path).ok().map(Arc::new);
+            let tag_counts = metadata_store
+                .as_ref()
+                .and_then(|ms| ms.tag_counts().ok())
+                .map(raw_tag_counts_to_map)
+                .unwrap_or_default();
             let icon_cache_path = cache_dir.join("sidebar_icons.bin");
             let mut icon_disk_cache = SidebarIconStore::load(&icon_cache_path);
             let mut icon_cache_dirty = false;
@@ -3239,6 +3353,8 @@ impl OnyxExplorer {
                 is_default_file_manager,
                 launch_at_startup,
                 size_store,
+                metadata_store,
+                tag_counts,
                 known_folders,
                 drives,
                 network_connections,
@@ -3251,6 +3367,8 @@ impl OnyxExplorer {
                 is_default_file_manager,
                 launch_at_startup,
                 size_store,
+                metadata_store,
+                tag_counts,
                 known_folders,
                 drives,
                 network_connections,
@@ -3263,6 +3381,8 @@ impl OnyxExplorer {
                 explorer.is_default_file_manager = is_default_file_manager;
                 explorer.launch_at_startup = launch_at_startup;
                 explorer.folder_size_store = size_store;
+                explorer.metadata_store = metadata_store;
+                explorer.tag_counts = tag_counts;
                 explorer.known_folders = known_folders;
                 explorer.drives = drives;
                 explorer.network_connections = network_connections;
@@ -3273,6 +3393,7 @@ impl OnyxExplorer {
                 if !explorer.is_loading && !explorer.entries.is_empty() {
                     explorer.queue_folder_sizes(cx);
                     explorer.queue_thumbnails(cx);
+                    explorer.refresh_tags_for_visible_entries(cx);
                 }
                 explorer.update_preview(cx);
                 cx.notify();
@@ -3846,8 +3967,8 @@ impl OnyxExplorer {
         if self.list_mode == ListMode::Search {
             self.cancel_list_search();
         }
-        // A folder listing always leaves the Recycle Bin list behind.
-        if self.list_mode == ListMode::RecycleBin {
+        // A folder listing always leaves the Recycle Bin or Tag list behind.
+        if self.list_mode == ListMode::RecycleBin || matches!(self.list_mode, ListMode::Tagged(_)) {
             self.list_mode = ListMode::Browse;
             self.recycle_items.clear();
         }
@@ -3950,6 +4071,7 @@ impl OnyxExplorer {
                         explorer.queue_entry_icons(cx);
                         explorer.queue_folder_sizes(cx);
                         explorer.queue_thumbnails(cx);
+                        explorer.refresh_tags_for_visible_entries(cx);
                         explorer.update_preview(cx);
                     }
                     Err(err) => {
@@ -4000,6 +4122,10 @@ impl OnyxExplorer {
     pub fn pane_location_label(&self, pane: PaneId) -> String {
         if self.pane_shows_recycle_bin(pane) {
             "Recycle Bin".to_string()
+        } else if pane == PaneId::Primary
+            && let ListMode::Tagged(tag) = self.list_mode
+        {
+            format!("Tag: {}", tag.label())
         } else {
             normalize_display_path(self.pane_path(pane))
         }
@@ -5891,6 +6017,7 @@ impl OnyxExplorer {
                         explorer.queue_entry_icons(cx);
                         explorer.queue_folder_sizes_for(PaneId::Secondary, cx);
                         explorer.queue_thumbnails(cx);
+                        explorer.refresh_tags_for_visible_entries(cx);
                         explorer.update_preview(cx);
                     }
                     Err(err) => {
@@ -7787,6 +7914,18 @@ impl OnyxExplorer {
             (ContextMenuAction::Duplicate, ContextMenuTarget::Item { path, .. }) => {
                 self.start_operation(FileOperation::Duplicate(path), cx);
             }
+            (ContextMenuAction::CompressZip, ContextMenuTarget::Item { .. }) => {
+                self.compress_selection_to_zip(cx);
+            }
+            (ContextMenuAction::Compress7z, ContextMenuTarget::Item { .. }) => {
+                self.compress_selection_to_7z(cx);
+            }
+            (ContextMenuAction::ToggleTag(tag), ContextMenuTarget::Item { .. }) => {
+                self.toggle_tag_on_selection(tag, cx);
+            }
+            (ContextMenuAction::ClearTags, ContextMenuTarget::Item { .. }) => {
+                self.clear_tags_on_selection(cx);
+            }
             (ContextMenuAction::OpenInTerminal, ContextMenuTarget::Item { path, is_dir, .. }) => {
                 let dir = if is_dir {
                     path
@@ -8106,6 +8245,15 @@ impl OnyxExplorer {
 
     /// Compresses the selected item(s) into a ZIP next to them.
     pub fn compress_selection_to_zip(&mut self, cx: &mut Context<Self>) {
+        self.compress_selection_with_ext("zip", cx);
+    }
+
+    /// Compresses the selected item(s) into a 7z archive next to them.
+    pub fn compress_selection_to_7z(&mut self, cx: &mut Context<Self>) {
+        self.compress_selection_with_ext("7z", cx);
+    }
+
+    fn compress_selection_with_ext(&mut self, format_ext: &'static str, cx: &mut Context<Self>) {
         let selected = self.selected_entries();
         if selected.is_empty() {
             self.status_message = Some("Select a file or folder to compress.".to_string());
@@ -8126,6 +8274,7 @@ impl OnyxExplorer {
             FileOperation::CreateArchive {
                 sources,
                 current_dir,
+                format_ext,
             },
             cx,
         );
@@ -8886,9 +9035,18 @@ impl OnyxExplorer {
             "collapse-all-tree" => self.collapse_all_tree_folders(cx),
             "connect-network" => self.open_network_connect_dialog(window, cx),
             "compress-zip" => self.compress_selection_to_zip(cx),
+            "compress-7z" => self.compress_selection_to_7z(cx),
             "extract-here" => self.extract_selected_archive(cx),
             "extract-to-folder" => self.extract_selection_to_folder(cx),
             "browse-archive" => self.browse_selected_archive(window, cx),
+            "tag-red" => self.toggle_tag_on_selection(FileTag::Red, cx),
+            "tag-orange" => self.toggle_tag_on_selection(FileTag::Orange, cx),
+            "tag-yellow" => self.toggle_tag_on_selection(FileTag::Yellow, cx),
+            "tag-green" => self.toggle_tag_on_selection(FileTag::Green, cx),
+            "tag-blue" => self.toggle_tag_on_selection(FileTag::Blue, cx),
+            "tag-purple" => self.toggle_tag_on_selection(FileTag::Purple, cx),
+            "tag-gray" => self.toggle_tag_on_selection(FileTag::Gray, cx),
+            "tag-clear" => self.clear_tags_on_selection(cx),
             "index" => self.toggle_indexed_search(cx),
             "index-rebuild" => self.rebuild_index(cx),
             _ => {}
@@ -8903,6 +9061,291 @@ impl OnyxExplorer {
         cx.write_to_clipboard(ClipboardItem::new_string(normalize_display_path(&path)));
         self.status_message = Some("Copied path to clipboard.".to_string());
         cx.notify();
+    }
+
+    // ---- Color File Tags (SQLite-persisted via MetadataStore) ----
+
+    #[must_use]
+    pub fn tags_for_entry(&self, path: &Path) -> &[FileTag] {
+        self.entry_tags
+            .get(&tag_key(path))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn tag_count(&self, tag: FileTag) -> usize {
+        self.tag_counts.get(&tag).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn active_tag_filter(&self) -> Option<FileTag> {
+        match self.list_mode {
+            ListMode::Tagged(tag) => Some(tag),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_tags_for_visible_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.metadata_store.clone() else {
+            return;
+        };
+        let mut paths = Vec::with_capacity(self.entries.len() + self.secondary.entries.len());
+        for entry in &self.entries {
+            paths.push(entry.path.clone());
+        }
+        for entry in &self.secondary.entries {
+            paths.push(entry.path.clone());
+        }
+
+        self.tag_load_generation = self.tag_load_generation.next();
+        let generation = self.tag_load_generation;
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let batch = store.tags_for_paths(&paths).unwrap_or_default();
+            let counts = store.tag_counts().unwrap_or_default();
+            let mapped_entries: HashMap<String, Vec<FileTag>> = batch
+                .into_iter()
+                .map(|(p, ids)| (tag_key(&p), tags_from_ids(&ids)))
+                .collect();
+            let _ = tx.send((mapped_entries, raw_tag_counts_to_map(counts)));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((mapped_entries, counts)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                if explorer.tag_load_generation != generation {
+                    return;
+                }
+                explorer.entry_tags.extend(mapped_entries);
+                explorer.tag_counts = counts;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_tag_on_selection(&mut self, tag: FileTag, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.status_message = Some("Select a file or folder to tag.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let existing_store = self.metadata_store.clone();
+        let meta_db_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("metadata.sqlite");
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let store = match existing_store {
+                Some(s) => Some(s),
+                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
+            };
+            let Some(store) = store else {
+                return;
+            };
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            for path in &paths {
+                match store.toggle_tag(path, tag.id()) {
+                    Ok(true) => added += 1,
+                    Ok(false) => removed += 1,
+                    Err(_) => {}
+                }
+            }
+            let batch = store.tags_for_paths(&paths).unwrap_or_default();
+            let mut updated_entries = HashMap::new();
+            for path in &paths {
+                let ids = batch.get(path).cloned().unwrap_or_default();
+                updated_entries.insert(tag_key(path), tags_from_ids(&ids));
+            }
+            let counts = store
+                .tag_counts()
+                .map(raw_tag_counts_to_map)
+                .unwrap_or_default();
+            let _ = tx.send((store, updated_entries, counts, added, removed));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((store, updated_entries, counts, added, removed)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.metadata_store = Some(store);
+                explorer.entry_tags.extend(updated_entries);
+                explorer.tag_counts = counts;
+                explorer.status_message = Some(match (added, removed) {
+                    (a, 0) => format!("Applied {} tag to {a} item(s).", tag.label()),
+                    (0, r) => format!("Removed {} tag from {r} item(s).", tag.label()),
+                    (a, r) => {
+                        format!("{} tag: {a} added, {r} removed.", tag.label())
+                    }
+                });
+                if removed > 0 && explorer.active_tag_filter() == Some(tag) {
+                    explorer.open_tag_view(tag, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_tags_on_selection(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        let existing_store = self.metadata_store.clone();
+        let meta_db_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("metadata.sqlite");
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let store = match existing_store {
+                Some(s) => Some(s),
+                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
+            };
+            let Some(store) = store else {
+                return;
+            };
+            for path in &paths {
+                let _ = store.clear_tags_for_path(path);
+            }
+            let cleared_keys: Vec<String> = paths.iter().map(|p| tag_key(p)).collect();
+            let counts = store
+                .tag_counts()
+                .map(raw_tag_counts_to_map)
+                .unwrap_or_default();
+            let _ = tx.send((store, cleared_keys, counts));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((store, cleared_keys, counts)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.metadata_store = Some(store);
+                for key in cleared_keys {
+                    explorer.entry_tags.remove(&key);
+                }
+                explorer.tag_counts = counts;
+                explorer.status_message = Some("Cleared tags on selection.".to_string());
+                if let Some(active) = explorer.active_tag_filter() {
+                    explorer.open_tag_view(active, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_tag_view(&mut self, tag: FileTag, cx: &mut Context<Self>) {
+        if self.active_tag_filter() == Some(tag) && !self.is_loading {
+            self.list_mode = ListMode::Browse;
+            let current = self.current_path().to_path_buf();
+            self.load_directory(current, false, true, cx);
+            return;
+        }
+
+        self.cancel_token.cancel();
+        self.folder_size_cancel.cancel();
+        self.thumbnail_cancel.cancel();
+        self.cancel_all_tree_loads(PaneId::Primary);
+        let cancel = CancellationToken::new();
+        self.cancel_token = cancel.clone();
+        self.folder_size_cancel = cancel.child_token();
+        self.thumbnail_cancel = cancel.child_token();
+        self.generation = self.generation.next();
+        let generation = self.generation;
+
+        self.search_run.cancel();
+        self.search_hits.clear();
+        self.recycle_items.clear();
+        self.list_mode = ListMode::Tagged(tag);
+        self.clear_pane_selection(PaneId::Primary);
+        self.inline_rename = None;
+        self.error_message = None;
+        self.git_status = None;
+        self.is_loading = true;
+        self.ensure_led_animation(cx);
+        cx.notify();
+
+        let existing_store = self.metadata_store.clone();
+        let meta_db_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("metadata.sqlite");
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let store = match existing_store {
+                Some(s) => Some(s),
+                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
+            };
+            let Some(store) = store else {
+                return;
+            };
+            let tagged_paths = store.paths_with_tag(tag.id()).unwrap_or_default();
+            let mut entries = Vec::with_capacity(tagged_paths.len());
+            for path in tagged_paths {
+                if let Some(entry) = file_entry_from_disk_path(&path) {
+                    entries.push(entry);
+                }
+            }
+            let counts = store
+                .tag_counts()
+                .map(raw_tag_counts_to_map)
+                .unwrap_or_default();
+            let _ = tx.send((store, entries, counts));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((store, mut entries, counts)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                if explorer.generation != generation {
+                    return;
+                }
+                explorer.is_loading = false;
+                explorer.metadata_store = Some(store);
+                explorer.tag_counts = counts;
+                sort_entries(&mut entries, explorer.sort_spec);
+                let total = entries.len();
+                explorer.all_entries = entries;
+                explorer.apply_filter_and_sort();
+                explorer.queue_entry_icons(cx);
+                explorer.queue_thumbnails(cx);
+                explorer.refresh_tags_for_visible_entries(cx);
+                explorer.update_preview(cx);
+                explorer.status_message =
+                    Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10084,6 +10527,15 @@ impl OnyxExplorer {
             self.end_column_resize(cx);
         }
 
+        if self.column_reorder.is_some() {
+            if key == "escape" {
+                self.cancel_column_reorder(cx);
+                cx.stop_propagation();
+                return;
+            }
+            self.end_column_reorder(cx);
+        }
+
         if mods.control && key == "l" {
             self.begin_address_edit(window, cx);
             cx.stop_propagation();
@@ -10554,6 +11006,12 @@ impl Render for OnyxExplorer {
                     } else {
                         explorer.end_column_resize(cx);
                     }
+                } else if explorer.column_reorder.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        explorer.update_column_reorder(pointer.0, cx);
+                    } else {
+                        explorer.end_column_reorder(cx);
+                    }
                 } else if explorer.splitter_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         explorer.update_splitter_drag(pointer.0, cx);
@@ -10583,6 +11041,7 @@ impl Render for OnyxExplorer {
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
                     explorer.end_tab_drag(cx);
                     explorer.end_column_resize(cx);
+                    explorer.end_column_reorder(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
@@ -10593,6 +11052,7 @@ impl Render for OnyxExplorer {
                 cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
                     explorer.end_tab_drag(cx);
                     explorer.end_column_resize(cx);
+                    explorer.end_column_reorder(cx);
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
@@ -11217,7 +11677,19 @@ fn entry_is_archive(entry: &FileEntry) -> bool {
 
 /// Computes `<dir>/<stem>.zip` for `sources`, appending ` (n)` until `exists`
 /// reports the path as free.
+#[cfg_attr(not(test), allow(dead_code))]
 fn archive_destination(sources: &[PathBuf], dir: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    archive_destination_with_ext(sources, dir, "zip", exists)
+}
+
+/// Computes `<dir>/<stem>.<ext>` for `sources`, appending ` (n)` until `exists`
+/// reports the path as free.
+fn archive_destination_with_ext(
+    sources: &[PathBuf],
+    dir: &Path,
+    ext: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let base = if sources.len() == 1 {
         let only = &sources[0];
         let stem = if only.is_dir() {
@@ -11233,12 +11705,13 @@ fn archive_destination(sources: &[PathBuf], dir: &Path, exists: impl Fn(&Path) -
         "Archive".to_string()
     };
 
-    let first = dir.join(format!("{base}.zip"));
+    let clean_ext = ext.trim_start_matches('.');
+    let first = dir.join(format!("{base}.{clean_ext}"));
     if !exists(&first) {
         return first;
     }
     for index in 2..=999 {
-        let candidate = dir.join(format!("{base} ({index}).zip"));
+        let candidate = dir.join(format!("{base} ({index}).{clean_ext}"));
         if !exists(&candidate) {
             return candidate;
         }
@@ -11371,6 +11844,128 @@ fn transfer_tab_between_panes(
         *active_pane = PaneId::Primary;
         true
     }
+}
+
+/// Moves `dragged` to `target`'s slot while keeping [`FileColumn::Name`] anchored at index 0.
+fn reorder_columns_to_target(
+    columns: &mut ColumnConfig,
+    dragged: FileColumn,
+    target: FileColumn,
+) -> bool {
+    if dragged == FileColumn::Name || target == FileColumn::Name || dragged == target {
+        return false;
+    }
+    columns.sanitize();
+    let Some(from_idx) = columns.columns.iter().position(|spec| spec.id == dragged) else {
+        return false;
+    };
+    let Some(to_idx) = columns.columns.iter().position(|spec| spec.id == target) else {
+        return false;
+    };
+    if from_idx == 0 || to_idx == 0 || from_idx == to_idx {
+        return false;
+    }
+    let item = columns.columns.remove(from_idx);
+    columns.columns.insert(to_idx, item);
+    columns.sanitize();
+    true
+}
+
+fn tag_key(path: &Path) -> String {
+    let display = normalize_display_path(path);
+    #[cfg(windows)]
+    {
+        display.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        display
+    }
+}
+
+fn tags_from_ids(ids: &[String]) -> Vec<FileTag> {
+    ids.iter().filter_map(|id| FileTag::from_id(id)).collect()
+}
+
+fn raw_tag_counts_to_map(raw: HashMap<String, usize>) -> HashMap<FileTag, usize> {
+    let mut map = HashMap::new();
+    for (id, count) in raw {
+        if let Some(tag) = FileTag::from_id(&id) {
+            *map.entry(tag).or_insert(0) += count;
+        }
+    }
+    map
+}
+
+fn file_entry_from_disk_path(path: &Path) -> Option<FileEntry> {
+    let ext_path = onyx_core::to_extended_length_path(path);
+    let meta = std::fs::symlink_metadata(ext_path).ok()?;
+    let file_type = meta.file_type();
+    let is_symlink = file_type.is_symlink();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| normalize_display_path(path));
+    let kind = if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_file() {
+        FileKind::File
+    } else {
+        FileKind::Other
+    };
+    let extension = if kind == FileKind::Directory {
+        None
+    } else {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+    };
+    let size = if kind == FileKind::Directory {
+        0
+    } else {
+        meta.len()
+    };
+    let to_secs = |res: std::io::Result<std::time::SystemTime>| -> Option<i64> {
+        res.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    };
+    let modified = to_secs(meta.modified());
+    let created = to_secs(meta.created());
+    let type_label = onyx_core::infer_type_label(kind, extension.as_deref());
+
+    #[cfg(windows)]
+    let attributes = {
+        use std::os::windows::fs::MetadataExt;
+        let raw = meta.file_attributes();
+        FileAttributes {
+            hidden: (raw & 0x02) != 0,
+            system: (raw & 0x04) != 0,
+            readonly: (raw & 0x01) != 0,
+            archive: (raw & 0x20) != 0,
+            compressed: (raw & 0x0800) != 0,
+            encrypted: (raw & 0x4000) != 0,
+            reparse_point: (raw & 0x0400) != 0,
+        }
+    };
+    #[cfg(not(windows))]
+    let attributes = FileAttributes::default();
+
+    Some(FileEntry {
+        path: path.to_path_buf(),
+        name,
+        extension,
+        kind,
+        size,
+        modified,
+        created,
+        attributes,
+        is_symlink,
+        symlink_target: None,
+        type_label,
+    })
 }
 
 #[cfg(test)]
@@ -12012,6 +12607,66 @@ mod tests {
         assert_eq!(
             resolve_external_drag_outcome(Ok(DragOutcome::Cancelled), false, false),
             (true, "Dragged selection moved.".to_string())
+        );
+    }
+
+    #[test]
+    fn column_drag_reorder_keeps_name_anchored_and_moves_columns_both_ways() {
+        let mut cfg = ColumnConfig::default();
+        assert!(!reorder_columns_to_target(
+            &mut cfg,
+            FileColumn::Name,
+            FileColumn::Size
+        ));
+        assert!(!reorder_columns_to_target(
+            &mut cfg,
+            FileColumn::Size,
+            FileColumn::Name
+        ));
+        assert!(reorder_columns_to_target(
+            &mut cfg,
+            FileColumn::Size,
+            FileColumn::Modified
+        ));
+        let order: Vec<FileColumn> = cfg.columns.iter().map(|c| c.id).collect();
+        assert_eq!(
+            order,
+            vec![
+                FileColumn::Name,
+                FileColumn::Size,
+                FileColumn::Modified,
+                FileColumn::Kind
+            ]
+        );
+        assert!(reorder_columns_to_target(
+            &mut cfg,
+            FileColumn::Size,
+            FileColumn::Kind
+        ));
+        let order_after: Vec<FileColumn> = cfg.columns.iter().map(|c| c.id).collect();
+        assert_eq!(
+            order_after,
+            vec![
+                FileColumn::Name,
+                FileColumn::Modified,
+                FileColumn::Kind,
+                FileColumn::Size
+            ]
+        );
+    }
+
+    #[test]
+    fn archive_destination_supports_7z_and_zip() {
+        let sources = vec![PathBuf::from("C:/data/docs")];
+        let dir = Path::new("C:/data");
+        assert_eq!(
+            archive_destination_with_ext(&sources, dir, "7z", |_| false),
+            PathBuf::from("C:/data/docs.7z")
+        );
+        let taken = PathBuf::from("C:/data/docs.7z");
+        assert_eq!(
+            archive_destination_with_ext(&sources, dir, "7z", move |p| p == taken),
+            PathBuf::from("C:/data/docs (2).7z")
         );
     }
 }

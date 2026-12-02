@@ -304,6 +304,89 @@ impl GridSize {
     }
 }
 
+/// Predefined color label tag that can be attached to files and folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTag {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+impl FileTag {
+    /// Ordered list of all available file tags.
+    pub const ALL: [Self; 7] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Gray,
+    ];
+
+    /// Stable persisted identifier (used in SQLite `file_tags` and command palette IDs).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Gray => "gray",
+        }
+    }
+
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Gray => "Gray",
+        }
+    }
+
+    /// Accent color encoded as `0xRRGGBB`.
+    #[must_use]
+    pub const fn hex_color(self) -> u32 {
+        match self {
+            Self::Red => 0x00EF_4444,
+            Self::Orange => 0x00F9_7316,
+            Self::Yellow => 0x00EA_B308,
+            Self::Green => 0x0022_C55E,
+            Self::Blue => 0x003B_82F6,
+            Self::Purple => 0x00A8_55F7,
+            Self::Gray => 0x0094_A3B8,
+        }
+    }
+
+    /// Parses a persisted tag identifier case-insensitively.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "red" => Some(Self::Red),
+            "orange" => Some(Self::Orange),
+            "yellow" => Some(Self::Yellow),
+            "green" => Some(Self::Green),
+            "blue" => Some(Self::Blue),
+            "purple" => Some(Self::Purple),
+            "gray" | "grey" => Some(Self::Gray),
+            _ => None,
+        }
+    }
+}
+
 /// Application visual theme mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 pub enum ThemeMode {
@@ -369,5 +452,16 @@ mod tests {
         assert!(GridSize::ExtraLarge.icon_size() > GridSize::Large.icon_size());
         assert!(GridSize::Large.icon_size() > GridSize::Medium.icon_size());
         assert!(GridSize::Medium.icon_size() > GridSize::Small.icon_size());
+    }
+
+    #[test]
+    fn file_tag_roundtrips_ids_and_metadata() {
+        for tag in FileTag::ALL {
+            assert_eq!(FileTag::from_id(tag.id()), Some(tag));
+            assert_eq!(FileTag::from_id(&tag.label().to_uppercase()), Some(tag));
+            assert_ne!(tag.hex_color(), 0);
+        }
+        assert_eq!(FileTag::from_id("grey"), Some(FileTag::Gray));
+        assert_eq!(FileTag::from_id("unknown"), None);
     }
 }

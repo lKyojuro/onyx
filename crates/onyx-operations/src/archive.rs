@@ -2175,12 +2175,6 @@ fn create_archive_blocking(
         return Err(OnyxError::Cancelled);
     }
 
-    if ArchiveFormat::from_path(dest_zip) == Some(ArchiveFormat::SevenZ) {
-        return Err(OnyxError::OperationFailed {
-            message: "Creating .7z archives is not supported; use .zip or .tar.gz".into(),
-        });
-    }
-
     if sources.is_empty() {
         return Err(OnyxError::InvalidPath {
             message: "Cannot create archive from an empty source list".to_string(),
@@ -2278,11 +2272,7 @@ fn create_archive_blocking(
     let temp_ext = match format {
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::TarGz => "tar.gz",
-        ArchiveFormat::SevenZ => {
-            return Err(OnyxError::OperationFailed {
-                message: "Creating .7z archives is not supported; use .zip or .tar.gz".into(),
-            });
-        }
+        ArchiveFormat::SevenZ => "7z",
     };
     let temp_zip = parent_dir.join(format!(
         ".onyx_archive_tmp_{}_{}.{temp_ext}",
@@ -2341,9 +2331,15 @@ fn create_archive_blocking(
             progress,
             cancel,
         ),
-        ArchiveFormat::SevenZ => Err(OnyxError::OperationFailed {
-            message: "Creating .7z archives is not supported; use .zip or .tar.gz".into(),
-        }),
+        ArchiveFormat::SevenZ => write_7z_to_temp(
+            op_id,
+            &items,
+            &temp_zip,
+            total_items,
+            total_bytes,
+            progress,
+            cancel,
+        ),
     };
 
     if let Err(err) = result {
@@ -2764,6 +2760,98 @@ fn write_tar_gz_to_temp(
         })?;
     let mut finished_file = encoder.finish().map_err(|err| OnyxError::OperationFailed {
         message: format!("Failed finalizing GZIP stream: {err}"),
+    })?;
+    finished_file.flush()?;
+    finished_file.sync_all()?;
+    Ok(())
+}
+
+fn write_7z_to_temp(
+    op_id: u64,
+    items: &[PendingArchiveSource],
+    temp_7z: &Path,
+    total_items: usize,
+    total_bytes: u64,
+    progress: Option<&mpsc::Sender<OperationProgress>>,
+    cancel: &CancellationToken,
+) -> OnyxResult<()> {
+    let mut writer =
+        sevenz_rust2::ArchiveWriter::create(temp_7z).map_err(|err| map_7z_error(temp_7z, err))?;
+    let mut bytes_written = 0u64;
+
+    for (completed_items, item) in items.iter().enumerate() {
+        if cancel.is_cancelled() {
+            send_progress(
+                progress,
+                OperationProgress {
+                    op_id,
+                    kind: OperationKind::CreateArchive,
+                    current_item: item.archive_name.clone(),
+                    completed_items,
+                    total_items,
+                    bytes_copied: bytes_written,
+                    total_bytes,
+                    finished: true,
+                    cancelled: true,
+                    error: None,
+                },
+            );
+            return Err(OnyxError::Cancelled);
+        }
+
+        let mtime_secs = file_mtime_secs(&item.disk_path);
+        let nt_time = (mtime_secs > 0)
+            .then(|| {
+                sevenz_rust2::NtTime::try_from(
+                    UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+                )
+                .ok()
+            })
+            .flatten();
+
+        if item.is_dir {
+            let mut entry = sevenz_rust2::ArchiveEntry::new_directory(&item.archive_name);
+            if let Some(nt) = nt_time {
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = nt;
+            }
+            writer
+                .push_archive_entry::<&[u8]>(entry, None)
+                .map_err(|err| map_7z_error(temp_7z, err))?;
+        } else {
+            let file = File::open(&item.disk_path)?;
+            let file_len = file.metadata()?.len();
+            let mut entry = sevenz_rust2::ArchiveEntry::new_file(&item.archive_name);
+            entry.size = file_len;
+            if let Some(nt) = nt_time {
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = nt;
+            }
+
+            let mut was_cancelled = false;
+            let reader = ProgressCancelReader {
+                inner: file.take(file_len),
+                op_id,
+                item_name: &item.archive_name,
+                completed_items,
+                total_items,
+                bytes_written: &mut bytes_written,
+                total_bytes,
+                progress,
+                cancel,
+                cancelled: &mut was_cancelled,
+            };
+
+            let push_res = writer.push_archive_entry(entry, Some(reader));
+            if was_cancelled {
+                return Err(OnyxError::Cancelled);
+            }
+            push_res.map_err(|err| map_7z_error(temp_7z, err))?;
+        }
+    }
+
+    let mut finished_file = writer.finish().map_err(|err| OnyxError::OperationFailed {
+        message: format!("Failed finalizing 7z archive: {err}"),
     })?;
     finished_file.flush()?;
     finished_file.sync_all()?;
@@ -4530,7 +4618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sevenz_rejects_encrypted_archives_and_create_archive_rejects_7z() {
+    async fn sevenz_rejects_encrypted_archives() {
         let temp = TempDir::new().unwrap();
 
         // Encrypted header .7z
@@ -4596,24 +4684,97 @@ mod tests {
                 if message.contains("Password-protected .7z archives are not supported")
         ));
         assert_eq!(fs::read_dir(&enc_content_out).unwrap().count(), 0);
+    }
 
-        // create_archive must reject .7z destination
-        let src_file = temp.path().join("input.txt");
-        fs::write(&src_file, b"hello").unwrap();
-        let dest_7z = temp.path().join("output.7z");
-        let create_err = create_archive(
-            vec![src_file],
+    #[tokio::test]
+    async fn create_archive_7z_roundtrip_list_extract_and_cancel() {
+        let temp = TempDir::new().unwrap();
+        let src_dir = temp.path().join("src_7z");
+        let sub_dir = src_dir.join("nested").join("deep");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let utf8_file = sub_dir.join("grüße.txt");
+        let empty_file = src_dir.join("empty.txt");
+        let bin_file = temp.path().join("payload.bin");
+        let bin_bytes: Vec<u8> = (0u8..=255).cycle().take(8192).collect();
+
+        fs::write(&utf8_file, "Hallo 7z Welt! €").unwrap();
+        fs::write(&empty_file, b"").unwrap();
+        fs::write(&bin_file, &bin_bytes).unwrap();
+
+        let dest_7z = temp.path().join("packed.7z");
+        let (tx, mut rx) = mpsc::channel(32);
+        let report = create_archive(
+            vec![src_dir, bin_file],
             dest_7z.clone(),
+            Some(tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.succeeded, vec![dest_7z.clone()]);
+        assert!(dest_7z.exists());
+
+        let mut saw_progress = false;
+        while let Ok(p) = rx.try_recv() {
+            if p.kind == OperationKind::CreateArchive {
+                saw_progress = true;
+            }
+        }
+        assert!(saw_progress);
+
+        let listed = list_archive_entries(dest_7z.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(listed.iter().any(|e| {
+            e.relative_path
+                == Path::new("src_7z")
+                    .join("nested")
+                    .join("deep")
+                    .join("grüße.txt")
+                && !e.is_dir
+        }));
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.relative_path == Path::new("src_7z").join("empty.txt") && e.size == 0)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.relative_path == Path::new("payload.bin") && e.size == 8192)
+        );
+
+        let extracted = temp.path().join("out_7z");
+        extract_archive(
+            dest_7z,
+            extracted.clone(),
+            ConflictPolicy::Overwrite,
             None,
             CancellationToken::new(),
         )
         .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(extracted.join("src_7z/nested/deep/grüße.txt")).unwrap(),
+            "Hallo 7z Welt! €"
+        );
+        assert_eq!(fs::read(extracted.join("src_7z/empty.txt")).unwrap(), b"");
+        assert_eq!(fs::read(extracted.join("payload.bin")).unwrap(), bin_bytes);
+
+        // Cancelled creation removes partial temp files and leaves no destination file.
+        let cancelled_7z = temp.path().join("cancelled.7z");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_err = create_archive(
+            vec![temp.path().join("src_7z")],
+            cancelled_7z.clone(),
+            None,
+            cancel,
+        )
+        .await
         .unwrap_err();
-        assert!(matches!(
-            create_err,
-            OnyxError::OperationFailed { ref message }
-                if message.contains("Creating .7z archives is not supported")
-        ));
-        assert!(!dest_7z.exists());
+        assert!(matches!(cancel_err, OnyxError::Cancelled));
+        assert!(!cancelled_7z.exists());
     }
 }

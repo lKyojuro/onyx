@@ -22,8 +22,8 @@ use gpui_kit::{
 };
 use onyx_config::{ColumnConfig, FileColumn};
 use onyx_core::{
-    BreadcrumbSegment, FileEntry, GridSize, GroupByMode, SortColumn, SortDirection, TreeRow,
-    ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
+    BreadcrumbSegment, FileEntry, FileTag, GridSize, GroupByMode, SortColumn, SortDirection,
+    TreeRow, ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
 };
 use onyx_fs::GitFileStatus;
 use std::sync::Arc;
@@ -41,6 +41,17 @@ pub struct ActiveColumnResize {
     pub column: FileColumn,
     pub start_x: f32,
     pub start_width: f32,
+}
+
+/// Active drag state while reordering a non-Name Details column header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveColumnReorder {
+    pub pane: PaneId,
+    pub column: FileColumn,
+    pub start_x: f32,
+    pub current_x: f32,
+    pub dragging: bool,
+    pub target_column: Option<FileColumn>,
 }
 
 fn divider_id_for(col: FileColumn, pane_index: usize) -> (&'static str, usize) {
@@ -753,7 +764,15 @@ pub fn render_file_pane(
             .column_resize
             .filter(|r| r.pane == pane_id)
             .map(|r| r.column);
+        let reorder_drag = view
+            .column_reorder
+            .filter(|r| r.pane == pane_id && r.dragging);
+        let reorder_source = reorder_drag.map(|r| r.column);
+        let reorder_target = reorder_drag.and_then(|r| r.target_column);
         for col in &layout_cols {
+            let is_reorder_source = reorder_source == Some(col.id);
+            let is_reorder_target =
+                reorder_target == Some(col.id) && reorder_source != Some(col.id);
             match col.id {
                 FileColumn::Name => {
                     header_row = header_row.child(column_header_btn(
@@ -765,6 +784,8 @@ pub fn render_file_pane(
                         sort_spec.direction,
                         false,
                         None,
+                        false,
+                        false,
                         theme,
                         cx,
                     ));
@@ -792,6 +813,8 @@ pub fn render_file_pane(
                             sort_spec.direction,
                             false,
                             Some(px(col.width)),
+                            is_reorder_source,
+                            is_reorder_target,
                             theme,
                             cx,
                         ));
@@ -819,6 +842,8 @@ pub fn render_file_pane(
                             sort_spec.direction,
                             false,
                             Some(px(col.width)),
+                            is_reorder_source,
+                            is_reorder_target,
                             theme,
                             cx,
                         ));
@@ -842,6 +867,8 @@ pub fn render_file_pane(
                             sort_spec.direction,
                             true,
                             Some(px(col.width)),
+                            is_reorder_source,
+                            is_reorder_target,
                             theme,
                             cx,
                         ));
@@ -1002,6 +1029,7 @@ pub fn render_file_pane(
                                 explorer.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                             let thumbnail = explorer.thumbnails.get(&entry.path).map(Arc::clone);
                             let git_status = explorer.entry_git_status(pane_id, &entry.path);
+                            let tags = explorer.tags_for_entry(&entry.path);
                             let (size_label, _) = explorer.entry_size_info_for(pane_id, entry);
                             row_el = row_el.child(render_grid_card(
                                 pane_id,
@@ -1015,6 +1043,7 @@ pub fn render_file_pane(
                                 native_icon,
                                 thumbnail,
                                 git_status,
+                                tags,
                                 size_label,
                                 explorer.theme,
                                 cx,
@@ -1102,6 +1131,7 @@ pub fn render_file_pane(
                     .flatten();
                 let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                 let git_status = view.entry_git_status(pane_id, &entry.path);
+                let tags = view.tags_for_entry(&entry.path);
                 let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                 els.push(
                     render_details_row(
@@ -1117,6 +1147,7 @@ pub fn render_file_pane(
                         rename_input,
                         native_icon,
                         git_status,
+                        tags,
                         size_label,
                         &layout_cols,
                         view.theme,
@@ -1240,6 +1271,7 @@ pub fn render_file_pane(
                             .flatten();
                         let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
                         let git_status = view.entry_git_status(pane_id, &entry.path);
+                        let tags = view.tags_for_entry(&entry.path);
                         let (size_label, _) = view.entry_size_info_for(pane_id, entry);
                         els.push(
                             render_details_row(
@@ -1255,6 +1287,7 @@ pub fn render_file_pane(
                                 rename_input,
                                 native_icon,
                                 git_status,
+                                tags,
                                 size_label,
                                 &layout_cols,
                                 view.theme,
@@ -1425,6 +1458,27 @@ fn git_badge_el(status: GitFileStatus, theme: OnyxTheme) -> impl IntoElement {
         .child(status.badge())
 }
 
+fn file_tag_dots_el(tags: &[FileTag], theme: OnyxTheme) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .flex_shrink_0();
+    for tag in tags {
+        row = row.child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.bg_surface())
+                .bg(gpui_kit::rgb(tag.hex_color())),
+        );
+    }
+    row
+}
+
 #[allow(clippy::too_many_arguments)]
 fn column_header_btn(
     pane_id: PaneId,
@@ -1435,6 +1489,8 @@ fn column_header_btn(
     direction: SortDirection,
     align_right: bool,
     width: Option<Pixels>,
+    is_reorder_source: bool,
+    is_reorder_target: bool,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement + use<> {
@@ -1466,7 +1522,16 @@ fn column_header_btn(
         .rounded(RADIUS_SM)
         .cursor_pointer()
         .hover(move |s| s.bg(theme.bg_hover()))
+        .when(is_reorder_source, |el| el.opacity(0.55))
+        .when(is_reorder_target, |el| {
+            el.border_l_2()
+                .border_color(theme.accent_bright())
+                .bg(theme.accent_subtle())
+        })
         .on_click(cx.listener(move |explorer, _, _, cx| {
+            if explorer.consume_suppressed_header_click() {
+                return;
+            }
             explorer.sort_by_in(pane_id, column, cx);
         }))
         .on_mouse_down(
@@ -1482,6 +1547,24 @@ fn column_header_btn(
                 );
             }),
         );
+
+    if file_column != FileColumn::Name {
+        btn = btn
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |explorer, ev: &MouseDownEvent, _, cx| {
+                    explorer.begin_column_reorder(
+                        pane_id,
+                        file_column,
+                        f32::from(ev.position.x),
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_move(cx.listener(move |explorer, _: &MouseMoveEvent, _, cx| {
+                explorer.set_column_reorder_target(pane_id, file_column, cx);
+            }));
+    }
 
     if align_right {
         btn = btn.justify_end();
@@ -1606,6 +1689,7 @@ fn render_details_row(
     rename_input: Option<Entity<InputState>>,
     native_icon: Option<Arc<RenderImage>>,
     git_status: Option<GitFileStatus>,
+    tags: &[FileTag],
     size_label: String,
     layout_cols: &[LayoutColumn],
     theme: OnyxTheme,
@@ -1857,6 +1941,10 @@ fn render_details_row(
         .child(entry_glyph(entry, native_icon, px(22.0), theme))
         .child(name_content);
 
+    if !tags.is_empty() {
+        name_row = name_row.child(file_tag_dots_el(tags, theme));
+    }
+
     if let Some(status) = git_status {
         name_row = name_row.child(git_badge_el(status, theme));
     }
@@ -1977,6 +2065,7 @@ fn render_grid_card(
     native_icon: Option<Arc<RenderImage>>,
     thumbnail: Option<Arc<RenderImage>>,
     git_status: Option<GitFileStatus>,
+    tags: &[FileTag],
     size_label: String,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
@@ -2052,6 +2141,16 @@ fn render_grid_card(
                 .top(px(0.0))
                 .right(px(0.0))
                 .child(git_badge_el(status, theme)),
+        );
+    }
+
+    if !tags.is_empty() {
+        media_box = media_box.child(
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .child(file_tag_dots_el(tags, theme)),
         );
     }
 
