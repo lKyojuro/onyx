@@ -21,10 +21,13 @@ pub mod mouse_nav;
 pub mod recycle_bin;
 pub mod shell;
 pub mod single_instance;
+pub mod startup;
 pub mod theme;
 pub mod thumbnails;
 pub mod transfer;
+pub mod tray;
 pub mod usn;
+pub mod window_state;
 
 pub use clipboard::{get_clipboard_files, set_clipboard_files};
 pub use com::ComGuard;
@@ -66,8 +69,12 @@ pub use shell::{
 };
 pub use single_instance::{
     IpcCommand, SingleInstanceServer, default_ipc_pipe_name, focus_window,
-    start_single_instance_server, start_single_instance_server_at, try_send_to_existing_instance,
-    try_send_to_pipe,
+    is_existing_instance_running, is_pipe_running, start_single_instance_server,
+    start_single_instance_server_at, try_send_to_existing_instance, try_send_to_pipe,
+};
+pub use startup::{
+    ONYX_RUN_VALUE_NAME, RUN_SUBKEY, command_matches_startup, format_startup_command,
+    is_launch_at_startup, set_launch_at_startup,
 };
 pub use theme::{detect_system_accent_hex, detect_system_theme};
 pub use thumbnails::{ShellThumbnail, extract_shell_thumbnail_rgba};
@@ -75,7 +82,9 @@ pub use transfer::{
     CopyFileOptions, StorageMediaKind, copy_file_fast, detect_storage_media, is_path_on_ssd,
     preallocate_file, recommended_transfer_workers, try_clone_file_refs,
 };
+pub use tray::{TrayCommand, TrayIcon, start_tray_icon};
 pub use usn::{UsnCapability, probe_ntfs_usn_capability};
+pub use window_state::{hide_window, is_window_visible, restore_window};
 
 use onyx_core::{OnyxError, OnyxResult};
 use std::ffi::OsStr;

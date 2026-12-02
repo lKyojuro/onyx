@@ -545,6 +545,31 @@ pub fn render_settings_overlay(
         .into_any_element(),
     ];
 
+    let default_explorer_controls = boolean_controls(
+        "settings-default-explorer",
+        "Default file manager",
+        view.is_default_file_manager,
+        OnyxExplorer::set_default_file_manager,
+    );
+    let keep_background_controls = boolean_controls(
+        "settings-keep-background",
+        "Keep running in background",
+        config.keep_running_in_background,
+        OnyxExplorer::set_keep_running_in_background,
+    );
+    let launch_startup_controls = boolean_controls(
+        "settings-launch-startup",
+        "Launch at startup",
+        view.launch_at_startup,
+        OnyxExplorer::set_launch_at_startup,
+    );
+    let indexed_search_controls = boolean_controls(
+        "settings-indexed-search",
+        "Indexed search",
+        view.indexed_search,
+        OnyxExplorer::set_indexed_search,
+    );
+
     let add_excluded_focus = ring.slot();
     let mut excluded_controls: Vec<AnyElement> = vec![
         fluent_action_button(
@@ -678,24 +703,26 @@ pub fn render_settings_overlay(
             "Default file manager",
             "Open folders and drives in Onyx by default (reversible per-user).",
             theme,
-            boolean_controls(
-                "settings-default-explorer",
-                "Default file manager",
-                view.is_default_file_manager,
-                OnyxExplorer::set_default_file_manager,
-            ),
+            default_explorer_controls,
+        ))
+        .child(settings_row(
+            "Keep running in background",
+            "Hide to the system tray on close for instant reopen.",
+            theme,
+            keep_background_controls,
+        ))
+        .child(settings_row(
+            "Launch at startup",
+            "Start Onyx silently in the system tray at Windows sign-in.",
+            theme,
+            launch_startup_controls,
         ))
         .child(section("SEARCH INDEXING", theme))
         .child(settings_row(
             "Indexed search",
             "Keep a persistent index in the folder tree and search beyond the open folder.",
             theme,
-            boolean_controls(
-                "settings-indexed-search",
-                "Indexed search",
-                view.indexed_search,
-                OnyxExplorer::set_indexed_search,
-            ),
+            indexed_search_controls,
         ))
         .child(settings_row(
             "Excluded index folders",

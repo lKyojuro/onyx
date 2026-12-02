@@ -8,10 +8,11 @@ mod led_pill;
 mod search_index;
 mod theme;
 
-use explorer::OnyxExplorer;
-use gpui_kit::{
-    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, assets::Assets, px, size,
+use explorer::{
+    StartupBootstrap, default_initial_path, open_explorer_window, start_preflight_enumeration,
 };
+use gpui_kit::assets::Assets;
+use onyx_config::ConfigStore;
 use onyx_core::GenerationId;
 use onyx_fs::{EnumerationOptions, FsEngine};
 use std::error::Error;
@@ -112,18 +113,6 @@ fn set_explicit_path(launch: &mut WindowLaunch, path: PathBuf) -> AppResult<()> 
     Ok(())
 }
 
-fn default_initial_path(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        let raw = path.to_string_lossy();
-        if raw.eq_ignore_ascii_case("shell:RecycleBinFolder") || path.is_dir() {
-            return path;
-        }
-    }
-    dirs::home_dir()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from(r"C:\"))
-}
-
 fn async_worker_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(MIN_ASYNC_WORKERS, |n| n.get())
@@ -160,14 +149,42 @@ fn main() -> AppResult<()> {
             // Warm re-launch: a running Onyx takes the path and this process exits
             // before the Tokio runtime or the GPUI application exists, so a second
             // launch costs one `CreateFileW` on the IPC pipe.
-            if !launch.new_window
-                && onyx_windows::try_send_to_existing_instance(launch.explicit_path.as_deref())
-            {
-                return Ok(());
+            if !launch.new_window {
+                if launch.background {
+                    if onyx_windows::is_existing_instance_running() {
+                        return Ok(());
+                    }
+                } else if onyx_windows::try_send_to_existing_instance(
+                    launch.explicit_path.as_deref(),
+                ) {
+                    return Ok(());
+                }
             }
+
+            let is_primary_window =
+                !launch.new_window || !onyx_windows::is_existing_instance_running();
             let runtime = build_runtime()?;
             let initial_path = default_initial_path(launch.explicit_path);
-            run_window(runtime, initial_path, launch.background);
+
+            // Synchronously read persisted theme, layout, and window bounds (<1 ms)
+            // before GPUI creates the window to eliminate any Frame 1 flash.
+            let config_store = ConfigStore::default_location();
+            let initial_config = config_store.load_config();
+            let initial_session = config_store.load_session();
+
+            // Start enumerating the initial folder on Tokio concurrently while
+            // GPUI initializes DirectX and opens the window.
+            let preflight = start_preflight_enumeration(&runtime, &initial_path, &initial_config);
+
+            let bootstrap = StartupBootstrap {
+                config_store,
+                initial_config,
+                initial_session,
+                preflight,
+                started_in_background: launch.background,
+                is_primary_window,
+            };
+            run_window(runtime, initial_path, bootstrap);
             Ok(())
         }
     }
@@ -192,32 +209,10 @@ async fn smoke_test() -> AppResult<()> {
     Ok(())
 }
 
-fn run_window(runtime: Arc<Runtime>, initial_path: PathBuf, background: bool) {
+fn run_window(runtime: Arc<Runtime>, initial_path: PathBuf, bootstrap: StartupBootstrap) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
-
-        let bounds = Bounds::centered(None, size(px(1320.0), px(820.0)), cx);
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(960.0), px(620.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Onyx".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            app_owns_titlebar_drag: true,
-            // `--background` starts warm without taking the foreground: the
-            // window is drawn, the IPC listener answers the next launch, and the
-            // user's current window keeps focus.
-            focus: !background,
-            ..WindowOptions::default()
-        };
-
-        let runtime = Arc::clone(&runtime);
-        let initial_path = initial_path.clone();
-        if let Err(err) = gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| OnyxExplorer::new(runtime, initial_path, window, cx))
-        }) {
+        if let Err(err) = open_explorer_window(runtime, initial_path, bootstrap, cx) {
             eprintln!("failed to open Onyx GPUI window: {err}");
             cx.quit();
         }

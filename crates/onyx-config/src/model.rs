@@ -32,6 +32,12 @@ pub struct AppConfig {
     pub excluded_index_dirs: Vec<PathBuf>,
     /// Whether the persistent search index is enabled on startup.
     pub indexed_search: bool,
+    /// Keep Onyx warm in the Windows system tray when the window is closed.
+    #[serde(default)]
+    pub keep_running_in_background: bool,
+    /// Automatically start Onyx in background tray mode when signing in to Windows.
+    #[serde(default)]
+    pub launch_at_startup: bool,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -59,6 +65,8 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             excluded_index_dirs: Vec::new(),
             indexed_search: false,
+            keep_running_in_background: false,
+            launch_at_startup: false,
             recent_locations: Vec::new(),
         }
     }

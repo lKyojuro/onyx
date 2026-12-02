@@ -3,6 +3,7 @@
 mod folder_size_store;
 mod memory;
 mod metadata;
+mod sidebar_icons;
 
 pub use folder_size_store::{FolderSizeStore, dir_mtime_secs};
 pub use memory::{
@@ -11,3 +12,4 @@ pub use memory::{
     IconCache, RgbaImageData, ThumbnailCache,
 };
 pub use metadata::{DirMetadataRecord, FolderVisit, MetadataStore};
+pub use sidebar_icons::SidebarIconStore;

@@ -36,16 +36,18 @@ use crate::search_index::{
 };
 use crate::theme::OnyxTheme;
 use gpui_kit::{
-    AppContext, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths, FileDropEvent,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, Render, RenderImage, Role, ScrollEvent, ScrollHandle, StatefulInteractiveElement,
-    Styled, Subscription, UniformListScrollHandle, Window, canvas,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity,
+    ExternalPaths, FileDropEvent, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    ParentElement, Pixels, Point, Render, RenderImage, Role, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowOptions, canvas,
     component::input::{InputEvent, InputState},
-    div, point, px,
+    div, point, px, size,
 };
 use onyx_cache::{
-    CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, dir_mtime_secs,
+    CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, RgbaImageData,
+    SidebarIconStore, dir_mtime_secs,
 };
 use onyx_config::{AppConfig, ConfigStore, PreviewSide, SessionState};
 use onyx_core::{
@@ -72,13 +74,14 @@ use onyx_preview::{
 use onyx_search::{SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
     DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind, IpcCommand, RecycleBinItem,
-    RgbaIcon, SingleInstanceServer, TerminalProfile, VolumeHotplugWatcher, empty_recycle_bin,
-    enumerate_drives, enumerate_known_folders, enumerate_recycle_bin, extract_drive_icon_rgba,
-    extract_file_icon_rgba, extract_media_metadata, extract_path_icon_rgba,
-    extract_shell_thumbnail_rgba, focus_window, get_clipboard_files, launch_terminal_with_profile,
-    open_file, open_with_dialog, recycle_bin_icon_rgba, restore_recycle_bin_items,
-    set_clipboard_files, show_context_menu, show_properties_dialog, start_external_file_drag,
-    start_single_instance_server, start_volume_hotplug_watcher,
+    RgbaIcon, SingleInstanceServer, TerminalProfile, TrayCommand, TrayIcon, VolumeHotplugWatcher,
+    empty_recycle_bin, enumerate_drives, enumerate_known_folders, enumerate_recycle_bin,
+    extract_drive_icon_rgba, extract_file_icon_rgba, extract_media_metadata,
+    extract_path_icon_rgba, extract_shell_thumbnail_rgba, get_clipboard_files, hide_window,
+    launch_terminal_with_profile, open_file, open_with_dialog, recycle_bin_icon_rgba,
+    restore_recycle_bin_items, restore_window, set_clipboard_files, show_context_menu,
+    show_properties_dialog, start_external_file_drag, start_single_instance_server,
+    start_tray_icon, start_volume_hotplug_watcher,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -679,6 +682,133 @@ fn find_type_ahead_match(
         .find(|&idx| matches_at(idx))
 }
 
+/// Preflight directory listing started on Tokio before GPUI window creation so
+/// Frame 1 renders pre-populated entries without a loading flash.
+pub(crate) struct PreflightEnumeration {
+    pub path: PathBuf,
+    pub generation: GenerationId,
+    pub cancel: CancellationToken,
+    pub rx: oneshot::Receiver<OnyxResult<Vec<FileEntry>>>,
+}
+
+/// Synchronously pre-loaded configuration, session state, and optional preflight
+/// directory listing handed into [`OnyxExplorer::new`].
+pub(crate) struct StartupBootstrap {
+    pub config_store: ConfigStore,
+    pub initial_config: AppConfig,
+    pub initial_session: SessionState,
+    pub preflight: Option<PreflightEnumeration>,
+    pub started_in_background: bool,
+    pub is_primary_window: bool,
+}
+
+const RECYCLE_BIN_SHELL_URI: &str = "shell:RecycleBinFolder";
+const RECYCLE_BIN_CLSID_PATH: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// Returns `true` when `path` targets the Windows Recycle Bin Shell namespace folder.
+pub(crate) fn is_shell_recycle_bin_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.eq_ignore_ascii_case(RECYCLE_BIN_SHELL_URI)
+        || raw.eq_ignore_ascii_case(RECYCLE_BIN_CLSID_PATH)
+}
+
+/// Starts initial directory enumeration on `runtime` concurrently before GPUI creates its window.
+pub(crate) fn start_preflight_enumeration(
+    runtime: &Arc<Runtime>,
+    initial_path: &Path,
+    config: &AppConfig,
+) -> Option<PreflightEnumeration> {
+    if is_shell_recycle_bin_path(initial_path) {
+        return None;
+    }
+    let path = initial_path.to_path_buf();
+    let generation = GenerationId::new(1);
+    let cancel = CancellationToken::new();
+    let options = EnumerationOptions {
+        show_hidden: config.show_hidden,
+        show_system: config.show_system,
+        sort: SortSpec::default(),
+        ..EnumerationOptions::default()
+    };
+    let (tx, rx) = oneshot::channel();
+    let task_path = path.clone();
+    let task_cancel = cancel.clone();
+    runtime.spawn(async move {
+        let result = FsEngine::new()
+            .enumerate_dir(task_path, generation, options, task_cancel)
+            .await;
+        let _ = tx.send(result);
+    });
+    Some(PreflightEnumeration {
+        path,
+        generation,
+        cancel,
+        rx,
+    })
+}
+
+/// Resolves the default starting folder when launching a window without an explicit path.
+pub(crate) fn default_initial_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        let raw = path.to_string_lossy();
+        if raw.eq_ignore_ascii_case(RECYCLE_BIN_SHELL_URI) || path.is_dir() {
+            return path;
+        }
+    }
+    dirs::home_dir()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+/// Opens a new Onyx GPUI window sized from `bootstrap.initial_session` and styled from
+/// `bootstrap.initial_config` on Frame 1.
+pub(crate) fn open_explorer_window(
+    runtime: Arc<Runtime>,
+    initial_path: PathBuf,
+    bootstrap: StartupBootstrap,
+    cx: &mut App,
+) -> Result<(), String> {
+    let min_w = 960.0_f32;
+    let min_h = 620.0_f32;
+    let (max_w, max_h) = cx
+        .primary_display()
+        .map(|display| {
+            let b = display.bounds();
+            (
+                f32::from(b.size.width).max(min_w),
+                f32::from(b.size.height).max(min_h),
+            )
+        })
+        .unwrap_or((3840.0, 2160.0));
+    let win_w = (bootstrap.initial_session.window_width as f32).clamp(min_w, max_w);
+    let win_h = (bootstrap.initial_session.window_height as f32).clamp(min_h, max_h);
+    let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+    let background = bootstrap.started_in_background;
+
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(min_w), px(min_h))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Onyx".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: true,
+        // `--background` starts warm and hidden in the tray without stealing focus:
+        // the window + DX11 device stay ready, the IPC pipe + tray icon listen, and
+        // reopening restores the existing window in ~10-25 ms.
+        focus: !background,
+        show: !background,
+        ..WindowOptions::default()
+    };
+
+    gpui_kit::open_window(window_options, cx, move |window, cx| {
+        cx.new(|cx| OnyxExplorer::new(runtime, initial_path, bootstrap, window, cx))
+    })
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
 /// Main GPUI view for Onyx Stage 1 (visual parity with Slint UI).
 pub struct OnyxExplorer {
     pub(crate) runtime: Arc<Runtime>,
@@ -833,15 +963,26 @@ pub struct OnyxExplorer {
     watch_cmd_rx_secondary: Option<mpsc::UnboundedReceiver<PathBuf>>,
     /// Clipboard commands; consumed once the monitor thread starts.
     clipboard_rx: Option<mpsc::UnboundedReceiver<ClipboardCommand>>,
-    /// Handle of this window, used by the IPC listener to raise it.
+    /// Handle of this window, used by the IPC listener and system tray to hide/restore it.
     window_hwnd: Option<isize>,
+    /// GPUI handle of this window for activation and frame refresh on restore.
+    window_handle: AnyWindowHandle,
+    /// Only the primary instance window owns the IPC server, system tray, and close-to-tray.
+    is_primary_window: bool,
+    /// Keeps the tray icon alive for `--background` launches until explicitly turned off or quit.
+    background_tray_active: bool,
+    /// Set by explicit quit (`Tray -> Quit` / `Ctrl+Q`) so `on_window_should_close` permits exit.
+    force_quit: bool,
     /// Set once the deferred post-Frame-1 subsystems have been started.
     deferred_started: bool,
     /// Listener of the single-instance pipe; stops with the explorer.
     _single_instance: Option<SingleInstanceServer>,
+    /// System tray icon and message loop; stops with the explorer.
+    _tray_icon: Option<TrayIcon>,
     /// Listener of `WM_DEVICECHANGE` volume hotplug broadcasts; stops with the explorer.
     _hotplug_watcher: Option<VolumeHotplugWatcher>,
     pub(crate) is_default_file_manager: bool,
+    pub(crate) launch_at_startup: bool,
     pub(crate) ui_anim: crate::components::animations::UiAnimations,
     ui_anim_frame_armed: bool,
     session_write_gate: Arc<Mutex<()>>,
@@ -869,18 +1010,37 @@ impl std::fmt::Debug for OnyxExplorer {
 
 impl OnyxExplorer {
     /// Creates the explorer state, binds inputs, and starts initial async loading.
-    pub fn new(
+    pub(crate) fn new(
         runtime: Arc<Runtime>,
         initial_path: PathBuf,
+        bootstrap: StartupBootstrap,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = OnyxTheme::default();
+        let StartupBootstrap {
+            config_store,
+            initial_config,
+            initial_session,
+            preflight,
+            started_in_background,
+            is_primary_window,
+        } = bootstrap;
+
+        let theme = OnyxTheme {
+            dark_mode: settings_overlay::resolve_dark_mode(initial_config.theme),
+            oled_mode: settings_overlay::resolve_oled_mode(initial_config.theme),
+            palette: crate::theme::palette_for_mode(initial_config.theme),
+            accent_rgb: crate::theme::resolve_theme_accent_rgb(
+                initial_config.theme,
+                initial_config.accent_hex.as_deref(),
+            ),
+        };
         theme.sync_gpui_theme(Some(window), cx);
 
         // The executable carries the Onyx icon as resource 1 (see `build.rs`); pushing it
         // onto the window gives the taskbar and Alt-Tab the same mark. Off the UI thread
         // because loading the icon hits the image loader.
+        let window_handle = Window::window_handle(window);
         let window_hwnd = extract_window_hwnd(window);
         if let Some(hwnd) = window_hwnd {
             let runtime = Arc::clone(&runtime);
@@ -942,7 +1102,27 @@ impl OnyxExplorer {
         let shutdown_token = CancellationToken::new();
         let (watch_cmd_tx, watch_cmd_rx) = directory_watcher_channel();
         let (watch_cmd_tx_secondary, watch_cmd_rx_secondary) = directory_watcher_channel();
-        let config_store = ConfigStore::default_location();
+
+        let initial_view_mode = if matches!(initial_config.default_view, ViewMode::Grid) {
+            ViewMode::Grid
+        } else {
+            ViewMode::Details
+        };
+        let initial_dual_pane = initial_session.dual_pane || initial_config.dual_pane_default;
+        let initial_secondary_path = initial_session
+            .secondary_path
+            .clone()
+            .unwrap_or_else(|| initial_path.clone());
+        let initial_viewport = (
+            initial_session.window_width.max(960) as f32,
+            initial_session.window_height.max(620) as f32,
+        );
+        let initial_collapsed_groups: HashSet<String> = initial_session
+            .collapsed_sidebar_groups
+            .iter()
+            .cloned()
+            .collect();
+
         let mut explorer = Self {
             runtime,
             theme,
@@ -951,23 +1131,23 @@ impl OnyxExplorer {
             modals,
             tabs: TabManager::new(initial_path.clone()),
             home_path,
-            favorites: Vec::new(),
+            favorites: initial_config.favorites.clone(),
             known_folders: Vec::new(),
             drives: Vec::new(),
-            collapsed_sidebar_groups: HashSet::new(),
-            sidebar_visible: true,
-            preview_visible: false,
+            collapsed_sidebar_groups: initial_collapsed_groups,
+            sidebar_visible: initial_session.sidebar_visible,
+            preview_visible: initial_config.show_preview_pane,
             quick_look_open: false,
             preview: PreviewState::default(),
             preview_generation: GenerationId::new(0),
             preview_cancel: CancellationToken::new(),
-            view_mode: ViewMode::Details,
-            grid_size: GridSize::default(),
+            view_mode: initial_view_mode,
+            grid_size: initial_config.grid_size,
             markdown_raw: false,
             group_by: GroupByMode::None,
             collapsed_groups: HashSet::new(),
-            show_hidden: false,
-            calculate_folder_sizes: true,
+            show_hidden: initial_config.show_hidden,
+            calculate_folder_sizes: initial_config.calculate_folder_sizes,
             sort_spec: SortSpec::default(),
             all_entries: Vec::new(),
             entries: Vec::new(),
@@ -1036,16 +1216,16 @@ impl OnyxExplorer {
             prompt_focus_handle,
             active_operation: None,
             context_menu: None,
-            dual_pane: false,
+            dual_pane: initial_dual_pane,
             active_pane: PaneId::Primary,
-            secondary: SecondaryPane::new(initial_path.clone()),
-            sidebar_width: onyx_config::DEFAULT_SIDEBAR_WIDTH,
-            preview_width: None,
-            preview_side: PreviewSide::Right,
-            pane_split_ratio: onyx_config::DEFAULT_PANE_SPLIT_RATIO,
-            col_date_width: onyx_config::DEFAULT_COL_DATE_WIDTH,
-            col_type_width: onyx_config::DEFAULT_COL_TYPE_WIDTH,
-            col_size_width: onyx_config::DEFAULT_COL_SIZE_WIDTH,
+            secondary: SecondaryPane::new(initial_secondary_path.clone()),
+            sidebar_width: initial_session.sidebar_width,
+            preview_width: initial_session.preview_width,
+            preview_side: initial_session.preview_side,
+            pane_split_ratio: initial_session.pane_split_ratio,
+            col_date_width: onyx_config::clamp_col_date_width(initial_session.col_date_width),
+            col_type_width: onyx_config::clamp_col_type_width(initial_session.col_type_width),
+            col_size_width: onyx_config::clamp_col_size_width(initial_session.col_size_width),
             splitter_drag: None,
             column_resize: None,
             tab_drag: None,
@@ -1059,7 +1239,7 @@ impl OnyxExplorer {
             drag: None,
             external_drag_active: false,
             external_drag_returned_inside: false,
-            viewport_size: (1320.0, 820.0),
+            viewport_size: initial_viewport,
             watch_cmd_tx,
             watch_cmd_rx: Some(watch_cmd_rx),
             watched_path: None,
@@ -1067,22 +1247,145 @@ impl OnyxExplorer {
             watch_cmd_rx_secondary: Some(watch_cmd_rx_secondary),
             clipboard_rx: Some(clipboard_rx),
             window_hwnd,
+            window_handle,
+            is_primary_window,
+            background_tray_active: started_in_background,
+            force_quit: false,
             deferred_started: false,
             _single_instance: None,
+            _tray_icon: None,
             _hotplug_watcher: None,
             is_default_file_manager: false,
+            launch_at_startup: initial_config.launch_at_startup,
             session_write_gate: Arc::new(Mutex::new(())),
             layout_touched: false,
             config_store,
-            config: AppConfig::default(),
+            config: initial_config,
             _subscriptions: vec![addr_sub, search_sub],
         };
 
+        let explorer_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let mut allow_close = true;
+            let _ = explorer_weak.update(cx, |explorer, cx| {
+                allow_close = explorer.handle_window_should_close(cx);
+            });
+            allow_close
+        });
+
         explorer.spawn_bootstrap_sidebar_and_config(cx);
-        explorer.load_directory(initial_path, false, true, cx);
+        explorer.apply_initial_directory(initial_path, preflight, cx);
+        if explorer.dual_pane {
+            explorer.load_secondary_directory(initial_secondary_path, false, true, cx);
+        }
         window.focus(&explorer.pane_focus[0], cx);
-        explorer.schedule_deferred_startup(window, cx);
+        if started_in_background {
+            // Hidden `--background` windows do not receive `WM_PAINT`, so `on_next_frame`
+            // would stall until restore; start IPC + tray immediately on the main loop.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.start_deferred_subsystems(cx);
+                });
+            })
+            .detach();
+        } else {
+            explorer.schedule_deferred_startup(window, cx);
+        }
         explorer
+    }
+
+    /// Consumes the preflight Tokio `FsEngine::enumerate_dir` result when already ready
+    /// so Frame 1 renders populated entries immediately, or seamlessly awaits it.
+    fn apply_initial_directory(
+        &mut self,
+        initial_path: PathBuf,
+        preflight: Option<PreflightEnumeration>,
+        cx: &mut Context<Self>,
+    ) {
+        if Self::is_recycle_bin_path(&initial_path) {
+            self.load_directory(initial_path, false, true, cx);
+            return;
+        }
+        let Some(mut preflight) = preflight else {
+            self.load_directory(initial_path, false, true, cx);
+            return;
+        };
+        if !same_path(&preflight.path, &initial_path) {
+            preflight.cancel.cancel();
+            self.load_directory(initial_path, false, true, cx);
+            return;
+        }
+
+        self.watched_path = Some(initial_path.clone());
+        let _ = self.watch_cmd_tx.send(initial_path.clone());
+        self.generation = preflight.generation;
+        self.cancel_token = preflight.cancel.clone();
+        self.folder_size_cancel = preflight.cancel.child_token();
+        self.thumbnail_cancel = preflight.cancel.child_token();
+        self.spawn_git_status_for(
+            PaneId::Primary,
+            initial_path.clone(),
+            preflight.generation,
+            preflight.cancel,
+            cx,
+        );
+
+        match preflight.rx.try_recv() {
+            Ok(Ok(mut entries)) => {
+                sort_entries(&mut entries, self.sort_spec);
+                self.directories.put(initial_path, entries.clone());
+                self.all_entries = entries;
+                self.error_message = None;
+                self.is_loading = false;
+                self.apply_filter_and_sort();
+                self.queue_entry_icons(cx);
+                self.queue_thumbnails(cx);
+            }
+            Ok(Err(err)) => {
+                self.is_loading = false;
+                self.error_message = Some(err.to_string());
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.is_loading = true;
+                self.ensure_led_animation(cx);
+                let generation = preflight.generation;
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = preflight.rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |explorer, cx| {
+                        if explorer.generation != generation {
+                            return;
+                        }
+                        explorer.is_loading = false;
+                        match result {
+                            Ok(mut entries) => {
+                                sort_entries(&mut entries, explorer.sort_spec);
+                                explorer.directories.put(initial_path, entries.clone());
+                                explorer.all_entries = entries;
+                                explorer.error_message = None;
+                                explorer.apply_filter_and_sort();
+                                explorer.apply_pending_selection(cx);
+                                explorer.queue_entry_icons(cx);
+                                explorer.queue_folder_sizes(cx);
+                                explorer.queue_thumbnails(cx);
+                                explorer.update_preview(cx);
+                            }
+                            Err(err) => {
+                                explorer.all_entries.clear();
+                                explorer.entries.clear();
+                                explorer.error_message = Some(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.load_directory(initial_path, false, true, cx);
+            }
+        }
     }
 
     /// Arms the one-shot startup of the background subsystems.
@@ -1117,12 +1420,19 @@ impl OnyxExplorer {
         let runtime = Arc::clone(&self.runtime);
         runtime.spawn_blocking(init_rayon_pool);
 
-        self.ensure_index_started(cx);
+        if self.config.indexed_search {
+            self.set_indexed_search(true, cx);
+        } else {
+            self.ensure_index_started(cx);
+        }
         self.start_directory_watchers(cx);
         if let Some(clipboard_rx) = self.clipboard_rx.take() {
             self.start_clipboard_monitor(clipboard_rx, cx);
         }
-        self.start_single_instance_listener(cx);
+        if self.is_primary_window {
+            self.start_single_instance_listener(cx);
+            self.sync_tray_icon(cx);
+        }
         self.start_volume_hotplug_listener(cx);
         cx.notify();
     }
@@ -1169,7 +1479,7 @@ impl OnyxExplorer {
     }
 
     /// Starts the single-instance pipe listener and forwards its commands to the
-    /// UI thread, so a warm re-launch raises this window and opens its path.
+    /// UI thread, so a warm re-launch restores this window and opens its path.
     fn start_single_instance_listener(&mut self, cx: &mut Context<Self>) {
         if self._single_instance.is_some() {
             return;
@@ -1185,23 +1495,150 @@ impl OnyxExplorer {
 
         cx.spawn(async move |this, cx| {
             while let Some(command) = command_rx.recv().await {
-                let alive = this
-                    .update(cx, |explorer, cx| {
-                        explorer.handle_ipc_command(command, cx);
-                    })
-                    .is_ok();
-                if !alive {
+                let Ok(window_info) = this.update(cx, |explorer, cx| {
+                    explorer.handle_ipc_command(command, cx);
+                    (explorer.window_hwnd, explorer.window_handle)
+                }) else {
                     break;
+                };
+                if let (Some(hwnd), window_handle) = window_info {
+                    let _ = restore_window(hwnd);
+                    let _ = window_handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                        window.refresh();
+                    });
                 }
             }
         })
         .detach();
     }
 
+    /// Synchronizes the Windows system tray icon with the current background-residency state.
+    fn sync_tray_icon(&mut self, cx: &mut Context<Self>) {
+        let should_show = self.is_primary_window
+            && self._single_instance.is_some()
+            && (self.config.keep_running_in_background || self.background_tray_active);
+        if !should_show {
+            self._tray_icon = None;
+            return;
+        }
+        if self._tray_icon.is_some() {
+            return;
+        }
+
+        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayCommand>();
+        let Ok(tray) = start_tray_icon("Onyx — File Explorer", move |command| {
+            let _ = tray_tx.send(command);
+        }) else {
+            return;
+        };
+        self._tray_icon = Some(tray);
+
+        cx.spawn(async move |this, cx| {
+            while let Some(command) = tray_rx.recv().await {
+                match command {
+                    TrayCommand::Open => {
+                        let Ok(window_info) = this.update(cx, |explorer, cx| {
+                            cx.notify();
+                            (explorer.window_hwnd, explorer.window_handle)
+                        }) else {
+                            break;
+                        };
+                        if let (Some(hwnd), window_handle) = window_info {
+                            let _ = restore_window(hwnd);
+                            let _ = window_handle.update(cx, |_, window, _| {
+                                window.activate_window();
+                                window.refresh();
+                            });
+                        }
+                    }
+                    TrayCommand::NewWindow => {
+                        let Ok(runtime) =
+                            this.update(cx, |explorer, _| Arc::clone(&explorer.runtime))
+                        else {
+                            break;
+                        };
+                        let initial_path = default_initial_path(None);
+                        let config_store = ConfigStore::default_location();
+                        let initial_config = config_store.load_config();
+                        let initial_session = config_store.load_session();
+                        let preflight =
+                            start_preflight_enumeration(&runtime, &initial_path, &initial_config);
+                        let bootstrap = StartupBootstrap {
+                            config_store,
+                            initial_config,
+                            initial_session,
+                            preflight,
+                            started_in_background: false,
+                            is_primary_window: false,
+                        };
+                        cx.update(|cx| {
+                            if let Err(err) =
+                                open_explorer_window(runtime, initial_path, bootstrap, cx)
+                            {
+                                eprintln!("failed to open new Onyx window: {err}");
+                            }
+                        });
+                    }
+                    TrayCommand::Quit => {
+                        let _ = this.update(cx, |explorer, cx| {
+                            explorer.quit_app(cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Intercepts window close when background-residency is active (`SW_HIDE` to tray),
+    /// or persists session bounds and permits real window teardown on quit.
+    fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.force_quit {
+            self.persist_session_sync();
+            self._tray_icon.take();
+            return true;
+        }
+
+        if self.is_primary_window && self.config.keep_running_in_background {
+            if !self.deferred_started {
+                self.start_deferred_subsystems(cx);
+            }
+            self.sync_tray_icon(cx);
+            if self._single_instance.is_some()
+                && self._tray_icon.is_some()
+                && let Some(hwnd) = self.window_hwnd
+                && hide_window(hwnd).is_ok()
+            {
+                self.persist_session();
+                return false;
+            }
+        }
+
+        self.persist_session_sync();
+        if self.is_primary_window {
+            self._tray_icon.take();
+        }
+        true
+    }
+
+    /// Explicitly quits Onyx (from tray **Quit**, `Ctrl+Q`, or command palette), tearing
+    /// down background residency and removing the tray icon cleanly.
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.force_quit = true;
+        self.persist_session_sync();
+        self._tray_icon.take();
+        self._single_instance.take();
+        self._hotplug_watcher.take();
+        self.shutdown_token.cancel();
+        cx.quit();
+    }
+
     /// Raises this window and opens the path a warm re-launch forwarded.
     fn handle_ipc_command(&mut self, command: IpcCommand, cx: &mut Context<Self>) {
         if let Some(hwnd) = self.window_hwnd {
-            let _ = focus_window(hwnd);
+            let _ = restore_window(hwnd);
         }
         let forwarded = match command {
             IpcCommand::OpenPath(path) => path,
@@ -1261,16 +1698,35 @@ impl OnyxExplorer {
         self._hotplug_watcher = Some(watcher);
 
         let runtime = Arc::clone(&self.runtime);
+        let icon_cache_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("sidebar_icons.bin");
         cx.spawn(async move |this, cx| {
             while let Some(event) = event_rx.recv().await {
                 let (drives_tx, drives_rx) = oneshot::channel();
+                let cache_path = icon_cache_path.clone();
                 runtime.spawn_blocking(move || {
                     let drives = enumerate_drives();
                     let mut icons = Vec::with_capacity(drives.len());
+                    let mut disk_cache = SidebarIconStore::load(&cache_path);
+                    let mut dirty = false;
                     for drive in &drives {
                         let key = path_icon_key(&drive.root);
                         let icon = extract_drive_icon_rgba(&drive.root, drive.kind);
+                        if let Some(ref rgba) = icon
+                            && disk_cache.put(
+                                key.clone(),
+                                RgbaImageData::new(rgba.width, rgba.height, rgba.pixels.clone()),
+                            )
+                        {
+                            dirty = true;
+                        }
                         icons.push((key, icon));
+                    }
+                    if dirty {
+                        let _ = disk_cache.save();
                     }
                     let _ = drives_tx.send((drives, icons));
                 });
@@ -2370,43 +2826,84 @@ impl OnyxExplorer {
 
     fn spawn_bootstrap_sidebar_and_config(&mut self, cx: &mut Context<Self>) {
         let store = self.config_store.clone();
+        let favorites = self.config.favorites.clone();
+        let home_path = self.home_path.clone();
         let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         runtime.spawn_blocking(move || {
-            let config = store.load_config();
-            let resolved_accent_rgb =
-                crate::theme::resolve_theme_accent_rgb(config.theme, config.accent_hex.as_deref());
             let is_default_file_manager = onyx_windows::is_default_file_manager();
-            let db_path = store.dir().join("cache").join("folder_sizes.db");
+            let launch_at_startup = onyx_windows::is_launch_at_startup();
+            let cache_dir = store.dir().join("cache");
+            let db_path = cache_dir.join("folder_sizes.db");
             let size_store = FolderSizeStore::open(&db_path).ok().map(Arc::new);
+            let icon_cache_path = cache_dir.join("sidebar_icons.bin");
+            let mut icon_disk_cache = SidebarIconStore::load(&icon_cache_path);
+            let mut icon_cache_dirty = false;
+
             let known_folders = enumerate_known_folders();
             let drives = enumerate_drives();
 
             let mut sidebar_icons =
-                Vec::with_capacity(config.favorites.len() + known_folders.len() + drives.len());
-            for fav in &config.favorites {
+                Vec::with_capacity(favorites.len() + known_folders.len() + drives.len() + 3);
+            for fav in &favorites {
                 let key = path_icon_key(&fav.path);
-                let icon = extract_path_icon_rgba(&fav.path, true);
-                sidebar_icons.push((key, icon));
+                let path = fav.path.clone();
+                sidebar_icons.push(resolve_cached_sidebar_icon(
+                    key,
+                    &mut icon_disk_cache,
+                    &mut icon_cache_dirty,
+                    || extract_path_icon_rgba(&path, true),
+                ));
             }
             for folder in &known_folders {
                 let key = path_icon_key(&folder.path);
-                let icon = extract_path_icon_rgba(&folder.path, true);
-                sidebar_icons.push((key, icon));
+                let path = folder.path.clone();
+                sidebar_icons.push(resolve_cached_sidebar_icon(
+                    key,
+                    &mut icon_disk_cache,
+                    &mut icon_cache_dirty,
+                    || extract_path_icon_rgba(&path, true),
+                ));
             }
             for drive in &drives {
                 let key = path_icon_key(&drive.root);
-                let icon = extract_drive_icon_rgba(&drive.root, drive.kind);
-                sidebar_icons.push((key, icon));
+                let root = drive.root.clone();
+                let kind = drive.kind;
+                sidebar_icons.push(resolve_cached_sidebar_icon(
+                    key,
+                    &mut icon_disk_cache,
+                    &mut icon_cache_dirty,
+                    || extract_drive_icon_rgba(&root, kind),
+                ));
             }
 
-            let session = store.load_session();
+            let home_key = path_icon_key(&home_path);
+            if !sidebar_icons.iter().any(|(k, _)| k == &home_key) {
+                sidebar_icons.push(resolve_cached_sidebar_icon(
+                    home_key,
+                    &mut icon_disk_cache,
+                    &mut icon_cache_dirty,
+                    || extract_path_icon_rgba(&home_path, true),
+                ));
+            }
+            for (suffix, full) in [(":empty", false), (":full", true)] {
+                let key = format!("{RECYCLE_BIN_ICON_PREFIX}{suffix}");
+                sidebar_icons.push(resolve_cached_sidebar_icon(
+                    key,
+                    &mut icon_disk_cache,
+                    &mut icon_cache_dirty,
+                    || recycle_bin_icon_rgba(full),
+                ));
+            }
+
+            if icon_cache_dirty {
+                let _ = icon_disk_cache.save();
+            }
+
             let _ = tx.send((
-                config,
-                resolved_accent_rgb,
                 is_default_file_manager,
-                session,
+                launch_at_startup,
                 size_store,
                 known_folders,
                 drives,
@@ -2416,10 +2913,8 @@ impl OnyxExplorer {
 
         cx.spawn(async move |this, cx| {
             let Ok((
-                config,
-                resolved_accent_rgb,
                 is_default_file_manager,
-                session,
+                launch_at_startup,
                 size_store,
                 known_folders,
                 drives,
@@ -2429,42 +2924,13 @@ impl OnyxExplorer {
                 return;
             };
             let _ = this.update(cx, |explorer, cx| {
-                explorer.favorites = config.favorites.clone();
-                explorer.show_hidden = config.show_hidden;
-                explorer.calculate_folder_sizes = config.calculate_folder_sizes;
-                explorer.preview_visible = config.show_preview_pane;
-                explorer.grid_size = config.grid_size;
-                if matches!(config.default_view, ViewMode::Grid) {
-                    explorer.view_mode = ViewMode::Grid;
-                }
-                explorer.theme.dark_mode = settings_overlay::resolve_dark_mode(config.theme);
-                explorer.theme.oled_mode = settings_overlay::resolve_oled_mode(config.theme);
-                explorer.theme.palette = crate::theme::palette_for_mode(config.theme);
-                explorer.theme.accent_rgb = resolved_accent_rgb;
                 explorer.is_default_file_manager = is_default_file_manager;
-                explorer.config = config;
-                explorer.apply_session_layout(&session, cx);
-                if explorer.config.indexed_search {
-                    // The index lives on disk, so the previous session's entries
-                    // answer queries right away and only the watcher is rebuilt.
-                    explorer.set_indexed_search(true, cx);
-                }
+                explorer.launch_at_startup = launch_at_startup;
                 explorer.folder_size_store = size_store;
                 explorer.known_folders = known_folders;
                 explorer.drives = drives;
                 explorer.icons.insert_batch(sidebar_icons);
-
-                // Recycle Bin is a Shell namespace folder: its icon comes from the
-                // stock icon set, one key per state (`:empty` / `:full`).
                 explorer.refresh_recycle_bin_icons(cx);
-
-                // Ensure home path icon is extracted too if not in known_folders
-                let home = explorer.home_path.clone();
-                let home_key = path_icon_key(&home);
-                if explorer.icons.needs_fetch(&home_key) {
-                    explorer.icons.mark_pending(home_key.clone());
-                    explorer.spawn_icon_batch(vec![(home_key, home, true)], cx);
-                }
 
                 // Trigger folder size pass & grid thumbnails if directory already loaded
                 if !explorer.is_loading && !explorer.entries.is_empty() {
@@ -3145,7 +3611,7 @@ impl OnyxExplorer {
     /// Whether `path` is the Recycle Bin's Shell namespace path.
     #[must_use]
     fn is_recycle_bin_path(path: &Path) -> bool {
-        same_path(path, &Self::recycle_bin_path())
+        is_shell_recycle_bin_path(path) || same_path(path, &Self::recycle_bin_path())
     }
 
     /// Whether the primary pane — the only pane that can show it — lists the Recycle Bin.
@@ -3207,17 +3673,23 @@ impl OnyxExplorer {
     }
 
     /// Re-extracts the empty/full Windows Recycle Bin stock icons on a blocking worker
-    /// so the sidebar reflects the current bin state without blocking the UI thread.
+    /// when not already cached from disk, without blocking the UI thread.
     fn refresh_recycle_bin_icons(&mut self, cx: &mut Context<Self>) {
         let recycle_work: Vec<(String, PathBuf, bool)> = [":empty", ":full"]
             .iter()
-            .map(|state| {
+            .filter_map(|state| {
                 let key = format!("{RECYCLE_BIN_ICON_PREFIX}{state}");
-                self.icons.mark_pending(key.clone());
-                (key, PathBuf::new(), true)
+                if self.icons.needs_fetch(&key) {
+                    self.icons.mark_pending(key.clone());
+                    Some((key, PathBuf::new(), true))
+                } else {
+                    None
+                }
             })
             .collect();
-        self.spawn_icon_batch(recycle_work, cx);
+        if !recycle_work.is_empty() {
+            self.spawn_icon_batch(recycle_work, cx);
+        }
     }
 
     /// Restores the currently selected Recycle Bin item back to its original location.
@@ -4416,36 +4888,21 @@ impl OnyxExplorer {
         });
     }
 
-    /// Restores the persisted workspace layout (sidebar width, dual-pane state,
-    /// preview width and split ratio) and reloads the secondary pane if needed.
-    fn apply_session_layout(&mut self, session: &SessionState, cx: &mut Context<Self>) {
-        // A layout the user already changed while the bootstrap was loading wins
-        // over the persisted one.
-        if !self.layout_touched {
-            self.sidebar_visible = session.sidebar_visible;
-            self.sidebar_width = session.sidebar_width;
-            self.preview_width = session.preview_width;
-            self.preview_side = session.preview_side;
-            self.pane_split_ratio = session.pane_split_ratio;
-            self.col_date_width = onyx_config::clamp_col_date_width(session.col_date_width);
-            self.col_type_width = onyx_config::clamp_col_type_width(session.col_type_width);
-            self.col_size_width = onyx_config::clamp_col_size_width(session.col_size_width);
-            self.collapsed_sidebar_groups =
-                session.collapsed_sidebar_groups.iter().cloned().collect();
-            // The stored session wins; `dual_pane_default` only opens a second
-            // pane when the session was saved without one.
-            self.dual_pane = session.dual_pane || self.config.dual_pane_default;
+    fn session_snapshot(&self) -> SessionLayoutSnapshot {
+        SessionLayoutSnapshot {
+            dual_pane: self.dual_pane,
+            secondary_path: self.secondary.path.clone(),
+            sidebar_visible: self.sidebar_visible,
+            sidebar_width: self.sidebar_width,
+            preview_width: self.preview_width,
+            preview_side: self.preview_side,
+            pane_split_ratio: self.pane_split_ratio,
+            col_date_width: self.col_date_width,
+            col_type_width: self.col_type_width,
+            col_size_width: self.col_size_width,
+            collapsed_groups: self.collapsed_sidebar_groups.iter().cloned().collect(),
+            viewport_size: self.viewport_size,
         }
-        if let Some(path) = session.secondary_path.clone() {
-            self.secondary.path = path.clone();
-            self.secondary.history = NavHistory::with_initial(path.clone());
-            self.secondary.tabs = TabManager::new(path);
-        }
-        if self.dual_pane {
-            let path = self.secondary.path.clone();
-            self.load_secondary_directory(path, false, true, cx);
-        }
-        cx.notify();
     }
 
     /// Persists layout values asynchronously via `ConfigStore::save_session`.
@@ -4454,43 +4911,17 @@ impl OnyxExplorer {
     /// are replaced; tab state written by the other Onyx front ends survives.
     fn persist_session(&self) {
         let store = self.config_store.clone();
-        let runtime = Arc::clone(&self.runtime);
-        let dual_pane = self.dual_pane;
-        let secondary_path = self.secondary.path.clone();
-        let sidebar_visible = self.sidebar_visible;
-        let sidebar_width = self.sidebar_width;
-        let preview_width = self.preview_width;
-        let preview_side = self.preview_side;
-        let pane_split_ratio = self.pane_split_ratio;
-        let col_date_width = self.col_date_width;
-        let col_type_width = self.col_type_width;
-        let col_size_width = self.col_size_width;
-        let collapsed_groups: Vec<String> = self.collapsed_sidebar_groups.iter().cloned().collect();
-        let (viewport_w, viewport_h) = self.viewport_size;
+        let snapshot = self.session_snapshot();
         let gate = Arc::clone(&self.session_write_gate);
-        runtime.spawn_blocking(move || {
-            // Serialize the read-modify-write so overlapping persists cannot
-            // overwrite a newer layout snapshot with a stale one.
-            let _guard = gate.lock();
-            let mut session = store.load_session();
-            session.dual_pane = dual_pane;
-            session.secondary_path = Some(secondary_path);
-            session.sidebar_visible = sidebar_visible;
-            session.sidebar_width = sidebar_width;
-            session.preview_width = preview_width;
-            session.preview_side = preview_side;
-            session.pane_split_ratio = pane_split_ratio;
-            session.col_date_width = col_date_width;
-            session.col_type_width = col_type_width;
-            session.col_size_width = col_size_width;
-            session.collapsed_sidebar_groups = collapsed_groups;
-            if viewport_w > 1.0 && viewport_h > 1.0 {
-                session.window_width = viewport_w.round() as u32;
-                session.window_height = viewport_h.round() as u32;
-            }
-            session.sanitize();
-            let _ = store.save_session(&session);
+        self.runtime.spawn_blocking(move || {
+            save_session_snapshot(&store, &gate, snapshot);
         });
+    }
+
+    /// Synchronously persists layout and window dimensions right before window/app exit.
+    fn persist_session_sync(&self) {
+        let snapshot = self.session_snapshot();
+        save_session_snapshot(&self.config_store, &self.session_write_gate, snapshot);
     }
 
     // ---- Secondary pane loading (Stage 2D) ----
@@ -7480,6 +7911,7 @@ impl OnyxExplorer {
         self.close_command_palette(window, cx);
         match id {
             "settings" => self.open_settings(window, cx),
+            "quit" => self.quit_app(cx),
             "new-tab" => self.new_tab(cx),
             "close-tab" => self.close_tab(None, cx),
             "move-tab-pane" => self.move_tab_to_other_pane(None, cx),
@@ -7544,13 +7976,24 @@ impl OnyxExplorer {
         let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = oneshot::channel();
         runtime.spawn_blocking(move || {
-            let _ = tx.send(onyx_windows::is_default_file_manager());
+            let _ = tx.send((
+                onyx_windows::is_default_file_manager(),
+                onyx_windows::is_launch_at_startup(),
+            ));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(is_default) = rx.await {
+            if let Ok((is_default, launch_at_startup)) = rx.await {
                 let _ = this.update(cx, |explorer, cx| {
+                    let mut changed = false;
                     if explorer.is_default_file_manager != is_default {
                         explorer.is_default_file_manager = is_default;
+                        changed = true;
+                    }
+                    if explorer.launch_at_startup != launch_at_startup {
+                        explorer.launch_at_startup = launch_at_startup;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -7824,6 +8267,63 @@ impl OnyxExplorer {
                     Err(err) => {
                         explorer.status_message =
                             Some(format!("Failed to update default file manager: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_keep_running_in_background(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.config.keep_running_in_background == enable {
+            return;
+        }
+        self.config.keep_running_in_background = enable;
+        if !enable {
+            self.background_tray_active = false;
+        }
+        self.persist_config();
+        if self.is_primary_window {
+            if enable && !self.deferred_started {
+                self.start_deferred_subsystems(cx);
+            }
+            self.sync_tray_icon(cx);
+        }
+        self.status_message = Some(if enable {
+            "Onyx will stay warm in the system tray when closed.".to_string()
+        } else {
+            "Closing the Onyx window will exit the application.".to_string()
+        });
+        cx.notify();
+    }
+
+    pub fn set_launch_at_startup(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = onyx_windows::set_launch_at_startup(enable);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                match result {
+                    Ok(()) => {
+                        explorer.launch_at_startup = enable;
+                        explorer.config.launch_at_startup = enable;
+                        explorer.persist_config();
+                        explorer.status_message = Some(if enable {
+                            "Onyx will launch silently in the tray at Windows sign-in.".to_string()
+                        } else {
+                            "Removed Onyx from Windows startup.".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        explorer.status_message =
+                            Some(format!("Failed to update Windows startup entry: {err}"));
                     }
                 }
                 cx.notify();
@@ -8174,6 +8674,11 @@ impl OnyxExplorer {
             return;
         }
 
+        if mods.control && key == "q" {
+            self.quit_app(cx);
+            cx.stop_propagation();
+            return;
+        }
         if mods.control && key == "k" {
             self.toggle_command_palette(window, cx);
             cx.stop_propagation();
@@ -8856,6 +9361,77 @@ fn log_drag(message: impl AsRef<str>) {
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or(0);
     let _ = writeln!(file, "{stamp} {}", message.as_ref());
+}
+
+struct SessionLayoutSnapshot {
+    dual_pane: bool,
+    secondary_path: PathBuf,
+    sidebar_visible: bool,
+    sidebar_width: f32,
+    preview_width: Option<f32>,
+    preview_side: PreviewSide,
+    pane_split_ratio: f32,
+    col_date_width: f32,
+    col_type_width: f32,
+    col_size_width: f32,
+    collapsed_groups: Vec<String>,
+    viewport_size: (f32, f32),
+}
+
+fn save_session_snapshot(store: &ConfigStore, gate: &Mutex<()>, snapshot: SessionLayoutSnapshot) {
+    // Serialize read-modify-write so overlapping persists cannot overwrite a newer
+    // layout snapshot with a stale one.
+    let _guard = gate.lock();
+    let mut session = store.load_session();
+    session.dual_pane = snapshot.dual_pane;
+    session.secondary_path = Some(snapshot.secondary_path);
+    session.sidebar_visible = snapshot.sidebar_visible;
+    session.sidebar_width = snapshot.sidebar_width;
+    session.preview_width = snapshot.preview_width;
+    session.preview_side = snapshot.preview_side;
+    session.pane_split_ratio = snapshot.pane_split_ratio;
+    session.col_date_width = snapshot.col_date_width;
+    session.col_type_width = snapshot.col_type_width;
+    session.col_size_width = snapshot.col_size_width;
+    session.collapsed_sidebar_groups = snapshot.collapsed_groups;
+    let (viewport_w, viewport_h) = snapshot.viewport_size;
+    if viewport_w > 1.0 && viewport_h > 1.0 {
+        session.window_width = viewport_w.round() as u32;
+        session.window_height = viewport_h.round() as u32;
+    }
+    session.sanitize();
+    let _ = store.save_session(&session);
+}
+
+fn resolve_cached_sidebar_icon<F>(
+    key: String,
+    disk: &mut SidebarIconStore,
+    dirty: &mut bool,
+    extract: F,
+) -> (String, Option<RgbaIcon>)
+where
+    F: FnOnce() -> Option<RgbaIcon>,
+{
+    if let Some(cached) = disk.get(&key) {
+        return (
+            key,
+            Some(RgbaIcon {
+                width: cached.width,
+                height: cached.height,
+                pixels: cached.pixels.clone(),
+            }),
+        );
+    }
+    let icon = extract();
+    if let Some(ref rgba) = icon
+        && disk.put(
+            key.clone(),
+            RgbaImageData::new(rgba.width, rgba.height, rgba.pixels.clone()),
+        )
+    {
+        *dirty = true;
+    }
+    (key, icon)
 }
 
 fn extract_window_hwnd(window: &Window) -> Option<isize> {
@@ -9655,5 +10231,78 @@ mod tests {
         );
         // Non-matching prefix returns None.
         assert_eq!(find_type_ahead_match(&entries, "z", Some(0), false), None);
+    }
+
+    #[test]
+    fn resolve_cached_sidebar_icon_skips_shell_extraction_on_hit() -> OnyxResult<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let cache_path = tmp.path().join("sidebar_icons.bin");
+        let mut store = SidebarIconStore::empty(&cache_path);
+        let mut dirty = false;
+
+        let expected = RgbaIcon {
+            width: 2,
+            height: 2,
+            pixels: vec![0xAA; 16],
+        };
+        let mut extract_calls = 0usize;
+        let (k1, i1) =
+            resolve_cached_sidebar_icon("path:C:\\".to_string(), &mut store, &mut dirty, || {
+                extract_calls += 1;
+                Some(expected.clone())
+            });
+        assert_eq!(k1, "path:C:\\");
+        assert_eq!(i1.as_ref(), Some(&expected));
+        assert_eq!(extract_calls, 1);
+        assert!(dirty);
+
+        store.save()?;
+        let mut reloaded = SidebarIconStore::load(&cache_path);
+        let mut reloaded_dirty = false;
+        let (k2, i2) = resolve_cached_sidebar_icon(
+            "path:C:\\".to_string(),
+            &mut reloaded,
+            &mut reloaded_dirty,
+            || {
+                extract_calls += 1;
+                None
+            },
+        );
+        assert_eq!(k2, "path:C:\\");
+        assert_eq!(i2.as_ref(), Some(&expected));
+        assert_eq!(extract_calls, 1, "cache hit must bypass Shell extraction");
+        assert!(!reloaded_dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_enumeration_populates_entries_and_skips_recycle_bin() -> OnyxResult<()> {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?,
+        );
+        let cfg = AppConfig::default();
+
+        assert!(
+            start_preflight_enumeration(&rt, &OnyxExplorer::recycle_bin_path(), &cfg).is_none()
+        );
+        assert!(
+            start_preflight_enumeration(&rt, Path::new("shell:RecycleBinFolder"), &cfg).is_none()
+        );
+
+        let tmp = tempfile::TempDir::new()?;
+        std::fs::write(tmp.path().join("hello.txt"), b"hi")?;
+        let Some(preflight) = start_preflight_enumeration(&rt, tmp.path(), &cfg) else {
+            panic!("preflight should start for a normal directory");
+        };
+        let Ok(entries_res) = rt.block_on(preflight.rx) else {
+            panic!("preflight channel closed unexpectedly");
+        };
+        let entries = entries_res?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hello.txt");
+        Ok(())
     }
 }

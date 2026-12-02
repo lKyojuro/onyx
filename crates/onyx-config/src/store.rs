@@ -437,11 +437,28 @@ excluded_index_dirs = ['C:\Windows']
         assert_eq!(loaded.normalized_terminal(), "wt");
         assert!(loaded.show_hidden);
         assert!(loaded.calculate_folder_sizes);
+        assert!(!loaded.keep_running_in_background);
+        assert!(!loaded.launch_at_startup);
         assert_eq!(loaded.default_view, ViewMode::Grid);
         assert_eq!(
             loaded.excluded_index_dirs,
             vec![PathBuf::from(r"C:\Windows")]
         );
+    }
+
+    #[test]
+    fn background_and_startup_flags_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(tmp.path().to_path_buf());
+        let cfg = AppConfig {
+            keep_running_in_background: true,
+            launch_at_startup: true,
+            ..AppConfig::default()
+        };
+        store.save_config(&cfg).unwrap();
+        let loaded = store.load_config();
+        assert!(loaded.keep_running_in_background);
+        assert!(loaded.launch_at_startup);
     }
 
     #[test]

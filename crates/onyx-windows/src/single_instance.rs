@@ -35,9 +35,7 @@ use windows::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
 /// Prefix of the per-user pipe name; the sanitized user name is appended.
@@ -48,6 +46,9 @@ const OPEN_PREFIX: &str = "OPEN:";
 
 /// Command that only asks the running instance to come to the foreground.
 const SHOW_COMMAND: &str = "SHOW";
+
+/// Probe command that verifies an instance is alive without raising its window.
+const PING_COMMAND: &str = "PING";
 
 /// Longest request the server reads off a client connection.
 const MAX_REQUEST_BYTES: usize = 4096;
@@ -199,6 +200,31 @@ fn sanitize_user_fragment(user: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// Returns `true` when an existing Onyx instance is listening on the default IPC pipe,
+/// without raising or activating its window (used by `--background` launches).
+#[must_use]
+pub fn is_existing_instance_running() -> bool {
+    is_pipe_running(&default_ipc_pipe_name())
+}
+
+/// Returns `true` when a server is listening on `pipe_name`, without raising any window.
+#[must_use]
+pub fn is_pipe_running(pipe_name: &str) -> bool {
+    let pipe_name_w = to_wide_null(OsStr::new(pipe_name));
+    let Some(pipe) = connect_client(&pipe_name_w) else {
+        return false;
+    };
+    let payload = format!("{PING_COMMAND}\n");
+    // SAFETY: `pipe` is a connected client handle we own and `payload` outlives the call.
+    if unsafe { WriteFile(pipe.0, Some(payload.as_bytes()), None, None) }.is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 4];
+    let mut read = 0u32;
+    // SAFETY: reading the server's four-byte PID acknowledgment into a live stack buffer.
+    unsafe { ReadFile(pipe.0, Some(&mut reply), Some(&raw mut read), None) }.is_ok()
 }
 
 /// Sends `path` (or a plain show request) to an already running Onyx.
@@ -436,19 +462,9 @@ fn write_server_pid(pipe: HANDLE) -> bool {
     written && unsafe { FlushFileBuffers(pipe) }.is_ok()
 }
 
-/// Brings an Onyx window to the foreground, restoring it when minimized.
+/// Brings an Onyx window to the foreground, restoring it when hidden or minimized.
 pub fn focus_window(hwnd: isize) -> OnyxResult<()> {
-    let window = crate::own_window(hwnd)?;
-    // SAFETY: `window` was validated to be a live window of this process above.
-    unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = ShowWindow(window, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(window, SW_SHOW);
-        }
-        let _ = SetForegroundWindow(window);
-    }
-    Ok(())
+    crate::window_state::restore_window(hwnd)
 }
 
 #[cfg(test)]
@@ -584,6 +600,26 @@ mod tests {
         // Dropping the owner frees the name for the next process.
         let reopened = start_single_instance_server_at(&pipe_name, |_| {}).unwrap();
         drop(reopened);
+    }
+
+    #[test]
+    fn ping_probe_detects_running_server_without_emitting_commands() {
+        let pipe_name = unique_pipe_name("ping");
+        assert!(!is_pipe_running(&pipe_name));
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let server = start_single_instance_server_at(&pipe_name, move |command| {
+            sink.lock().unwrap().push(command);
+        })
+        .unwrap();
+
+        assert!(is_pipe_running(&pipe_name));
+        thread::sleep(Duration::from_millis(20));
+        assert!(received.lock().unwrap().is_empty());
+
+        drop(server);
+        assert!(!is_pipe_running(&pipe_name));
     }
 
     #[test]

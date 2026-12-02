@@ -19,7 +19,7 @@ const CONFLICT_SLOTS: usize = 5;
 const PALETTE_SLOTS: usize = 1;
 /// Focus slots reserved for the settings overlay: two header controls plus one
 /// slot per selectable chip and one per excluded folder.
-const SETTINGS_SLOTS: usize = 56;
+const SETTINGS_SLOTS: usize = 64;
 /// Focus slots reserved for the context menu (the menu card itself).
 const MENU_SLOTS: usize = 1;
 /// Focus slots reserved for the archive browser: close, entry list, both actions.

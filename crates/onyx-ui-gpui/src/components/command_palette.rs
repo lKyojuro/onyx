@@ -85,6 +85,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Preferences",
     },
     PaletteCommand {
+        id: "quit",
+        title: "Quit Onyx",
+        shortcut: "Ctrl+Q",
+        category: "Application",
+    },
+    PaletteCommand {
         id: "new-tab",
         title: "New Tab",
         shortcut: "Ctrl+T",
