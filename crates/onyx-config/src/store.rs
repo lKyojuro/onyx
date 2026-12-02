@@ -546,6 +546,16 @@ excluded_index_dirs = ['C:\Windows']
         assert_eq!(loaded.theme, onyx_core::ThemeMode::Umbra);
         assert_eq!(loaded.grid_size, onyx_core::GridSize::Large);
 
+        let custom_cfg = AppConfig {
+            ui_density: crate::model::UiDensity::Compact,
+            custom_theme: Some("nord-night".to_string()),
+            ..cfg
+        };
+        store.save_config(&custom_cfg).unwrap();
+        let custom_loaded = store.load_config();
+        assert_eq!(custom_loaded.ui_density, crate::model::UiDensity::Compact);
+        assert_eq!(custom_loaded.custom_theme.as_deref(), Some("nord-night"));
+
         // Legacy removed theme names in existing config files fall back gracefully to Dark.
         let legacy_path = dir.path().join("config.toml");
         std::fs::write(&legacy_path, "theme = \"Orbit\"\n").unwrap();

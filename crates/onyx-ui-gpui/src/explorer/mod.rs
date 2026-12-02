@@ -20,9 +20,7 @@ use crate::components::selection::{
     marquee_hit_test_details, marquee_hit_test_grid,
 };
 use crate::components::settings_overlay;
-use crate::components::smooth_scroll::{
-    DETAILS_ROW_HEIGHT, SmoothScroll, content_height, keep_visible, wheel_pixels,
-};
+use crate::components::smooth_scroll::{SmoothScroll, content_height, keep_visible, wheel_pixels};
 use crate::components::splitter::{self, ActiveSplitterDrag, SplitterKind};
 use crate::components::{
     context_menu, file_pane, nav_bar, preview_pane, sidebar, status_bar, tab_bar, toolbar,
@@ -36,6 +34,11 @@ use crate::search_index::{
     SearchStreamEvent,
 };
 use crate::theme::OnyxTheme;
+mod batch_rename;
+mod folder_sizes;
+mod keybindings;
+mod tags;
+
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity,
     ExternalPaths, FileDropEvent, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -46,13 +49,17 @@ use gpui_kit::{
     component::input::{InputEvent, InputState},
     div, point, px, size,
 };
+#[cfg(test)]
+use keybindings::find_type_ahead_match;
 use onyx_cache::{
     CachedFolderSize, DirectoryCache, FolderSizeCache, FolderSizeStore, MetadataStore,
     RgbaImageData, SidebarIconStore, dir_mtime_secs,
 };
 use onyx_config::{
-    AppConfig, ColumnConfig, ConfigStore, FileColumn, FolderSizeMode, FolderViewOverride, KeyChord,
-    KeyMatch, PreviewSide, SessionState, is_modifier_key_name, normalize_folder_key,
+    AppConfig, ColumnConfig, ConfigStore, CustomThemeEntry, FileColumn, FolderSizeMode,
+    FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, UiDensity,
+    discover_custom_themes, is_modifier_key_name, normalize_folder_key, themes_dir_for,
+    write_sample_custom_theme,
 };
 use onyx_core::{
     DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId, GridSize,
@@ -95,6 +102,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tags::raw_tag_counts_to_map;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -647,72 +655,6 @@ struct TypeAheadState {
     pane: Option<PaneId>,
 }
 
-/// Extracts a printable type-ahead character from a file-list keystroke, ignoring
-/// modifier shortcuts (`Ctrl`/`Alt`/`Win`) and non-name control keys.
-fn type_ahead_char(ev: &KeyDownEvent) -> Option<char> {
-    let mods = &ev.keystroke.modifiers;
-    if mods.control || mods.alt || mods.platform || mods.function {
-        return None;
-    }
-    if let Some(key_char) = ev.keystroke.key_char.as_deref() {
-        let mut chars = key_char.chars();
-        if let (Some(ch), None) = (chars.next(), chars.next())
-            && (ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        {
-            return Some(ch);
-        }
-    }
-    let mut chars = ev.keystroke.key.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next())
-        && (ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-    {
-        return Some(ch);
-    }
-    None
-}
-
-/// Finds the next entry in `entries` whose name starts with `query` (case-insensitive).
-///
-/// - When `cycle_same_char` is `true` (e.g. pressing `d` repeatedly), advances past
-///   `current` and wraps around so the user cycles through all matching items.
-/// - For a multi-character prefix (e.g. `doc`), keeps `current` if it already matches,
-///   otherwise searches forward from `current` (or index `0`) with wrap-around.
-/// - For a fresh single-character press, jumps to the first match starting from index `0`
-///   unless `current` already starts with that character, in which case it advances to
-///   the next match.
-fn find_type_ahead_match(
-    entries: &[FileEntry],
-    query: &str,
-    current: Option<usize>,
-    cycle_same_char: bool,
-) -> Option<usize> {
-    if entries.is_empty() || query.is_empty() {
-        return None;
-    }
-    let needle = query.to_lowercase();
-    let len = entries.len();
-    let matches_at = |idx: usize| entries[idx].name.to_lowercase().starts_with(&needle);
-
-    let start = if cycle_same_char {
-        current.map_or(0, |idx| (idx + 1) % len)
-    } else if needle.chars().count() == 1 {
-        if let Some(idx) = current
-            && idx < len
-            && matches_at(idx)
-        {
-            (idx + 1) % len
-        } else {
-            0
-        }
-    } else {
-        current.filter(|&idx| idx < len).unwrap_or(0)
-    };
-
-    (0..len)
-        .map(|offset| (start + offset) % len)
-        .find(|&idx| matches_at(idx))
-}
-
 /// Preflight directory listing started on Tokio before GPUI window creation so
 /// Frame 1 renders pre-populated entries without a loading flash.
 pub(crate) struct PreflightEnumeration {
@@ -1040,6 +982,7 @@ pub struct OnyxExplorer {
     layout_touched: bool,
     config_store: ConfigStore,
     pub(crate) config: AppConfig,
+    pub(crate) custom_themes: Vec<CustomThemeEntry>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1077,15 +1020,26 @@ impl OnyxExplorer {
             is_primary_window,
         } = bootstrap;
 
-        let theme = OnyxTheme {
+        let themes_dir = themes_dir_for(config_store.dir());
+        let custom_themes = discover_custom_themes(&themes_dir);
+        let fallback_accent = crate::theme::resolve_theme_accent_rgb(
+            initial_config.theme,
+            initial_config.accent_hex.as_deref(),
+        );
+        let mut theme = OnyxTheme {
             dark_mode: settings_overlay::resolve_dark_mode(initial_config.theme),
             oled_mode: settings_overlay::resolve_oled_mode(initial_config.theme),
             palette: crate::theme::palette_for_mode(initial_config.theme),
-            accent_rgb: crate::theme::resolve_theme_accent_rgb(
-                initial_config.theme,
-                initial_config.accent_hex.as_deref(),
-            ),
+            accent_rgb: fallback_accent,
+            custom_colors: None,
         };
+        if let Some(custom_id) = initial_config.custom_theme.as_deref()
+            && let Some(entry) = custom_themes
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(custom_id))
+        {
+            theme = theme.with_custom_colors(entry.colors, fallback_accent);
+        }
         theme.sync_gpui_theme(Some(window), cx);
 
         // The executable carries the Onyx icon as resource 1 (see `build.rs`); pushing it
@@ -1366,6 +1320,7 @@ impl OnyxExplorer {
             layout_touched: false,
             config_store,
             config: initial_config,
+            custom_themes,
             _subscriptions: vec![addr_sub, search_sub],
         };
 
@@ -2328,32 +2283,6 @@ impl OnyxExplorer {
             .unwrap_or(0)
     }
 
-    #[must_use]
-    pub fn entry_size_info_for(&self, pane: PaneId, entry: &FileEntry) -> (String, f32) {
-        let max_bytes = self.pane_max_entry_bytes(pane);
-        if entry.is_dir() {
-            match self.folder_sizes.get(&entry.path) {
-                Some(cached) => {
-                    let label = if cached.truncated {
-                        format!("{}+", format_bytes(cached.total_bytes))
-                    } else {
-                        format_bytes(cached.total_bytes)
-                    };
-                    (
-                        label,
-                        compute_size_ratio(Some(cached.total_bytes), max_bytes),
-                    )
-                }
-                None => (String::new(), 0.0),
-            }
-        } else {
-            (
-                format_bytes(entry.size),
-                compute_size_ratio(Some(entry.size), max_bytes),
-            )
-        }
-    }
-
     // ---- Dual-pane queries, focus & layout (Stage 2D) ----
 
     #[must_use]
@@ -2503,12 +2432,24 @@ impl OnyxExplorer {
     /// `offset + two rows`), not of the folder. A fast wheel spin would be
     /// clamped away against it, so derive the range from the row count instead
     /// and fall back to the handle before the viewport has been measured.
+    /// Active details-list row height in logical pixels derived from `UiDensity`.
+    #[must_use]
+    pub fn row_height(&self) -> f32 {
+        self.config.ui_density.row_height_px()
+    }
+
+    /// Active details-row icon size in logical pixels derived from `UiDensity`.
+    #[must_use]
+    pub fn row_icon_size(&self) -> f32 {
+        self.config.ui_density.icon_size_px()
+    }
+
     fn list_scroll_max(&self, pane: PaneId) -> f32 {
         let viewport = self.list_viewport_height(pane);
         if viewport <= 0.0 {
             return f32::from(self.pane_list_scroll(pane).max_offset().y).abs();
         }
-        (content_height(self.pane_entries(pane).len(), DETAILS_ROW_HEIGHT) - viewport).max(0.0)
+        (content_height(self.pane_entries(pane).len(), self.row_height()) - viewport).max(0.0)
     }
 
     fn list_viewport_height(&self, pane: PaneId) -> f32 {
@@ -2595,7 +2536,7 @@ impl OnyxExplorer {
             _ => return,
         };
         let offset = self.pane_list_smooth_ref(pane).offset();
-        let target = keep_visible(offset, index, viewport, DETAILS_ROW_HEIGHT, max);
+        let target = keep_visible(offset, index, viewport, self.row_height(), max);
         let smooth = self.pane_list_smooth(pane);
         smooth.set_max(max);
         smooth.scroll_to(target, Instant::now());
@@ -5142,39 +5083,6 @@ impl OnyxExplorer {
         self.restore_pane_selection_paths(PaneId::Secondary, secondary_sel, None);
     }
 
-    fn folder_size_snapshot(&self) -> HashMap<PathBuf, u64> {
-        let mut sizes = HashMap::new();
-        for entry in &self.all_entries {
-            if entry.is_dir()
-                && let Some(cached) = self.folder_sizes.get(&entry.path)
-            {
-                sizes.insert(entry.path.clone(), cached.total_bytes);
-            }
-        }
-        for row in &self.tree_rows {
-            if row.entry.is_dir()
-                && let Some(cached) = self.folder_sizes.get(&row.entry.path)
-            {
-                sizes.insert(row.entry.path.clone(), cached.total_bytes);
-            }
-        }
-        for entry in &self.secondary.all_entries {
-            if entry.is_dir()
-                && let Some(cached) = self.folder_sizes.get(&entry.path)
-            {
-                sizes.insert(entry.path.clone(), cached.total_bytes);
-            }
-        }
-        for row in &self.secondary.tree_rows {
-            if row.entry.is_dir()
-                && let Some(cached) = self.folder_sizes.get(&row.entry.path)
-            {
-                sizes.insert(row.entry.path.clone(), cached.total_bytes);
-            }
-        }
-        sizes
-    }
-
     fn capture_pane_selection_paths(&self, pane: PaneId) -> (Vec<PathBuf>, Option<PathBuf>) {
         let entries = self.pane_entries(pane);
         let selected_paths: Vec<PathBuf> = self
@@ -6346,7 +6254,7 @@ impl OnyxExplorer {
             )
         } else {
             let scroll_offset = self.pane_list_offset(pane);
-            marquee_hit_test_details(rect, bounds, scroll_offset, DETAILS_ROW_HEIGHT, entry_count)
+            marquee_hit_test_details(rect, bounds, scroll_offset, self.row_height(), entry_count)
         };
         self.pane_selection_mut(pane)
             .apply_marquee(hits, &base, additive);
@@ -6478,58 +6386,6 @@ impl OnyxExplorer {
         }
         self.update_preview(cx);
         cx.notify();
-    }
-
-    /// Handles incremental letter/digit type-ahead jump in the active file pane.
-    fn handle_type_ahead(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
-        let pane = self.active_pane;
-        if self.pane_entries(pane).is_empty() {
-            return false;
-        }
-        let now = std::time::Instant::now();
-        let expired = self.type_ahead.pane != Some(pane)
-            || self
-                .type_ahead
-                .last_typed
-                .is_none_or(|ts| now.duration_since(ts) > TYPE_AHEAD_TIMEOUT);
-        if expired {
-            self.type_ahead.buffer.clear();
-        }
-        let ch_lower: String = ch.to_lowercase().collect();
-        let cycle_same_char = !self.type_ahead.buffer.is_empty()
-            && self.type_ahead.buffer.chars().count() == 1
-            && self.type_ahead.buffer == ch_lower;
-        if !cycle_same_char {
-            self.type_ahead.buffer.push_str(&ch_lower);
-        }
-        self.type_ahead.last_typed = Some(now);
-        self.type_ahead.pane = Some(pane);
-
-        let current = self.pane_selected_index(pane);
-        let query = self.type_ahead.buffer.clone();
-        let mut matched =
-            find_type_ahead_match(self.pane_entries(pane), &query, current, cycle_same_char);
-        if matched.is_none() && query.chars().count() > 1 {
-            // Fall back to starting a fresh single-character jump if the longer prefix missed.
-            self.type_ahead.buffer = ch_lower;
-            matched = find_type_ahead_match(
-                self.pane_entries(pane),
-                &self.type_ahead.buffer,
-                current,
-                false,
-            );
-        }
-
-        let Some(idx) = matched else {
-            return false;
-        };
-        self.set_single_selection(pane, idx);
-        if self.pane_view_mode(pane) != ViewMode::Grid {
-            self.reveal_list_row(pane, idx, cx);
-        }
-        self.update_preview(cx);
-        cx.notify();
-        true
     }
 
     // ---- Async Grid Thumbnails (ThumbnailEngine, max 4 workers) ----
@@ -6720,343 +6576,6 @@ impl OnyxExplorer {
     }
 
     // ---- Async Folder Size Calculation (onyx-cache + onyx-fs) ----
-
-    fn queue_folder_sizes(&mut self, cx: &mut Context<Self>) {
-        // The Shell reports the size of a recycled folder itself, and its items have
-        // no live path to walk.
-        if self.is_recycle_bin_mode() {
-            return;
-        }
-        self.queue_folder_sizes_for(PaneId::Primary, cx);
-        if self.dual_pane {
-            self.queue_folder_sizes_for(PaneId::Secondary, cx);
-        }
-    }
-
-    fn queue_folder_sizes_for(&mut self, pane: PaneId, cx: &mut Context<Self>) {
-        self.queue_folder_sizes_for_pane(pane, false, cx);
-    }
-
-    fn queue_folder_sizes_for_pane(
-        &mut self,
-        pane: PaneId,
-        force_scan: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.folder_size_mode == FolderSizeMode::Off && !force_scan {
-            return;
-        }
-
-        let cancel = match pane {
-            PaneId::Primary => {
-                self.folder_size_cancel.cancel();
-                self.folder_size_cancel = self.cancel_token.child_token();
-                self.folder_size_cancel.clone()
-            }
-            PaneId::Secondary => {
-                self.secondary.folder_size_cancel.cancel();
-                self.secondary.folder_size_cancel = self.secondary.cancel_token.child_token();
-                self.secondary.folder_size_cancel.clone()
-            }
-        };
-        let generation = match pane {
-            PaneId::Primary => self.generation,
-            PaneId::Secondary => self.secondary.generation,
-        };
-
-        let mut pending: Vec<(PathBuf, Option<i64>)> = Vec::new();
-        let mut any_cached = false;
-
-        match pane {
-            PaneId::Primary => {
-                let cached_sizes = &self.folder_sizes;
-                for entry in &mut self.all_entries {
-                    if !entry.is_dir() || entry.is_symlink || entry.attributes.reparse_point {
-                        continue;
-                    }
-                    if let Some(cached) = cached_sizes.get(&entry.path) {
-                        if entry.size != cached.total_bytes {
-                            entry.size = cached.total_bytes;
-                            any_cached = true;
-                        }
-                    } else {
-                        pending.push((entry.path.clone(), entry.modified));
-                    }
-                }
-            }
-            PaneId::Secondary => {
-                let cached_sizes = &self.folder_sizes;
-                for entry in &mut self.secondary.all_entries {
-                    if !entry.is_dir() || entry.is_symlink || entry.attributes.reparse_point {
-                        continue;
-                    }
-                    if let Some(cached) = cached_sizes.get(&entry.path) {
-                        if entry.size != cached.total_bytes {
-                            entry.size = cached.total_bytes;
-                            any_cached = true;
-                        }
-                    } else {
-                        pending.push((entry.path.clone(), entry.modified));
-                    }
-                }
-            }
-        }
-
-        if any_cached {
-            self.apply_filter_and_sort();
-            cx.notify();
-        }
-
-        if pending.is_empty() {
-            return;
-        }
-
-        if self.folder_size_mode == FolderSizeMode::OnDemand && !force_scan {
-            let Some(store) = self.folder_size_store.clone() else {
-                return;
-            };
-            let cancel_tok = cancel;
-            let (tx, rx) = tokio::sync::oneshot::channel::<Vec<(PathBuf, CachedFolderSize)>>();
-            self.runtime.spawn(async move {
-                if cancel_tok.is_cancelled() {
-                    let _ = tx.send(Vec::new());
-                    return;
-                }
-                let hits = tokio::task::spawn_blocking(move || {
-                    let mut found = Vec::new();
-                    for (dir_path, entry_modified) in pending {
-                        if cancel_tok.is_cancelled() {
-                            break;
-                        }
-                        let mtime = entry_modified.or_else(|| dir_mtime_secs(&dir_path));
-                        if let Some(cached) =
-                            mtime.and_then(|ts| store.get_if_fresh(&dir_path, ts).ok().flatten())
-                        {
-                            found.push((dir_path, cached));
-                        }
-                    }
-                    found
-                })
-                .await
-                .unwrap_or_default();
-                let _ = tx.send(hits);
-            });
-
-            cx.spawn(async move |this, cx| {
-                let Ok(hits) = rx.await else {
-                    return;
-                };
-                if hits.is_empty() {
-                    return;
-                }
-                let _ = this.update(cx, |explorer, cx| {
-                    let pane_generation = match pane {
-                        PaneId::Primary => explorer.generation,
-                        PaneId::Secondary => explorer.secondary.generation,
-                    };
-                    if pane_generation != generation {
-                        return;
-                    }
-                    let all_entries = match pane {
-                        PaneId::Primary => &mut explorer.all_entries,
-                        PaneId::Secondary => &mut explorer.secondary.all_entries,
-                    };
-                    for (path, cached) in hits {
-                        for entry in all_entries.iter_mut() {
-                            if same_path(&entry.path, &path) {
-                                entry.size = cached.total_bytes;
-                            }
-                        }
-                        explorer.folder_sizes.put(&path, cached);
-                    }
-                    explorer.apply_filter_and_sort();
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-
-        if self.folder_size_mode != FolderSizeMode::Auto && !force_scan {
-            return;
-        }
-
-        match pane {
-            PaneId::Primary => {
-                self.active_folder_size_tasks =
-                    self.active_folder_size_tasks.saturating_add(pending.len());
-            }
-            PaneId::Secondary => {
-                self.secondary.active_folder_size_tasks = self
-                    .secondary
-                    .active_folder_size_tasks
-                    .saturating_add(pending.len());
-            }
-        }
-        self.ensure_led_animation(cx);
-
-        let semaphore = Arc::new(Semaphore::new(MAX_FOLDER_SIZE_CONCURRENCY));
-        let store = self.folder_size_store.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        for (dir_path, entry_modified) in pending {
-            let sem = Arc::clone(&semaphore);
-            let cancel_tok = cancel.clone();
-            let store_opt = store.clone();
-            let (tx, rx) =
-                tokio::sync::oneshot::channel::<Option<(PathBuf, FolderSizeScanOutput)>>();
-
-            runtime.spawn(async move {
-                if cancel_tok.is_cancelled() {
-                    let _ = tx.send(None);
-                    return;
-                }
-
-                let mtime_secs = if let Some(store_ref) = &store_opt {
-                    let path_db = dir_path.clone();
-                    let store_db = Arc::clone(store_ref);
-                    let lookup = tokio::task::spawn_blocking(move || {
-                        let mtime = entry_modified.or_else(|| dir_mtime_secs(&path_db));
-                        let cached =
-                            mtime.and_then(|ts| store_db.get_if_fresh(&path_db, ts).ok().flatten());
-                        (mtime, cached)
-                    })
-                    .await;
-
-                    match lookup {
-                        Ok((_, Some(cached))) => {
-                            let output = FolderSizeScanOutput {
-                                root: FolderSizeResult {
-                                    total_bytes: cached.total_bytes,
-                                    file_count: cached.file_count,
-                                    truncated: cached.truncated,
-                                },
-                                subtrees: Vec::new(),
-                            };
-                            let _ = tx.send(Some((dir_path, output)));
-                            return;
-                        }
-                        Ok((mtime, None)) => mtime,
-                        Err(_) => entry_modified,
-                    }
-                } else {
-                    entry_modified
-                };
-
-                let Ok(permit) = sem.acquire_owned().await else {
-                    let _ = tx.send(None);
-                    return;
-                };
-                if cancel_tok.is_cancelled() {
-                    drop(permit);
-                    let _ = tx.send(None);
-                    return;
-                }
-
-                let result = compute_folder_size_with_subtrees(
-                    dir_path.clone(),
-                    DEFAULT_MAX_FOLDER_SIZE_ENTRIES,
-                    cancel_tok.clone(),
-                )
-                .await;
-                drop(permit);
-
-                match result {
-                    Ok(output) => {
-                        if let Some(store_ref) = store_opt {
-                            let batch: Vec<(PathBuf, CachedFolderSize, i64)> = output
-                                .subtrees
-                                .iter()
-                                .filter_map(|subtree| {
-                                    let mtime = subtree.mtime_secs.or_else(|| {
-                                        same_path(&subtree.path, &dir_path)
-                                            .then_some(mtime_secs)
-                                            .flatten()
-                                    })?;
-                                    Some((
-                                        subtree.path.clone(),
-                                        CachedFolderSize::new(
-                                            subtree.total_bytes,
-                                            subtree.file_count,
-                                            subtree.truncated,
-                                        ),
-                                        mtime,
-                                    ))
-                                })
-                                .collect();
-                            if !batch.is_empty() {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = store_ref.upsert_batch(&batch);
-                                })
-                                .await;
-                            }
-                        }
-                        let _ = tx.send(Some((dir_path, output)));
-                    }
-                    Err(_) => {
-                        let _ = tx.send(None);
-                    }
-                }
-            });
-
-            cx.spawn(async move |this, cx| {
-                let Ok(outcome) = rx.await else {
-                    return;
-                };
-                let _ = this.update(cx, |explorer, cx| {
-                    let pane_generation = match pane {
-                        PaneId::Primary => explorer.generation,
-                        PaneId::Secondary => explorer.secondary.generation,
-                    };
-                    if pane_generation != generation {
-                        return;
-                    }
-                    match pane {
-                        PaneId::Primary => {
-                            explorer.active_folder_size_tasks =
-                                explorer.active_folder_size_tasks.saturating_sub(1);
-                        }
-                        PaneId::Secondary => {
-                            explorer.secondary.active_folder_size_tasks = explorer
-                                .secondary
-                                .active_folder_size_tasks
-                                .saturating_sub(1);
-                        }
-                    }
-                    if let Some((path, output)) = outcome {
-                        for subtree in &output.subtrees {
-                            explorer.folder_sizes.put(
-                                &subtree.path,
-                                CachedFolderSize::new(
-                                    subtree.total_bytes,
-                                    subtree.file_count,
-                                    subtree.truncated,
-                                ),
-                            );
-                        }
-                        let cached = CachedFolderSize::new(
-                            output.root.total_bytes,
-                            output.root.file_count,
-                            output.root.truncated,
-                        );
-                        explorer.folder_sizes.put(&path, cached);
-                        let all_entries = match pane {
-                            PaneId::Primary => &mut explorer.all_entries,
-                            PaneId::Secondary => &mut explorer.secondary.all_entries,
-                        };
-                        for entry in all_entries {
-                            if same_path(&entry.path, &path) {
-                                entry.size = output.root.total_bytes;
-                            }
-                        }
-                        explorer.apply_filter_and_sort();
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
 
     // ---- LED Dot-Matrix Animation (zero idle timer wakeups) ----
 
@@ -9186,6 +8705,15 @@ impl OnyxExplorer {
             "favorite" => self.toggle_favorite(cx),
             "quick-look" => self.toggle_quick_look(window, cx),
             "theme" => self.toggle_theme(window, cx),
+            "cycle-density" => {
+                let next = match self.config.ui_density {
+                    UiDensity::Compact => UiDensity::Cozy,
+                    UiDensity::Cozy => UiDensity::Comfortable,
+                    UiDensity::Comfortable => UiDensity::Compact,
+                };
+                self.set_ui_density(next, cx);
+            }
+            "create-sample-theme" => self.create_sample_theme_and_open(window, cx),
             "view-mode" => self.toggle_view_mode(cx),
             "group-by" => self.cycle_group_by(cx),
             "hidden" => self.set_show_hidden(!self.show_hidden, cx),
@@ -9254,291 +8782,6 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    // ---- Color File Tags (SQLite-persisted via MetadataStore) ----
-
-    #[must_use]
-    pub fn tags_for_entry(&self, path: &Path) -> &[FileTag] {
-        self.entry_tags
-            .get(&tag_key(path))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    #[must_use]
-    pub fn tag_count(&self, tag: FileTag) -> usize {
-        self.tag_counts.get(&tag).copied().unwrap_or(0)
-    }
-
-    #[must_use]
-    pub fn active_tag_filter(&self) -> Option<FileTag> {
-        match self.list_mode {
-            ListMode::Tagged(tag) => Some(tag),
-            _ => None,
-        }
-    }
-
-    pub fn refresh_tags_for_visible_entries(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.metadata_store.clone() else {
-            return;
-        };
-        let mut paths = Vec::with_capacity(self.entries.len() + self.secondary.entries.len());
-        for entry in &self.entries {
-            paths.push(entry.path.clone());
-        }
-        for entry in &self.secondary.entries {
-            paths.push(entry.path.clone());
-        }
-
-        self.tag_load_generation = self.tag_load_generation.next();
-        let generation = self.tag_load_generation;
-        let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn_blocking(move || {
-            let batch = store.tags_for_paths(&paths).unwrap_or_default();
-            let counts = store.tag_counts().unwrap_or_default();
-            let mapped_entries: HashMap<String, Vec<FileTag>> = batch
-                .into_iter()
-                .map(|(p, ids)| (tag_key(&p), tags_from_ids(&ids)))
-                .collect();
-            let _ = tx.send((mapped_entries, raw_tag_counts_to_map(counts)));
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok((mapped_entries, counts)) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |explorer, cx| {
-                if explorer.tag_load_generation != generation {
-                    return;
-                }
-                explorer.entry_tags.extend(mapped_entries);
-                explorer.tag_counts = counts;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn toggle_tag_on_selection(&mut self, tag: FileTag, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = self
-            .selected_entries()
-            .into_iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        if paths.is_empty() {
-            self.status_message = Some("Select a file or folder to tag.".to_string());
-            cx.notify();
-            return;
-        }
-
-        let existing_store = self.metadata_store.clone();
-        let meta_db_path = self
-            .config_store
-            .dir()
-            .join("cache")
-            .join("metadata.sqlite");
-        let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            let mut added = 0usize;
-            let mut removed = 0usize;
-            for path in &paths {
-                match store.toggle_tag(path, tag.id()) {
-                    Ok(true) => added += 1,
-                    Ok(false) => removed += 1,
-                    Err(_) => {}
-                }
-            }
-            let batch = store.tags_for_paths(&paths).unwrap_or_default();
-            let mut updated_entries = HashMap::new();
-            for path in &paths {
-                let ids = batch.get(path).cloned().unwrap_or_default();
-                updated_entries.insert(tag_key(path), tags_from_ids(&ids));
-            }
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, updated_entries, counts, added, removed));
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok((store, updated_entries, counts, added, removed)) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.metadata_store = Some(store);
-                explorer.entry_tags.extend(updated_entries);
-                explorer.tag_counts = counts;
-                explorer.status_message = Some(match (added, removed) {
-                    (a, 0) => format!("Applied {} tag to {a} item(s).", tag.label()),
-                    (0, r) => format!("Removed {} tag from {r} item(s).", tag.label()),
-                    (a, r) => {
-                        format!("{} tag: {a} added, {r} removed.", tag.label())
-                    }
-                });
-                if removed > 0 && explorer.active_tag_filter() == Some(tag) {
-                    explorer.open_tag_view(tag, cx);
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn clear_tags_on_selection(&mut self, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = self
-            .selected_entries()
-            .into_iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-
-        let existing_store = self.metadata_store.clone();
-        let meta_db_path = self
-            .config_store
-            .dir()
-            .join("cache")
-            .join("metadata.sqlite");
-        let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            for path in &paths {
-                let _ = store.clear_tags_for_path(path);
-            }
-            let cleared_keys: Vec<String> = paths.iter().map(|p| tag_key(p)).collect();
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, cleared_keys, counts));
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok((store, cleared_keys, counts)) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.metadata_store = Some(store);
-                for key in cleared_keys {
-                    explorer.entry_tags.remove(&key);
-                }
-                explorer.tag_counts = counts;
-                explorer.status_message = Some("Cleared tags on selection.".to_string());
-                if let Some(active) = explorer.active_tag_filter() {
-                    explorer.open_tag_view(active, cx);
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn open_tag_view(&mut self, tag: FileTag, cx: &mut Context<Self>) {
-        if self.active_tag_filter() == Some(tag) && !self.is_loading {
-            self.list_mode = ListMode::Browse;
-            let current = self.current_path().to_path_buf();
-            self.load_directory(current, false, true, cx);
-            return;
-        }
-
-        self.cancel_token.cancel();
-        self.folder_size_cancel.cancel();
-        self.thumbnail_cancel.cancel();
-        self.cancel_all_tree_loads(PaneId::Primary);
-        let cancel = CancellationToken::new();
-        self.cancel_token = cancel.clone();
-        self.folder_size_cancel = cancel.child_token();
-        self.thumbnail_cancel = cancel.child_token();
-        self.generation = self.generation.next();
-        let generation = self.generation;
-
-        self.search_run.cancel();
-        self.search_hits.clear();
-        self.recycle_items.clear();
-        self.list_mode = ListMode::Tagged(tag);
-        self.clear_pane_selection(PaneId::Primary);
-        self.inline_rename = None;
-        self.error_message = None;
-        self.git_status = None;
-        self.is_loading = true;
-        self.ensure_led_animation(cx);
-        cx.notify();
-
-        let existing_store = self.metadata_store.clone();
-        let meta_db_path = self
-            .config_store
-            .dir()
-            .join("cache")
-            .join("metadata.sqlite");
-        let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            let tagged_paths = store.paths_with_tag(tag.id()).unwrap_or_default();
-            let mut entries = Vec::with_capacity(tagged_paths.len());
-            for path in tagged_paths {
-                if let Some(entry) = file_entry_from_disk_path(&path) {
-                    entries.push(entry);
-                }
-            }
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, entries, counts));
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok((store, mut entries, counts)) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |explorer, cx| {
-                if explorer.generation != generation {
-                    return;
-                }
-                explorer.is_loading = false;
-                explorer.metadata_store = Some(store);
-                explorer.tag_counts = counts;
-                sort_entries(&mut entries, explorer.sort_spec);
-                let total = entries.len();
-                explorer.all_entries = entries;
-                explorer.apply_filter_and_sort();
-                explorer.queue_entry_icons(cx);
-                explorer.queue_thumbnails(cx);
-                explorer.refresh_tags_for_visible_entries(cx);
-                explorer.update_preview(cx);
-                explorer.status_message =
-                    Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
         self.context_menu = None;
@@ -9546,6 +8789,7 @@ impl OnyxExplorer {
         self.batch_rename = None;
         self.quick_look_open = false;
         self.settings_open = true;
+        self.custom_themes = discover_custom_themes(&themes_dir_for(self.config_store.dir()));
         self.ui_anim.trigger_modal_open();
         // Start on the first settings control; the header close affordances are
         // reachable with Shift+Tab.
@@ -9589,240 +8833,6 @@ impl OnyxExplorer {
         }
     }
 
-    pub fn start_hotkey_capture(&mut self, command_id: String, cx: &mut Context<Self>) {
-        self.capturing_hotkey_for = Some(command_id);
-        cx.notify();
-    }
-
-    pub fn reset_single_hotkey(&mut self, command_id: &str, cx: &mut Context<Self>) {
-        self.capturing_hotkey_for = None;
-        self.config.keybindings.clear_override(command_id);
-        self.persist_config();
-        self.status_message = Some(format!("Reset shortcut for {command_id}."));
-        cx.notify();
-    }
-
-    pub fn reset_all_hotkeys(&mut self, cx: &mut Context<Self>) {
-        self.capturing_hotkey_for = None;
-        self.config.keybindings.reset_all();
-        self.persist_config();
-        self.status_message = Some("Restored default keyboard shortcuts.".to_string());
-        cx.notify();
-    }
-
-    fn navigate_known_folder(&mut self, kind: KnownFolderKind, cx: &mut Context<Self>) {
-        let target = self
-            .known_folders
-            .iter()
-            .find(|kf| kf.kind == kind)
-            .map(|kf| kf.path.clone())
-            .or_else(|| match kind {
-                KnownFolderKind::Home => dirs::home_dir(),
-                KnownFolderKind::Downloads => dirs::download_dir(),
-                KnownFolderKind::Desktop => dirs::desktop_dir(),
-                KnownFolderKind::Documents => dirs::document_dir(),
-                KnownFolderKind::Pictures => dirs::picture_dir(),
-                KnownFolderKind::Music => dirs::audio_dir(),
-                KnownFolderKind::Videos => dirs::video_dir(),
-            });
-        if let Some(path) = target {
-            self.navigate_pane(self.active_pane, path, cx);
-        }
-    }
-
-    fn jump_selection_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
-        let pane = self.active_pane;
-        let count = self.pane_entries(pane).len();
-        if count == 0 {
-            return;
-        }
-        let idx = if to_bottom { count - 1 } else { 0 };
-        self.set_single_selection(pane, idx);
-        if self.pane_view_mode(pane) != ViewMode::Grid {
-            self.reveal_list_row(pane, idx, cx);
-        }
-        self.update_preview(cx);
-        cx.notify();
-    }
-
-    pub fn open_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_in_recycle_bin("Renaming recycled items", cx) {
-            return;
-        }
-        if self.active_operation.is_some() {
-            self.status_message = Some("A file operation is already in progress.".to_string());
-            cx.notify();
-            return;
-        }
-        let sources = self.selected_paths();
-        if sources.is_empty() {
-            self.status_message = Some("Select one or more items to batch rename.".to_string());
-            cx.notify();
-            return;
-        }
-
-        self.close_command_palette(window, cx);
-        self.context_menu = None;
-        self.prompt_state = None;
-        self.settings_open = false;
-        self.quick_look_open = false;
-
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Text to find..."));
-        let replace_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Replacement text..."));
-        let prefix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix..."));
-        let suffix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Suffix..."));
-
-        let wire =
-            |entity: &Entity<InputState>, field: usize, cx: &mut Context<Self>| -> Subscription {
-                cx.subscribe_in(
-                    entity,
-                    window,
-                    move |explorer, state, ev: &InputEvent, window, cx| match ev {
-                        InputEvent::Change => {
-                            let value = state.read(cx).value().to_string();
-                            explorer.update_batch_rename_text(field, value, cx);
-                        }
-                        InputEvent::PressEnter { .. } => {
-                            explorer.submit_batch_rename(window, cx);
-                        }
-                        InputEvent::Focus | InputEvent::Blur => {}
-                    },
-                )
-            };
-
-        let subs = vec![
-            wire(&find_input, 0, cx),
-            wire(&replace_input, 1, cx),
-            wire(&prefix_input, 2, cx),
-            wire(&suffix_input, 3, cx),
-        ];
-
-        let rule = BatchRenameRule::default();
-        let preview = preview_batch_rename(&sources, &rule);
-        find_input.update(cx, |input, cx| input.focus(window, cx));
-        self.batch_rename = Some(BatchRenameState {
-            sources,
-            rule,
-            preview,
-            find_input,
-            replace_input,
-            prefix_input,
-            suffix_input,
-            _subs: subs,
-        });
-        self.ui_anim.trigger_modal_open();
-        cx.notify();
-    }
-
-    pub fn close_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.batch_rename.take().is_some() {
-            self.focus_active_pane(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn update_batch_rename_text(&mut self, field: usize, value: String, cx: &mut Context<Self>) {
-        let Some(state) = self.batch_rename.as_mut() else {
-            return;
-        };
-        match field {
-            0 => state.rule.find = value,
-            1 => state.rule.replace = value,
-            2 => state.rule.prefix = value,
-            3 => state.rule.suffix = value,
-            _ => return,
-        }
-        state.preview = preview_batch_rename(&state.sources, &state.rule);
-        cx.notify();
-    }
-
-    pub fn set_batch_rename_case(&mut self, case: CaseTransform, cx: &mut Context<Self>) {
-        if let Some(state) = self.batch_rename.as_mut() {
-            state.rule.case_transform = case;
-            state.preview = preview_batch_rename(&state.sources, &state.rule);
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_batch_rename_numbering(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.batch_rename.as_mut() {
-            state.rule.numbering_start = if state.rule.numbering_start.is_some() {
-                None
-            } else {
-                Some(1)
-            };
-            state.rule.numbering_pad = 2;
-            state.preview = preview_batch_rename(&state.sources, &state.rule);
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_batch_rename_include_ext(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.batch_rename.as_mut() {
-            state.rule.include_extension = !state.rule.include_extension;
-            state.preview = preview_batch_rename(&state.sources, &state.rule);
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_batch_rename_case_sensitive(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.batch_rename.as_mut() {
-            state.rule.case_sensitive = !state.rule.case_sensitive;
-            state.preview = preview_batch_rename(&state.sources, &state.rule);
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_batch_rename_regex(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.batch_rename.as_mut() {
-            state.rule.use_regex = !state.rule.use_regex;
-            state.preview = preview_batch_rename(&state.sources, &state.rule);
-            cx.notify();
-        }
-    }
-
-    pub fn insert_batch_rename_token(
-        &mut self,
-        token: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self.batch_rename.as_mut() else {
-            return;
-        };
-        let mut next = state.rule.suffix.clone();
-        next.push_str(token);
-        state.rule.suffix = next.clone();
-        state.preview = preview_batch_rename(&state.sources, &state.rule);
-        let suffix_input = state.suffix_input.clone();
-        suffix_input.update(cx, |input, cx| {
-            input.set_value(next, window, cx);
-        });
-        cx.notify();
-    }
-
-    pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.batch_rename.as_ref() else {
-            return;
-        };
-        if state.preview.iter().any(|item| item.error.is_some()) {
-            return;
-        }
-        let pairs: Vec<(PathBuf, String)> = state
-            .preview
-            .iter()
-            .filter(|item| item.changed)
-            .map(|item| (item.source.clone(), item.new_name.clone()))
-            .collect();
-        if pairs.is_empty() {
-            return;
-        }
-        self.batch_rename = None;
-        self.focus_active_pane(window, cx);
-        self.start_operation(FileOperation::BatchRename(pairs), cx);
-    }
-
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
             self.close_settings(window, cx);
@@ -9835,6 +8845,8 @@ impl OnyxExplorer {
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.config.theme = mode;
+        self.config.custom_theme = None;
+        self.theme.custom_colors = None;
         self.theme.dark_mode = settings_overlay::resolve_dark_mode(mode);
         self.theme.oled_mode = settings_overlay::resolve_oled_mode(mode);
         self.theme.palette = crate::theme::palette_for_mode(mode);
@@ -9867,6 +8879,69 @@ impl OnyxExplorer {
         }
         self.theme.sync_gpui_theme(Some(window), cx);
         self.persist_config();
+        cx.notify();
+    }
+
+    pub fn set_custom_theme(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_id) = id else {
+            self.set_theme_mode(self.config.theme, window, cx);
+            return;
+        };
+        let themes_dir = themes_dir_for(self.config_store.dir());
+        self.custom_themes = discover_custom_themes(&themes_dir);
+        let Some(entry) = self
+            .custom_themes
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(&target_id))
+            .cloned()
+        else {
+            self.status_message = Some(format!("Theme '{target_id}' not found."));
+            cx.notify();
+            return;
+        };
+        let fallback_accent = crate::theme::resolve_theme_accent_rgb(
+            self.config.theme,
+            self.config.accent_hex.as_deref(),
+        );
+        self.config.custom_theme = Some(entry.id.clone());
+        self.theme = self.theme.with_custom_colors(entry.colors, fallback_accent);
+        self.theme.sync_gpui_theme(Some(window), cx);
+        self.persist_config();
+        self.status_message = Some(format!("Applied theme: {}", entry.name));
+        cx.notify();
+    }
+
+    pub fn create_sample_theme_and_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let themes_dir = themes_dir_for(self.config_store.dir());
+        match write_sample_custom_theme(&themes_dir) {
+            Ok(_) => {
+                self.custom_themes = discover_custom_themes(&themes_dir);
+                self.set_custom_theme(Some("nord-night".to_string()), window, cx);
+                self.navigate_pane(self.active_pane, themes_dir, cx);
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Failed to write sample theme: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_ui_density(&mut self, density: UiDensity, cx: &mut Context<Self>) {
+        if self.config.ui_density == density {
+            return;
+        }
+        self.config.ui_density = density;
+        self.persist_config();
+        let max_p = self.list_scroll_max(PaneId::Primary);
+        self.list_scroll.set_max(max_p);
+        let max_s = self.list_scroll_max(PaneId::Secondary);
+        self.secondary.list_scroll.set_max(max_s);
+        self.status_message = Some(format!("Row density: {}", density.label()));
         cx.notify();
     }
 
@@ -10440,34 +9515,6 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    pub fn set_folder_size_mode(&mut self, mode: FolderSizeMode, cx: &mut Context<Self>) {
-        if self.folder_size_mode == mode {
-            return;
-        }
-        self.folder_size_mode = mode;
-        self.config.set_folder_size_mode(mode);
-        self.persist_config();
-        match mode {
-            FolderSizeMode::Auto | FolderSizeMode::OnDemand => {
-                self.queue_folder_sizes(cx);
-            }
-            FolderSizeMode::Off => {
-                self.folder_size_cancel.cancel();
-                self.secondary.folder_size_cancel.cancel();
-                self.active_folder_size_tasks = 0;
-                self.secondary.active_folder_size_tasks = 0;
-            }
-        }
-        self.status_message = Some(format!("Folder sizes: {}", mode.label()));
-        cx.notify();
-    }
-
-    pub fn calculate_folder_sizes_now(&mut self, cx: &mut Context<Self>) {
-        self.queue_folder_sizes_for_pane(self.active_pane, true, cx);
-        self.status_message = Some("Calculating folder sizes...".to_string());
-        cx.notify();
-    }
-
     pub fn toggle_flatten_mode(&mut self, cx: &mut Context<Self>) {
         if self.list_mode != ListMode::Browse || self.is_recycle_bin_mode() {
             self.list_mode = ListMode::Browse;
@@ -10556,35 +9603,6 @@ impl OnyxExplorer {
         None
     }
 
-    pub fn trim_idle_memory(&mut self, aggressive: bool, cx: &mut Context<Self>) {
-        if aggressive {
-            self.thumbnails.clear();
-            self.directories.trim_to(4);
-            if self.entry_tags.len() > 256 {
-                self.entry_tags.clear();
-                self.refresh_tags_for_visible_entries(cx);
-            }
-        }
-        let size_store = self.folder_size_store.clone();
-        let metadata_store = self.metadata_store.clone();
-        let search_index = self.search_index.clone();
-        self.runtime.spawn_blocking(move || {
-            if let Some(store) = size_store {
-                store.shrink_memory();
-            }
-            if let Some(store) = metadata_store {
-                store.shrink_memory();
-            }
-            if let Some(index) = search_index
-                && let Ok(guard) = index.lock()
-            {
-                guard.shrink_memory();
-            }
-            let _ = trim_process_working_set();
-        });
-        cx.notify();
-    }
-
     pub fn set_default_terminal(&mut self, value: &str, cx: &mut Context<Self>) {
         self.config.set_default_terminal(value);
         self.persist_config();
@@ -10645,695 +9663,6 @@ impl OnyxExplorer {
             let secondary = self.secondary.path.clone();
             self.directories.invalidate(&secondary);
             self.load_secondary_directory(secondary, false, false, cx);
-        }
-    }
-
-    // ---- Global Keyboard Shortcuts ----
-
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = ev.keystroke.key.as_str();
-        let mods = &ev.keystroke.modifiers;
-
-        // Modal surfaces own the keyboard: Tab walks their stops in reading order
-        // and wraps there, so it can never reach the panes behind the surface.
-        if let Some(surface) = self.active_modal_surface()
-            && key == "tab"
-        {
-            match surface {
-                ModalSurface::Palette if a11y::modal_slot_is_focused(self, surface, 0, window) => {
-                    if let Some(palette_input) = self.palette_input.clone() {
-                        palette_input.update(cx, |input, cx| input.focus(window, cx));
-                    }
-                }
-                ModalSurface::Prompt => self.step_prompt_focus(!mods.shift, window, cx),
-                ModalSurface::NetworkConnect => {
-                    if let Some(dialog) = &self.network_connect_dialog {
-                        let forward = !mods.shift;
-                        let on_unc = dialog
-                            .unc_input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                        let on_user = dialog
-                            .username_input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                        let on_pass = dialog
-                            .password_input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                        let unc = dialog.unc_input.clone();
-                        let user = dialog.username_input.clone();
-                        let pass = dialog.password_input.clone();
-                        let slot = a11y::modal_focused_slot(self, surface, window);
-                        if forward {
-                            if on_unc {
-                                user.update(cx, |i, cx| i.focus(window, cx));
-                            } else if on_user {
-                                pass.update(cx, |i, cx| i.focus(window, cx));
-                            } else if on_pass {
-                                a11y::focus_modal_slot(self, surface, 0, window, cx);
-                            } else if slot.is_some_and(|s| s >= 3) {
-                                unc.update(cx, |i, cx| i.focus(window, cx));
-                            } else {
-                                a11y::step_modal_focus(self, surface, true, window, cx);
-                            }
-                        } else if on_unc {
-                            a11y::focus_modal_slot(self, surface, 3, window, cx);
-                        } else if on_user {
-                            unc.update(cx, |i, cx| i.focus(window, cx));
-                        } else if on_pass {
-                            user.update(cx, |i, cx| i.focus(window, cx));
-                        } else if slot == Some(0) {
-                            pass.update(cx, |i, cx| i.focus(window, cx));
-                        } else {
-                            a11y::step_modal_focus(self, surface, false, window, cx);
-                        }
-                    }
-                }
-                _ => a11y::step_modal_focus(self, surface, !mods.shift, window, cx),
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        if let Some(menu) = &mut self.context_menu {
-            match key {
-                "escape" => {
-                    self.close_context_menu(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "down" => {
-                    menu.move_focus(1);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    menu.move_focus(-1);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter" | "space" => {
-                    if let Some(action) = menu.focused_action() {
-                        self.execute_context_menu_action(action, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if self.conflict_dialog.is_some() {
-            match key {
-                "escape" => {
-                    self.cancel_conflict_dialog(window, cx);
-                    cx.stop_propagation();
-                }
-                "enter" | "space" => {
-                    self.activate_conflict_focused_slot(window, cx);
-                    cx.stop_propagation();
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        if self.prompt_state.is_some() {
-            if key == "escape" {
-                self.cancel_prompt(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.network_connect_dialog.is_some() {
-            match key {
-                "escape" => {
-                    self.close_network_connect_dialog(window, cx);
-                    cx.stop_propagation();
-                }
-                "enter" | "space" => {
-                    if let Some(slot) =
-                        a11y::modal_focused_slot(self, ModalSurface::NetworkConnect, window)
-                    {
-                        match slot {
-                            0 => self.cycle_network_dialog_drive_letter(cx),
-                            1 => self.toggle_network_dialog_persistent(cx),
-                            2 => self.close_network_connect_dialog(window, cx),
-                            3 => self.submit_network_connect_dialog(window, cx),
-                            _ => {}
-                        }
-                        cx.stop_propagation();
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        // The command palette stays modal: it owns the keyboard while open and
-        // routes Escape/arrows/Enter itself.
-        if self.command_palette.is_some() {
-            // Enter runs the highlighted command while the result list itself
-            // owns the keyboard; the query field handles Enter through its own
-            // submit listener.
-            let list_focused = a11y::modal_slot_is_focused(self, ModalSurface::Palette, 0, window);
-            match key {
-                "escape" => {
-                    self.close_command_palette(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    self.palette_move_focus(-1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "down" => {
-                    self.palette_move_focus(1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter" if list_focused => {
-                    // Both modes: commands run, file hits open. Going through
-                    // `palette_selected_id` alone dropped Enter in search mode.
-                    self.activate_palette_selection(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-            if mods.control && key == "k" {
-                self.close_command_palette(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.archive.is_some() {
-            if key == "escape" {
-                self.close_archive(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.drag.is_some() && key == "escape" {
-            self.cancel_drag(cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if self.marquee.is_some() && key == "escape" {
-            self.end_marquee(cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if self.inline_rename.is_some() {
-            if key == "escape" {
-                self.cancel_inline_rename(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.settings_open {
-            if let Some(cmd_id) = self.capturing_hotkey_for.clone() {
-                if key == "escape" {
-                    self.capturing_hotkey_for = None;
-                    self.status_message = Some("Shortcut capture cancelled.".to_string());
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if !is_modifier_key_name(key) {
-                    let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
-                    let spec = chord.to_spec();
-                    if self.config.keybindings.set_override(cmd_id, &spec) {
-                        self.persist_config();
-                        self.status_message =
-                            Some(format!("Shortcut set to {}", chord.display_label()));
-                    }
-                    self.capturing_hotkey_for = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                return;
-            }
-            if key == "escape" || (mods.control && key == ",") {
-                self.close_settings(window, cx);
-                cx.stop_propagation();
-            } else if mods.control && key == "k" {
-                self.close_settings(window, cx);
-                self.open_command_palette(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.batch_rename.is_some() {
-            if key == "escape" {
-                self.close_batch_rename(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if mods.control && key == "q" {
-            self.quit_app(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && key == "k" {
-            self.toggle_command_palette(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && key == "," {
-            self.toggle_settings(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        // A live splitter drag swallows Escape so the resized boundary snaps back.
-        // Any other key reports the drag as finished first, so a release outside the
-        // window can never leave the splitter stuck and keyboard input dead.
-        if self.tab_drag.is_some() {
-            if key == "escape" {
-                self.cancel_tab_drag(cx);
-                cx.stop_propagation();
-                return;
-            }
-            self.end_tab_drag(cx);
-        }
-
-        if self.splitter_drag.is_some() {
-            if key == "escape" {
-                self.cancel_splitter_drag(cx);
-                cx.stop_propagation();
-                return;
-            }
-            self.end_splitter_drag(cx);
-        }
-
-        if self.column_resize.is_some() {
-            if key == "escape" {
-                self.cancel_column_resize(cx);
-                cx.stop_propagation();
-                return;
-            }
-            self.end_column_resize(cx);
-        }
-
-        if self.column_reorder.is_some() {
-            if key == "escape" {
-                self.cancel_column_reorder(cx);
-                cx.stop_propagation();
-                return;
-            }
-            self.end_column_reorder(cx);
-        }
-
-        if let Some((_, ts)) = self.pending_key_chord
-            && ts.elapsed() > Duration::from_millis(1500)
-        {
-            self.pending_key_chord = None;
-        }
-
-        let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
-        if !is_modifier_key_name(key) && (chord.ctrl || chord.alt || chord.is_function_key()) {
-            let pending_first = self.pending_key_chord.as_ref().map(|(c, _)| c).cloned();
-            let resolved = match self
-                .config
-                .keybindings
-                .resolve(pending_first.as_ref(), &chord)
-            {
-                KeyMatch::NoMatch if pending_first.is_some() => {
-                    self.pending_key_chord = None;
-                    self.config.keybindings.resolve(None, &chord)
-                }
-                other => other,
-            };
-            match resolved {
-                KeyMatch::Matched(cmd_id) => {
-                    self.pending_key_chord = None;
-                    self.run_palette_command(&cmd_id, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                KeyMatch::PrefixPending => {
-                    let label = chord.display_label();
-                    self.pending_key_chord = Some((chord, Instant::now()));
-                    self.status_message = Some(format!("Chord: {label} …"));
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                KeyMatch::NoMatch => {}
-            }
-        }
-
-        if mods.control && key == "l" {
-            self.begin_address_edit(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && key == "f" && !mods.shift {
-            self.search_input
-                .update(cx, |input, cx| input.focus(window, cx));
-            cx.stop_propagation();
-            return;
-        }
-        if mods.alt && key == "enter" {
-            self.show_properties(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.alt && key == "left" {
-            self.go_back(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.alt && key == "right" {
-            self.go_forward(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.alt && key == "up" {
-            self.go_up(cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        // Ignore file-pane navigation & file-operation keys while a text input is focused
-        let search_focused = self
-            .search_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        if self.address_editing || search_focused {
-            return;
-        }
-
-        // In Recycle Bin mode, navigation keys move selection, Enter restores the
-        // selected item, and Shift+Delete opens the Empty Recycle Bin confirmation modal.
-        if self.is_recycle_bin_mode() {
-            match key {
-                "up" | "left" => self.move_selection(-1, cx),
-                "down" | "right" => self.move_selection(1, cx),
-                "backspace" => self.go_up(cx),
-                "enter" => {
-                    if let Some(idx) = self.pane_selected_index(self.active_pane) {
-                        self.activate_entry(idx, window, cx);
-                    }
-                }
-                "delete" if mods.shift => {
-                    self.prompt_empty_recycle_bin(window, cx);
-                }
-                _ => {
-                    if let Some(ch) = type_ahead_char(ev)
-                        && self.handle_type_ahead(ch, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }
-            }
-            return;
-        }
-
-        // Quick Look modal captures Space, Escape, Enter, and Arrow keys
-        if self.quick_look_open {
-            match key {
-                "escape" | "space" | " " => {
-                    self.close_quick_look(window, cx);
-                    cx.stop_propagation();
-                }
-                "left" | "up" => {
-                    self.move_selection(-1, cx);
-                    cx.stop_propagation();
-                }
-                "right" | "down" => {
-                    self.move_selection(1, cx);
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    self.open_selected_from_quick_look(window, cx);
-                    cx.stop_propagation();
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        if !(is_modifier_key_name(key) || chord.ctrl || chord.alt || chord.is_function_key()) {
-            let pending_first = self.pending_key_chord.as_ref().map(|(c, _)| c).cloned();
-            match self
-                .config
-                .keybindings
-                .resolve(pending_first.as_ref(), &chord)
-            {
-                KeyMatch::Matched(cmd_id) => {
-                    self.pending_key_chord = None;
-                    self.run_palette_command(&cmd_id, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                KeyMatch::PrefixPending => {
-                    let label = chord.display_label();
-                    self.pending_key_chord = Some((chord, Instant::now()));
-                    self.status_message = Some(format!("Chord: {label} …"));
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                KeyMatch::NoMatch => {
-                    if self.pending_key_chord.take().is_some()
-                        && let KeyMatch::Matched(cmd_id) =
-                            self.config.keybindings.resolve(None, &chord)
-                    {
-                        self.run_palette_command(&cmd_id, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
-        }
-
-        if !mods.control && !mods.alt && (key == "space" || key == " ") {
-            self.toggle_quick_look(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if key == "f2" {
-            self.prompt_rename(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.shift && key == "delete" {
-            self.prompt_permanent_delete(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if !mods.shift && !mods.control && !mods.alt && key == "delete" {
-            self.recycle_selection(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && !mods.alt && key == "a" {
-            self.select_all_in_active_pane(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && !mods.alt && key == "c" {
-            self.copy_selection(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && !mods.alt && key == "x" {
-            self.cut_selection(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && !mods.alt && key == "v" {
-            self.paste(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && !mods.shift && !mods.alt && key == "z" {
-            self.undo(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && mods.shift && key == "s" {
-            self.swap_panes(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && mods.shift && key == "m" {
-            self.move_tab_to_other_pane(None, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.control && mods.shift && key == "n" {
-            self.prompt_new_folder(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        let active_pane = self.active_pane;
-        if self.pane_view_mode(active_pane) == ViewMode::Grid {
-            if mods.control && !mods.alt {
-                match key {
-                    "=" | "+" | "plus" => {
-                        self.step_grid_size(1, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "-" | "minus" => {
-                        self.step_grid_size(-1, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "0" => {
-                        self.set_grid_size(GridSize::Medium, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            let viewport_w: f32 = window.viewport_size().width.into();
-            let layout = splitter::compute_workspace_layout(
-                viewport_w,
-                self.sidebar_visible,
-                self.sidebar_width,
-                self.dual_pane,
-                self.pane_split_ratio,
-                self.preview_visible,
-                self.preview_width,
-            );
-            let pane_w = match active_pane {
-                PaneId::Primary => layout.primary_w,
-                PaneId::Secondary => layout.secondary_w,
-            };
-            let cols = file_pane::compute_grid_columns_for(
-                pane_w.max(240.0),
-                self.pane_grid_size(active_pane),
-            ) as isize;
-            match key {
-                "left" => self.move_selection(-1, cx),
-                "right" => self.move_selection(1, cx),
-                "up" => self.move_selection(-cols, cx),
-                "down" => self.move_selection(cols, cx),
-                "enter" => {
-                    if let Some(idx) = self.pane_selected_index(active_pane) {
-                        self.activate_entry(idx, window, cx);
-                    }
-                }
-                "backspace" => self.go_up(cx),
-                _ => {
-                    if let Some(ch) = type_ahead_char(ev)
-                        && self.handle_type_ahead(ch, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }
-            }
-        } else if self.pane_tree_mode_active(active_pane)
-            && !mods.control
-            && !mods.alt
-            && !mods.shift
-        {
-            match key {
-                "up" => self.move_selection(-1, cx),
-                "down" => self.move_selection(1, cx),
-                "right" => {
-                    if let Some(idx) = self.pane_selected_index(active_pane)
-                        && let Some(row) = self.pane_tree_rows(active_pane).get(idx).cloned()
-                        && row.is_dir
-                    {
-                        if !row.is_expanded {
-                            self.toggle_tree_folder(
-                                active_pane,
-                                row.entry.path,
-                                row.depth,
-                                false,
-                                window,
-                                cx,
-                            );
-                        } else if self
-                            .pane_tree_rows(active_pane)
-                            .get(idx + 1)
-                            .is_some_and(|next| next.depth > row.depth)
-                        {
-                            self.move_selection(1, cx);
-                        }
-                    }
-                }
-                "left" => {
-                    if let Some(idx) = self.pane_selected_index(active_pane) {
-                        let rows = self.pane_tree_rows(active_pane);
-                        if let Some(row) = rows.get(idx).cloned() {
-                            if row.is_dir && row.is_expanded {
-                                self.toggle_tree_folder(
-                                    active_pane,
-                                    row.entry.path,
-                                    row.depth,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            } else if let Some(parent_idx) = parent_row_index(rows, idx) {
-                                self.set_single_selection(active_pane, parent_idx);
-                                self.reveal_list_row(active_pane, parent_idx, cx);
-                                self.update_preview(cx);
-                                cx.notify();
-                            }
-                        }
-                    }
-                }
-                "enter" => {
-                    if let Some(idx) = self.pane_selected_index(active_pane) {
-                        self.activate_entry(idx, window, cx);
-                    }
-                }
-                "backspace" => self.go_up(cx),
-                _ => {
-                    if let Some(ch) = type_ahead_char(ev)
-                        && self.handle_type_ahead(ch, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }
-            }
-        } else {
-            match key {
-                // In flat/grouped/search Details mode, left/right step selection while
-                // history stays on Alt+Left/Right.
-                "up" | "left" => self.move_selection(-1, cx),
-                "down" | "right" => self.move_selection(1, cx),
-                "enter" => {
-                    if let Some(idx) = self.pane_selected_index(active_pane) {
-                        self.activate_entry(idx, window, cx);
-                    }
-                }
-                "backspace" => self.go_up(cx),
-                _ => {
-                    if let Some(ch) = type_ahead_char(ev)
-                        && self.handle_type_ahead(ch, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }
-            }
         }
     }
 }
@@ -12376,103 +10705,6 @@ fn reorder_columns_to_target(
     columns.columns.insert(to_idx, item);
     columns.sanitize();
     true
-}
-
-fn tag_key(path: &Path) -> String {
-    let display = normalize_display_path(path);
-    #[cfg(windows)]
-    {
-        display.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        display
-    }
-}
-
-fn tags_from_ids(ids: &[String]) -> Vec<FileTag> {
-    ids.iter().filter_map(|id| FileTag::from_id(id)).collect()
-}
-
-fn raw_tag_counts_to_map(raw: HashMap<String, usize>) -> HashMap<FileTag, usize> {
-    let mut map = HashMap::new();
-    for (id, count) in raw {
-        if let Some(tag) = FileTag::from_id(&id) {
-            *map.entry(tag).or_insert(0) += count;
-        }
-    }
-    map
-}
-
-fn file_entry_from_disk_path(path: &Path) -> Option<FileEntry> {
-    let ext_path = onyx_core::to_extended_length_path(path);
-    let meta = std::fs::symlink_metadata(ext_path).ok()?;
-    let file_type = meta.file_type();
-    let is_symlink = file_type.is_symlink();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| normalize_display_path(path));
-    let kind = if file_type.is_dir() {
-        FileKind::Directory
-    } else if file_type.is_file() {
-        FileKind::File
-    } else {
-        FileKind::Other
-    };
-    let extension = if kind == FileKind::Directory {
-        None
-    } else {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty())
-            .map(str::to_owned)
-    };
-    let size = if kind == FileKind::Directory {
-        0
-    } else {
-        meta.len()
-    };
-    let to_secs = |res: std::io::Result<std::time::SystemTime>| -> Option<i64> {
-        res.ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-    };
-    let modified = to_secs(meta.modified());
-    let created = to_secs(meta.created());
-    let type_label = onyx_core::infer_type_label(kind, extension.as_deref());
-
-    #[cfg(windows)]
-    let attributes = {
-        use std::os::windows::fs::MetadataExt;
-        let raw = meta.file_attributes();
-        FileAttributes {
-            hidden: (raw & 0x02) != 0,
-            system: (raw & 0x04) != 0,
-            readonly: (raw & 0x01) != 0,
-            archive: (raw & 0x20) != 0,
-            compressed: (raw & 0x0800) != 0,
-            encrypted: (raw & 0x4000) != 0,
-            reparse_point: (raw & 0x0400) != 0,
-        }
-    };
-    #[cfg(not(windows))]
-    let attributes = FileAttributes::default();
-
-    Some(FileEntry {
-        path: path.to_path_buf(),
-        name,
-        extension,
-        kind,
-        size,
-        modified,
-        created,
-        attributes,
-        is_symlink,
-        symlink_target: None,
-        type_label,
-    })
 }
 
 #[cfg(test)]

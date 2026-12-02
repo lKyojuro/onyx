@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::ScrollDelta;
 
-/// Height of one details-list row in pixels.
+/// Height of one details-list row in pixels (Cozy default, used by unit tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DETAILS_ROW_HEIGHT: f32 = 33.0;
 
 /// Viewport height assumed on the very first paint, before the tracked handle

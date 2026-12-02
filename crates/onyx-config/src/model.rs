@@ -42,6 +42,51 @@ impl FolderSizeMode {
     }
 }
 
+/// Vertical spacing density for the file details list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Cozy,
+    Comfortable,
+}
+
+impl UiDensity {
+    /// Ordered variants shown in Settings.
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Cozy, Self::Comfortable];
+
+    /// Row height in logical pixels for details lists and scroll math.
+    #[must_use]
+    pub const fn row_height_px(self) -> f32 {
+        match self {
+            Self::Compact => 26.0,
+            Self::Cozy => 33.0,
+            Self::Comfortable => 40.0,
+        }
+    }
+
+    /// Leading file/folder icon size in logical pixels for details rows.
+    #[must_use]
+    pub const fn icon_size_px(self) -> f32 {
+        match self {
+            Self::Compact => 18.0,
+            Self::Cozy => 22.0,
+            Self::Comfortable => 24.0,
+        }
+    }
+
+    /// Human-readable label shown in Settings and notifications.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Cozy => "Cozy",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+}
+
 /// Persistent user configuration for Onyx.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +119,12 @@ pub struct AppConfig {
     /// Customizable keyboard shortcuts and multi-key chord overrides.
     #[serde(default)]
     pub keybindings: KeyBindingsConfig,
+    /// Vertical density preset for the file list (`Compact`, `Cozy`, `Comfortable`).
+    #[serde(default)]
+    pub ui_density: UiDensity,
+    /// Active custom `.toml` theme identifier (file stem under `<config_dir>/themes/`).
+    #[serde(default)]
+    pub custom_theme: Option<String>,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -105,6 +156,8 @@ impl Default for AppConfig {
             keep_running_in_background: false,
             launch_at_startup: false,
             keybindings: KeyBindingsConfig::default(),
+            ui_density: UiDensity::default(),
+            custom_theme: None,
             recent_locations: Vec::new(),
         }
     }

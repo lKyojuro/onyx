@@ -17,7 +17,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
     linear_gradient, px, rgb,
 };
-use onyx_config::FolderSizeMode;
+use onyx_config::{FolderSizeMode, UiDensity};
 use onyx_core::{GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
@@ -406,6 +406,75 @@ pub fn render_settings_overlay(
         })
         .collect();
 
+    let density_controls: Vec<AnyElement> = UiDensity::ALL
+        .into_iter()
+        .map(|density| {
+            let handle = ring.slot();
+            let is_active = config.ui_density == density;
+            fluent_chip(
+                format!("settings-density-{}", density.label()).into(),
+                density.label(),
+                is_active,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_ui_density(density, cx);
+                }))),
+            )
+            .role(Role::RadioButton)
+            .aria_label(format!("Row density: {}", density.label()))
+            .aria_selected(is_active)
+            .track_focus(&handle)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+            .into_any_element()
+        })
+        .collect();
+
+    let active_custom = config.custom_theme.as_deref();
+    let mut custom_theme_controls: Vec<AnyElement> = vec![
+        fluent_chip(
+            "settings-custom-theme-builtin".into(),
+            "Built-in",
+            active_custom.is_none(),
+            true,
+            theme,
+            Some(Box::new(cx.listener(|explorer, _, window, cx| {
+                explorer.set_custom_theme(None, window, cx);
+            }))),
+        )
+        .into_any_element(),
+    ];
+    for entry in &view.custom_themes {
+        let id = entry.id.clone();
+        let is_active = active_custom.is_some_and(|cur| cur.eq_ignore_ascii_case(&id));
+        custom_theme_controls.push(
+            fluent_chip(
+                format!("settings-custom-theme-{id}").into(),
+                &entry.name,
+                is_active,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, window, cx| {
+                    explorer.set_custom_theme(Some(id.clone()), window, cx);
+                }))),
+            )
+            .into_any_element(),
+        );
+    }
+    custom_theme_controls.push(
+        fluent_chip(
+            "settings-custom-theme-sample".into(),
+            "Sample .toml",
+            false,
+            true,
+            theme,
+            Some(Box::new(cx.listener(|explorer, _, window, cx| {
+                explorer.create_sample_theme_and_open(window, cx);
+            }))),
+        )
+        .into_any_element(),
+    );
+
     let view_controls: Vec<AnyElement> = [ViewMode::Details, ViewMode::Grid]
         .into_iter()
         .map(|mode| {
@@ -667,6 +736,12 @@ pub fn render_settings_overlay(
             accent_controls,
         ))
         .child(settings_row(
+            "Custom theme (.toml)",
+            "Load user color palettes from <config_dir>/themes/*.toml.",
+            theme,
+            custom_theme_controls,
+        ))
+        .child(settings_row(
             "Default view",
             "Layout used when a folder opens.",
             theme,
@@ -677,6 +752,12 @@ pub fn render_settings_overlay(
             "Adjust folder and thumbnail size in Grid view (or Ctrl + Wheel).",
             theme,
             grid_size_controls,
+        ))
+        .child(settings_row(
+            "Row density",
+            "Control vertical row height and spacing in Details view.",
+            theme,
+            density_controls,
         ))
         .child(section("BROWSING", theme))
         .child(settings_row(

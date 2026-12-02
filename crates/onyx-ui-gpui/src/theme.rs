@@ -8,6 +8,7 @@ use gpui_kit::{
     App, Background, Hsla, Pixels, Window, component::Theme, component::ThemeMode,
     linear_color_stop, linear_gradient, px, rgb, rgba, solid_background,
 };
+use onyx_config::ResolvedCustomColors;
 use onyx_core::ThemeMode as OnyxThemeMode;
 
 /// Default Windows 11 Dark Fluent accent (`#60cdff`).
@@ -228,6 +229,7 @@ pub struct OnyxTheme {
     pub oled_mode: bool,
     pub palette: ThemePalette,
     pub accent_rgb: u32,
+    pub custom_colors: Option<ResolvedCustomColors>,
 }
 
 impl Default for OnyxTheme {
@@ -237,6 +239,7 @@ impl Default for OnyxTheme {
             oled_mode: false,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            custom_colors: None,
         }
     }
 }
@@ -251,6 +254,7 @@ impl OnyxTheme {
             oled_mode: false,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            custom_colors: None,
         }
     }
 
@@ -263,6 +267,7 @@ impl OnyxTheme {
             oled_mode: true,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            custom_colors: None,
         }
     }
 
@@ -276,10 +281,26 @@ impl OnyxTheme {
                 oled_mode: false,
                 palette,
                 accent_rgb: spec.default_accent,
+                custom_colors: None,
             }
         } else {
             Self::new(true)
         }
+    }
+
+    /// Applies optional custom `.toml` color overrides on top of this theme.
+    #[must_use]
+    pub fn with_custom_colors(
+        mut self,
+        colors: ResolvedCustomColors,
+        fallback_accent_rgb: u32,
+    ) -> Self {
+        self.dark_mode = colors.is_dark;
+        self.oled_mode = false;
+        self.palette = ThemePalette::Standard;
+        self.accent_rgb = colors.accent.unwrap_or(fallback_accent_rgb);
+        self.custom_colors = Some(colors);
+        self
     }
 
     /// Returns `true` when an atmospheric Celestial gradient theme is active.
@@ -302,6 +323,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_base(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_base) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_base).into();
         }
@@ -316,6 +340,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_chrome(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_chrome) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_chrome).into();
         }
@@ -330,6 +357,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_sidebar(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_sidebar) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_sidebar).into();
         }
@@ -344,6 +374,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_surface(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_surface) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_surface).into();
         }
@@ -358,6 +391,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_surface_alt(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_surface_alt) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_surface_alt).into();
         }
@@ -372,6 +408,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_elevated(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_elevated) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_elevated).into();
         }
@@ -386,6 +425,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn bg_hover(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.bg_hover) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.bg_hover).into();
         }
@@ -485,6 +527,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn border_subtle(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.border_subtle) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.border_subtle).into();
         }
@@ -533,6 +578,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn text_primary(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.text_primary) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.text_primary).into();
         }
@@ -545,6 +593,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn text_secondary(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.text_secondary) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.text_secondary).into();
         }
@@ -557,6 +608,9 @@ impl OnyxTheme {
 
     #[must_use]
     pub fn text_muted(self) -> Hsla {
+        if let Some(c) = self.custom_colors.and_then(|cc| cc.text_muted) {
+            return rgb(c).into();
+        }
         if let Some(spec) = celestial_spec(self.palette) {
             return rgb(spec.text_muted).into();
         }
@@ -1013,5 +1067,20 @@ mod tests {
         };
         assert_ne!(umbra.grad_tab_strip.0, umbra.grad_tab_strip.1);
         assert_ne!(umbra.grad_sidebar.0, umbra.grad_sidebar.1);
+    }
+
+    #[test]
+    fn custom_colors_override_base_surfaces_and_accent() {
+        let colors = ResolvedCustomColors {
+            is_dark: true,
+            bg_base: Some(0x1E222A),
+            accent: Some(0x88C0D0),
+            ..Default::default()
+        };
+        let themed = OnyxTheme::new(false).with_custom_colors(colors, DEFAULT_ACCENT_RGB);
+        assert!(themed.dark_mode);
+        assert!(!themed.oled_mode);
+        assert_eq!(themed.bg_base(), rgb(0x1E222A).into());
+        assert_eq!(themed.accent_rgb, 0x88C0D0);
     }
 }

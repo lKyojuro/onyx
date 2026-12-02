@@ -3,9 +3,7 @@
 
 use crate::components::a11y;
 use crate::components::drag_drop::DropTarget;
-use crate::components::smooth_scroll::{
-    DETAILS_ROW_HEIGHT, VIEWPORT_FALLBACK_PX, content_height, visible_rows,
-};
+use crate::components::smooth_scroll::{VIEWPORT_FALLBACK_PX, content_height, visible_rows};
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
@@ -1210,6 +1208,8 @@ pub fn render_file_pane(
         // Owned scroll container: a tracked `ScrollHandle` lets the wheel ease
         // the offset (`smooth_scroll`) instead of jumping item by item.
         let offset = view.pane_list_offset(pane_id);
+        let row_h = view.row_height();
+        let icon_sz = view.row_icon_size();
         let measured = view.pane_list_viewport(pane_id);
         let viewport = if measured > 0.0 {
             measured
@@ -1224,7 +1224,7 @@ pub fn render_file_pane(
             } else {
                 &[]
             };
-            let rows = visible_rows(offset, viewport, DETAILS_ROW_HEIGHT, count);
+            let rows = visible_rows(offset, viewport, row_h, count);
             let mut els = Vec::with_capacity(rows.len());
             for idx in rows {
                 let (entry, tree_info) = if tree_active {
@@ -1271,6 +1271,8 @@ pub fn render_file_pane(
                         tags,
                         flattened_rel_dir,
                         size_label,
+                        row_h,
+                        icon_sz,
                         &layout_cols,
                         view.theme,
                         cx,
@@ -1311,7 +1313,7 @@ pub fn render_file_pane(
                 }
             }
             let total_rows = flat.len();
-            let rows = visible_rows(offset, viewport, DETAILS_ROW_HEIGHT, total_rows);
+            let rows = visible_rows(offset, viewport, row_h, total_rows);
             let mut els = Vec::with_capacity(rows.len());
             for row_idx in rows {
                 match &flat[row_idx] {
@@ -1338,7 +1340,7 @@ pub fn render_file_pane(
                                 .flex_row()
                                 .items_center()
                                 .w_full()
-                                .h(px(DETAILS_ROW_HEIGHT))
+                                .h(px(row_h))
                                 .px(px(10.0))
                                 .gap(px(6.0))
                                 .bg(theme.bg_surface_alt())
@@ -1413,6 +1415,8 @@ pub fn render_file_pane(
                                 tags,
                                 flattened_rel_dir,
                                 size_label,
+                                row_h,
+                                icon_sz,
                                 &layout_cols,
                                 view.theme,
                                 cx,
@@ -1425,7 +1429,7 @@ pub fn render_file_pane(
             (total_rows, els)
         };
 
-        let first_row = (offset / DETAILS_ROW_HEIGHT).floor().max(0.0) as usize;
+        let first_row = (offset / row_h).floor().max(0.0) as usize;
         div()
             .id(list_id)
             .role(Role::List)
@@ -1445,8 +1449,8 @@ pub fn render_file_pane(
                     .flex()
                     .flex_col()
                     .w_full()
-                    .h(px(content_height(total_visual_rows, DETAILS_ROW_HEIGHT)))
-                    .pt(px(first_row as f32 * DETAILS_ROW_HEIGHT))
+                    .h(px(content_height(total_visual_rows, row_h)))
+                    .pt(px(first_row as f32 * row_h))
                     .children(row_els),
             )
             .into_any_element()
@@ -1816,6 +1820,8 @@ fn render_details_row(
     tags: &[FileTag],
     flattened_rel_dir: Option<String>,
     size_label: String,
+    row_height: f32,
+    icon_size: f32,
     layout_cols: &[LayoutColumn],
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
@@ -1845,7 +1851,7 @@ fn render_details_row(
         .flex_row()
         .items_center()
         .w_full()
-        .h(px(33.0))
+        .h(px(row_height))
         .pl(px(10.0))
         .pr(px(12.0))
         .gap(px(4.0))
@@ -2063,7 +2069,7 @@ fn render_details_row(
     }
 
     name_row = name_row
-        .child(entry_glyph(entry, native_icon, px(22.0), theme))
+        .child(entry_glyph(entry, native_icon, px(icon_size), theme))
         .child(name_content);
 
     if let Some(rel_dir) = flattened_rel_dir {
@@ -2159,7 +2165,7 @@ fn render_details_row(
         .flex()
         .items_center()
         .w_full()
-        .h(px(DETAILS_ROW_HEIGHT))
+        .h(px(row_height))
         .px(px(6.0))
         .child(inner);
 

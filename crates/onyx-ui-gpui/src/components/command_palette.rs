@@ -175,6 +175,18 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "View",
     },
     PaletteCommand {
+        id: "cycle-density",
+        title: "Cycle Row Density (Compact / Cozy / Comfortable)",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
+        id: "create-sample-theme",
+        title: "Create Sample Custom Theme (.toml)",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
         id: "view-mode",
         title: "Toggle Details / Grid View",
         shortcut: "",
