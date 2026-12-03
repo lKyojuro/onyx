@@ -6,6 +6,8 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Added
 - **NTFS USN Change Journal Real-Time Indexing** (`onyx-windows::usn`, `onyx-search::usn_monitor`, `onyx-ui-gpui`):
   - Bounds-checked zero-`unsafe` USN v2 binary record parser (`parse_usn_v2_buffer`) and stateful `UsnVolumeReader` (`FSCTL_READ_USN_JOURNAL`, `OpenFileById`, `GetFinalPathNameByHandleW` with bounded 16,384-entry FRN cache).
