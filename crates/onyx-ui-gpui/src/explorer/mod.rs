@@ -46,8 +46,8 @@ use gpui_kit::{
     ExternalPaths, FileDropEvent, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     ParentElement, Pixels, Point, Render, RenderImage, Role, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBounds, WindowOptions, canvas,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas,
     component::input::{InputEvent, InputState},
     div, point, px, size,
 };
@@ -698,7 +698,6 @@ struct SecondaryPane {
     tree_cancel: HashMap<PathBuf, (GenerationId, CancellationToken)>,
     list_scroll_handle: ScrollHandle,
     list_scroll: SmoothScroll,
-    grid_scroll_handle: UniformListScrollHandle,
     generation: GenerationId,
     cancel_token: CancellationToken,
     folder_size_cancel: CancellationToken,
@@ -732,7 +731,6 @@ impl SecondaryPane {
             tree_cancel: HashMap::new(),
             list_scroll_handle: ScrollHandle::new(),
             list_scroll: SmoothScroll::new(),
-            grid_scroll_handle: UniformListScrollHandle::new(),
             generation: GenerationId::new(0),
             cancel_token: CancellationToken::new(),
             folder_size_cancel: CancellationToken::new(),
@@ -1000,7 +998,6 @@ pub struct OnyxExplorer {
     /// Files dragged in from another application, tracked from `Entered` until
     /// the platform reports `Submit`.
     external_drop: Option<ExternalDropIn>,
-    pub(crate) grid_scroll_handle: UniformListScrollHandle,
     pub(crate) operations: Arc<FileOperationsEngine>,
     clipboard_tx: mpsc::UnboundedSender<ClipboardCommand>,
     shutdown_token: CancellationToken,
@@ -1138,8 +1135,12 @@ impl OnyxExplorer {
             is_primary_window,
         } = bootstrap;
 
-        let themes_dir = themes_dir_for(config_store.dir());
-        let custom_themes = discover_custom_themes(&themes_dir);
+        let custom_themes = if initial_config.custom_theme.is_some() {
+            let themes_dir = themes_dir_for(config_store.dir());
+            discover_custom_themes(&themes_dir)
+        } else {
+            Vec::new()
+        };
         let fallback_accent = crate::theme::resolve_theme_accent_rgb(
             initial_config.theme,
             initial_config.accent_hex.as_deref(),
@@ -1371,7 +1372,6 @@ impl OnyxExplorer {
             ui_anim: crate::components::animations::UiAnimations::default(),
             ui_anim_frame_armed: false,
             external_drop: None,
-            grid_scroll_handle: UniformListScrollHandle::new(),
             operations: Arc::new(FileOperationsEngine::new()),
             clipboard_tx,
             shutdown_token,
@@ -1823,7 +1823,9 @@ impl OnyxExplorer {
                 && let Some(hwnd) = self.window_hwnd
                 && hide_window(hwnd).is_ok()
             {
-                self.trim_idle_memory(true, cx);
+                // Keep thumbnails, icons, and GPU/font pages hot in RAM so reopening
+                // from the background tray feels instant (only shrink SQLite caches).
+                self.trim_idle_memory(false, cx);
                 self.persist_session();
                 return false;
             }
@@ -2548,14 +2550,6 @@ impl OnyxExplorer {
     }
 
     #[must_use]
-    pub fn pane_grid_scroll(&self, pane: PaneId) -> &UniformListScrollHandle {
-        match pane {
-            PaneId::Primary => &self.grid_scroll_handle,
-            PaneId::Secondary => &self.secondary.grid_scroll_handle,
-        }
-    }
-
-    #[must_use]
     pub fn pane_list_scroll(&self, pane: PaneId) -> &ScrollHandle {
         match pane {
             PaneId::Primary => &self.list_scroll_handle,
@@ -2589,10 +2583,25 @@ impl OnyxExplorer {
         self.config.ui_density.icon_size_px()
     }
 
+    fn pane_grid_columns(&self, pane: PaneId) -> usize {
+        let width = f32::from(self.pane_list_scroll(pane).bounds().size.width).max(0.0);
+        if width > 0.0 {
+            file_pane::compute_grid_columns_for(width, self.pane_grid_size(pane))
+        } else {
+            4
+        }
+    }
+
     fn list_scroll_max(&self, pane: PaneId) -> f32 {
         let viewport = self.list_viewport_height(pane);
         if viewport <= 0.0 {
             return f32::from(self.pane_list_scroll(pane).max_offset().y).abs();
+        }
+        if self.pane_view_mode(pane) == ViewMode::Grid {
+            let cols = self.pane_grid_columns(pane);
+            let rows = self.pane_entries(pane).len().div_ceil(cols);
+            return (content_height(rows, self.pane_grid_size(pane).row_height()) - viewport)
+                .max(0.0);
         }
         (content_height(self.pane_entries(pane).len(), self.row_height()) - viewport).max(0.0)
     }
@@ -2634,7 +2643,7 @@ impl OnyxExplorer {
                 .is_animating(now)
     }
 
-    /// Wheel input over the details list: eases the offset instead of jumping.
+    /// Wheel input over the file list or grid: eases the offset instead of jumping.
     pub fn wheel_list(
         &mut self,
         pane: PaneId,
@@ -2642,9 +2651,6 @@ impl OnyxExplorer {
         line_height: f32,
         cx: &mut Context<Self>,
     ) {
-        if self.pane_view_mode(pane) == ViewMode::Grid {
-            return;
-        }
         let delta = wheel_pixels(&event.delta, line_height);
         if delta.abs() < f32::EPSILON {
             return;
@@ -2673,15 +2679,21 @@ impl OnyxExplorer {
             .set_offset(point(px(0.0), px(0.0)));
     }
 
-    /// Scrolls so the selected row stays inside the viewport.
+    /// Scrolls so the selected row or grid card stays inside the viewport.
     pub fn reveal_list_row(&mut self, pane: PaneId, index: usize, cx: &mut Context<Self>) {
         let max = self.list_scroll_max(pane);
         let viewport = match self.list_viewport_height(pane) {
             height if height > 0.0 => height,
             _ => return,
         };
+        let (row_index, row_h) = if self.pane_view_mode(pane) == ViewMode::Grid {
+            let cols = self.pane_grid_columns(pane);
+            (index / cols, self.pane_grid_size(pane).row_height())
+        } else {
+            (index, self.row_height())
+        };
         let offset = self.pane_list_smooth_ref(pane).offset();
-        let target = keep_visible(offset, index, viewport, self.row_height(), max);
+        let target = keep_visible(offset, row_index, viewport, row_h, max);
         let smooth = self.pane_list_smooth(pane);
         smooth.set_max(max);
         smooth.scroll_to(target, Instant::now());
@@ -3471,6 +3483,7 @@ impl OnyxExplorer {
             if icon_cache_dirty {
                 let _ = icon_disk_cache.save();
             }
+            let custom_themes = discover_custom_themes(&themes_dir_for(store.dir()));
 
             let _ = tx.send((
                 is_default_file_manager,
@@ -3483,6 +3496,7 @@ impl OnyxExplorer {
                 drives,
                 network_connections,
                 sidebar_icons,
+                custom_themes,
             ));
         });
 
@@ -3498,6 +3512,7 @@ impl OnyxExplorer {
                 drives,
                 network_connections,
                 sidebar_icons,
+                custom_themes,
             )) = rx.await
             else {
                 return;
@@ -3512,6 +3527,9 @@ impl OnyxExplorer {
                 explorer.known_folders = known_folders;
                 explorer.drives = drives;
                 explorer.network_connections = network_connections;
+                if explorer.custom_themes.is_empty() && !custom_themes.is_empty() {
+                    explorer.custom_themes = custom_themes;
+                }
                 explorer.icons.insert_batch(sidebar_icons);
                 explorer.refresh_recycle_bin_icons(cx);
 
@@ -6939,34 +6957,62 @@ impl OnyxExplorer {
     // ---- Async Windows Shell Icons ----
 
     fn queue_entry_icons(&mut self, cx: &mut Context<Self>) {
-        let mut candidates: HashMap<String, (PathBuf, bool)> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut work: Vec<(String, PathBuf, bool)> = Vec::new();
         let mut panes = vec![PaneId::Primary];
         if self.dual_pane {
             panes.push(PaneId::Secondary);
         }
+        let mut enqueue = |icons: &mut ShellIconStore, entry: &FileEntry| {
+            let key = entry_icon_key(entry);
+            if RemoteVirtualPath::parse(&entry.path).is_some() && key.starts_with("path:") {
+                return;
+            }
+            if icons.needs_fetch(&key) && seen.insert(key.clone()) {
+                icons.mark_pending(key.clone());
+                work.push((key, entry.path.clone(), entry.is_dir()));
+            }
+        };
+
         for pane in panes {
-            for entry in self.pane_entries(pane) {
-                let key = entry_icon_key(entry);
-                if RemoteVirtualPath::parse(&entry.path).is_some() && key.starts_with("path:") {
-                    continue;
-                }
-                if self.icons.needs_fetch(&key) {
-                    candidates
-                        .entry(key)
-                        .or_insert_with(|| (entry.path.clone(), entry.is_dir()));
-                }
+            let offset = self.pane_list_offset(pane);
+            let viewport = {
+                let measured = self.pane_list_viewport(pane);
+                if measured > 0.0 { measured } else { 720.0 }
+            };
+            let (first_item, end_item) = if self.pane_view_mode(pane) == ViewMode::Grid {
+                let cols = self.pane_grid_columns(pane);
+                let row_h = self.pane_grid_size(pane).row_height().max(1.0);
+                let start_row = (offset / row_h).floor().max(0.0) as usize;
+                let visible_count = (viewport / row_h).ceil().max(1.0) as usize + 3;
+                (
+                    start_row.saturating_mul(cols),
+                    start_row.saturating_add(visible_count).saturating_mul(cols),
+                )
+            } else {
+                let row_h = self.row_height().max(1.0);
+                let start_row = (offset / row_h).floor().max(0.0) as usize;
+                let visible_count = (viewport / row_h).ceil().max(1.0) as usize + 8;
+                (start_row, start_row.saturating_add(visible_count))
+            };
+
+            let entries = self.pane_entries(pane).to_vec();
+            let clamped_start = first_item.min(entries.len());
+            let clamped_end = end_item.min(entries.len());
+            // Prioritize visible viewport entries first so onscreen icons appear immediately.
+            for entry in &entries[clamped_start..clamped_end] {
+                enqueue(&mut self.icons, entry);
+            }
+            for entry in &entries[..clamped_start] {
+                enqueue(&mut self.icons, entry);
+            }
+            for entry in &entries[clamped_end..] {
+                enqueue(&mut self.icons, entry);
             }
         }
-        if candidates.is_empty() {
+        if work.is_empty() {
             return;
         }
-        let work: Vec<(String, PathBuf, bool)> = candidates
-            .into_iter()
-            .map(|(k, (p, d))| {
-                self.icons.mark_pending(k.clone());
-                (k, p, d)
-            })
-            .collect();
         self.spawn_icon_batch(work, cx);
     }
 
@@ -6975,7 +7021,8 @@ impl OnyxExplorer {
         let (tx, mut rx) =
             tokio::sync::mpsc::unbounded_channel::<Vec<(String, Option<RgbaIcon>)>>();
         runtime.spawn_blocking(move || {
-            let mut batch = Vec::with_capacity(24);
+            let mut batch_limit = 8usize;
+            let mut batch = Vec::with_capacity(batch_limit);
             for (key, path, is_dir) in work {
                 let icon = if key.starts_with(RECYCLE_BIN_ICON_PREFIX) {
                     // Windows stock icons: they have no path, the key carries the state.
@@ -6986,11 +7033,12 @@ impl OnyxExplorer {
                     extract_file_icon_rgba(&path, is_dir)
                 };
                 batch.push((key, icon));
-                if batch.len() == 24 {
-                    let filled = std::mem::replace(&mut batch, Vec::with_capacity(24));
+                if batch.len() == batch_limit {
+                    let filled = std::mem::replace(&mut batch, Vec::with_capacity(16));
                     if tx.send(filled).is_err() {
                         return;
                     }
+                    batch_limit = 16;
                 }
             }
             if !batch.is_empty() {

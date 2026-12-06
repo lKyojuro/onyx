@@ -432,7 +432,7 @@ impl OnyxExplorer {
         if aggressive {
             self.thumbnails.clear();
             self.thumbnails.shrink_to_fit();
-            self.icons.trim_non_pinned(64);
+            self.icons.trim_non_pinned(128);
             self.directories.trim_to(4);
             self.folder_sizes.trim_to(128);
             if self.entry_tags.len() > 256 {
@@ -455,7 +455,11 @@ impl OnyxExplorer {
             {
                 guard.shrink_memory();
             }
-            let _ = trim_process_working_set();
+            // Only flush the OS working set on explicit aggressive trims; keeping
+            // DX11/GPUI/font pages resident makes warm tray restores instant.
+            if aggressive {
+                let _ = trim_process_working_set();
+            }
         });
         cx.notify();
     }

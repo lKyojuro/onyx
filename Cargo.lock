@@ -5059,6 +5059,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "onyx-launch"
+version = "0.2.0"
+dependencies = [
+ "onyx-windows",
+ "winresource",
+]
+
+[[package]]
 name = "onyx-operations"
 version = "0.2.0"
 dependencies = [

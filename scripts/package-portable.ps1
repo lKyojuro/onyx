@@ -21,10 +21,10 @@ $stageDir = Join-Path $OutputDir "onyx-portable-win64"
 $zipPath = Join-Path $OutputDir "onyx-portable-win64.zip"
 
 if (-not $SkipBuild) {
-    Write-Host "==> cargo build --release --bin onyx" -ForegroundColor Cyan
+    Write-Host "==> cargo build --release --bin onyx --bin onyx-launch" -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
-        cargo build --release --bin onyx
+        cargo build --release --bin onyx --bin onyx-launch
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -53,6 +53,10 @@ if (Test-Path $stageDir) {
 New-Item -ItemType Directory -Path $stageDir | Out-Null
 
 Copy-Item $exePath -Destination $stageDir
+$launcherPath = Join-Path (Split-Path -Parent $exePath) "onyx-launch.exe"
+if (Test-Path $launcherPath) {
+    Copy-Item $launcherPath -Destination $stageDir
+}
 Copy-Item (Join-Path $repoRoot "README.md") -Destination $stageDir
 Copy-Item (Join-Path $repoRoot "LICENSE") -Destination $stageDir
 

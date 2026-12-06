@@ -3,6 +3,31 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
 
+    // Delay-load heavy GPU, DirectWrite, Shell, COM, and network DLLs on MSVC so
+    // warm single-instance re-launches only touch `kernel32`/`user32` before
+    // forwarding over the Named Pipe and exiting.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=delayimp");
+        for dll in [
+            "d3d11.dll",
+            "dxgi.dll",
+            "d2d1.dll",
+            "dwrite.dll",
+            "dwmapi.dll",
+            "shell32.dll",
+            "ole32.dll",
+            "comctl32.dll",
+            "shlwapi.dll",
+            "propsys.dll",
+            "mpr.dll",
+            "netapi32.dll",
+        ] {
+            println!("cargo:rustc-link-arg-bin=onyx=/DELAYLOAD:{dll}");
+        }
+        // Silence LNK4199 when a listed DLL is not directly imported.
+        println!("cargo:rustc-link-arg-bin=onyx=/IGNORE:4199");
+    }
+
     let icon = "../../assets/branding/onyx.ico";
     println!("cargo:rerun-if-changed={icon}");
     winresource::WindowsResource::new()

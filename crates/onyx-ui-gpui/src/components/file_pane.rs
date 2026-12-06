@@ -16,7 +16,7 @@ use gpui_kit::{
     component::input::{Input, InputState},
     div, img,
     prelude::FluentBuilder,
-    px, uniform_list,
+    px,
 };
 use onyx_config::{ColumnConfig, FileColumn, SplitOrientation};
 use onyx_core::{
@@ -1124,85 +1124,91 @@ pub fn render_file_pane(
             PaneId::Primary => "onyx-file-grid-primary",
             PaneId::Secondary => "onyx-file-grid-secondary",
         };
+        let offset = view.pane_list_offset(pane_id);
         let row_h = grid_size.row_height();
         let card_h = grid_size.card_height();
-        let grid_list = uniform_list(
-            grid_id,
-            row_count,
-            cx.processor(move |explorer, range: std::ops::Range<usize>, _, cx| {
-                let cur_size = explorer.pane_grid_size(pane_id);
-                let mut out = Vec::with_capacity(range.len());
-                for row_idx in range {
-                    let mut row_el = div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .h(px(cur_size.row_height()))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .gap(px(8.0));
+        let measured = view.pane_list_viewport(pane_id);
+        let viewport = if measured > 0.0 {
+            measured
+        } else {
+            VIEWPORT_FALLBACK_PX
+        };
+        let rows = visible_rows(offset, viewport, row_h, row_count);
+        let first_row = (offset / row_h).floor().max(0.0) as usize;
+        let mut row_els = Vec::with_capacity(rows.len());
+        for row_idx in rows {
+            let mut row_el = div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(px(row_h))
+                .px(px(10.0))
+                .py(px(5.0))
+                .gap(px(8.0));
 
-                    for col_idx in 0..grid_cols {
-                        let item_idx = row_idx * grid_cols + col_idx;
-                        if let Some(entry) = explorer.pane_entries(pane_id).get(item_idx) {
-                            let is_selected = explorer.pane_is_selected(pane_id, item_idx);
-                            let is_lead = explorer.pane_selected_index(pane_id) == Some(item_idx);
-                            let is_drop_hover = explorer.drag_hover_is(&entry.path);
-                            let native_icon =
-                                explorer.icons.get(&entry_icon_key(entry)).map(Arc::clone);
-                            let thumbnail = explorer.thumbnails.get(&entry.path).map(Arc::clone);
-                            let git_status = explorer.entry_git_status(pane_id, &entry.path);
-                            let tags = explorer.tags_for_entry(&entry.path);
-                            let (size_label, _) = explorer.entry_size_info_for(pane_id, entry);
-                            row_el = row_el.child(render_grid_card(
-                                pane_id,
-                                item_idx,
-                                total,
-                                entry,
-                                cur_size,
-                                is_selected,
-                                is_lead,
-                                is_drop_hover,
-                                native_icon,
-                                thumbnail,
-                                git_status,
-                                tags,
-                                size_label,
-                                explorer.theme,
-                                cx,
-                            ));
-                        } else {
-                            row_el = row_el.child(div().flex_1().h(px(card_h)));
-                        }
-                    }
-
-                    out.push(row_el);
+            for col_idx in 0..grid_cols {
+                let item_idx = row_idx * grid_cols + col_idx;
+                if let Some(entry) = view.pane_entries(pane_id).get(item_idx) {
+                    let is_selected = view.pane_is_selected(pane_id, item_idx);
+                    let is_lead = view.pane_selected_index(pane_id) == Some(item_idx);
+                    let is_drop_hover = view.drag_hover_is(&entry.path);
+                    let native_icon = view.icons.get(&entry_icon_key(entry)).map(Arc::clone);
+                    let thumbnail = view.thumbnails.get(&entry.path).map(Arc::clone);
+                    let git_status = view.entry_git_status(pane_id, &entry.path);
+                    let tags = view.tags_for_entry(&entry.path);
+                    let (size_label, _) = view.entry_size_info_for(pane_id, entry);
+                    row_el = row_el.child(render_grid_card(
+                        pane_id,
+                        item_idx,
+                        total,
+                        entry,
+                        grid_size,
+                        is_selected,
+                        is_lead,
+                        is_drop_hover,
+                        native_icon,
+                        thumbnail,
+                        git_status,
+                        tags,
+                        size_label,
+                        view.theme,
+                        cx,
+                    ));
+                } else {
+                    row_el = row_el.child(div().flex_1().h(px(card_h)));
                 }
-                let _ = row_h;
-                out
-            }),
-        )
-        .track_scroll(view.pane_grid_scroll(pane_id))
-        .flex_1()
-        .h_full();
+            }
+
+            row_els.push(row_el);
+        }
+
         div()
-            .id(("onyx-file-grid-host", pane_index))
+            .id(grid_id)
             .role(Role::List)
             .aria_label(list_label)
             .aria_description(list_description.clone())
             .track_focus(view.pane_focus_handle(pane_id))
-            .flex()
-            .flex_col()
             .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .on_scroll(cx.listener(|explorer, ev: &ScrollEvent, _, cx| {
+            .h_full()
+            .overflow_hidden()
+            .track_scroll(view.pane_list_scroll(pane_id))
+            .on_scroll(cx.listener(move |explorer, ev: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
                 if ev.modifiers.control {
-                    cx.stop_propagation();
                     explorer.step_grid_size_from_wheel(ev, cx);
+                } else {
+                    explorer.wheel_list(pane_id, ev, f32::from(window.line_height()), cx);
                 }
             }))
-            .child(grid_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h(px(content_height(row_count, row_h)))
+                    .pt(px(first_row as f32 * row_h))
+                    .children(row_els),
+            )
             .into_any_element()
     } else {
         let count = entries.len();

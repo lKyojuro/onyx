@@ -10,6 +10,7 @@ members = [
     "crates/onyx-search",
     "crates/onyx-preview",
     "crates/onyx-ui-gpui",
+    "crates/onyx-launch",
 ]
 
 [workspace.package]

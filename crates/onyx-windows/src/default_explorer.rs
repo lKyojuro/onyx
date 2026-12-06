@@ -242,21 +242,42 @@ fn current_exe_path() -> OnyxResult<PathBuf> {
     })
 }
 
-/// Returns `true` if Onyx (`std::env::current_exe()`) is currently registered as the per-user
-/// default file manager in `HKCU\Software\Classes`.
+/// Returns the sibling `onyx-launch.exe` path next to `exe_path`, when one can be formed.
+#[must_use]
+pub fn sibling_launcher_exe(exe_path: &Path) -> Option<PathBuf> {
+    exe_path.parent().map(|dir| dir.join("onyx-launch.exe"))
+}
+
+/// Prefers a sibling `onyx-launch.exe` stub when present on disk so shell verbs and `Win+E`
+/// wake a warm Onyx instance without loading the full `onyx.exe` binary.
+#[must_use]
+pub fn preferred_launcher_exe(exe_path: &Path) -> PathBuf {
+    if let Some(launcher) = sibling_launcher_exe(exe_path)
+        && launcher.is_file()
+    {
+        return launcher;
+    }
+    exe_path.to_path_buf()
+}
+
+/// Returns `true` if Onyx (`std::env::current_exe()` or its sibling `onyx-launch.exe`) is
+/// currently registered as the per-user default file manager in `HKCU\Software\Classes`.
 #[must_use]
 pub fn is_default_file_manager() -> bool {
     let Ok(exe) = current_exe_path() else {
         return false;
     };
     is_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe)
+        || sibling_launcher_exe(&exe)
+            .is_some_and(|stub| is_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &stub))
 }
 
-/// Registers or unregisters Onyx (`std::env::current_exe()`) as the per-user default file
-/// manager under `HKCU\Software\Classes` (`Directory`, `Drive`, and `Folder`), notifying
-/// Windows Shell immediately without requiring Administrator privileges.
+/// Registers or unregisters Onyx (`onyx-launch.exe` when present next to `onyx.exe`, otherwise
+/// `std::env::current_exe()`) as the per-user default file manager under `HKCU\Software\Classes`
+/// (`Directory`, `Drive`, and `Folder`), notifying Windows Shell immediately without requiring
+/// Administrator privileges.
 pub fn set_default_file_manager(enable: bool) -> OnyxResult<()> {
-    let exe = current_exe_path()?;
+    let exe = preferred_launcher_exe(&current_exe_path()?);
     set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe, enable)?;
     notify_shell_associations_changed();
     Ok(())
@@ -298,12 +319,14 @@ pub fn is_win_e_intercept_enabled() -> bool {
         return false;
     };
     is_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe)
+        || sibling_launcher_exe(&exe)
+            .is_some_and(|stub| is_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &stub))
 }
 
 /// Enables or disables per-user `Win+E` interception via
 /// `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`.
 pub fn set_win_e_intercept(enable: bool) -> OnyxResult<()> {
-    let exe = current_exe_path()?;
+    let exe = preferred_launcher_exe(&current_exe_path()?);
     set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe, enable)?;
     notify_shell_associations_changed();
     Ok(())
