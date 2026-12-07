@@ -24,7 +24,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_END_OF_FILE_INFO,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FileEndOfFileInfo, GetDiskFreeSpaceW, GetDriveTypeW, GetFileTime, GetVolumeInformationW,
-    OPEN_EXISTING, SetFileInformationByHandle, SetFileTime,
+    MOVE_FILE_FLAGS, MoveFileExW, OPEN_EXISTING, SetFileInformationByHandle, SetFileTime,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -34,6 +34,21 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows::core::PCWSTR;
+
+/// Renames an entry on the same volume and fails if the destination already exists.
+pub fn rename_without_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let source = to_wide_null(to_extended_length_path(source).as_os_str());
+    let destination = to_wide_null(to_extended_length_path(destination).as_os_str());
+    // SAFETY: Both pointers reference null-terminated UTF-16 buffers live for this call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|err| std::io::Error::from_raw_os_error(err.code().0 & 0xFFFF))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageMediaKind {

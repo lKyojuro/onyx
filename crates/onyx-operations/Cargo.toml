@@ -13,6 +13,7 @@ onyx-windows.workspace = true
 regex.workspace = true
 sevenz-rust2.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -21,7 +22,6 @@ zip.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-tempfile.workspace = true
 
 [[test]]
 name = "reliability_tests"

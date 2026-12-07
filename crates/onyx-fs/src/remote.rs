@@ -15,7 +15,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,7 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(12);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static NEXT_DL_TMP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SFTP_UPLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Session-only credentials supplied by the user when connecting to a remote server.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -874,15 +875,30 @@ async fn sftp_download_file(
 
     let len = tokio::fs::metadata(&temp_path).await?.len();
     if let Err(err) = tokio::fs::rename(&temp_path, local_dest).await {
-        if tokio::fs::metadata(local_dest).await.is_ok() {
-            let _ = tokio::fs::remove_file(local_dest).await;
-            tokio::fs::rename(&temp_path, local_dest).await?;
-        } else {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(OnyxError::Io(err));
-        }
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(OnyxError::Io(err));
     }
     Ok(len)
+}
+
+fn sftp_upload_commands(
+    local_src: &Path,
+    destination: &str,
+    staging_name: &str,
+) -> OnyxResult<(String, String)> {
+    let (parent, name) = destination
+        .rsplit_once('/')
+        .filter(|(_, name)| !name.is_empty())
+        .ok_or_else(|| OnyxError::InvalidPath {
+            message: format!("SFTP upload requires a destination filename: '{destination}'."),
+        })?;
+    let staged = quote_sftp_arg(&format!("{parent}/{staging_name}"))?;
+    let local = quote_sftp_arg(&normalize_display_path(local_src))?;
+    let destination = quote_sftp_arg(&format!("{parent}/{name}"))?;
+    Ok((
+        format!("put -- {local} {staged}\nrename -- {staged} {destination}\n"),
+        format!("rm -- {staged}\n"),
+    ))
 }
 
 async fn sftp_upload_file(
@@ -892,20 +908,39 @@ async fn sftp_upload_file(
     cancel: CancellationToken,
 ) -> OnyxResult<u64> {
     let len = tokio::fs::metadata(local_src).await?.len();
-    let script = format!(
-        "put -- {} {}\n",
-        quote_sftp_arg(&normalize_display_path(local_src))?,
-        quote_sftp_arg(&dest_vpath.remote_path)?
-    );
+    let id = NEXT_SFTP_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging_name = format!(".onyx-upload-{}-{time}-{id}.part", std::process::id());
+    let (script, clean_up) =
+        sftp_upload_commands(local_src, &dest_vpath.remote_path, &staging_name)?;
     let vpath_owned = dest_vpath.clone();
     let creds_owned = creds.clone();
-    tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         run_sftp_batch_blocking(&vpath_owned, &creds_owned, &script, &cancel)
     })
     .await
     .map_err(|err| OnyxError::OperationFailed {
         message: format!("SFTP upload join failed: {err}"),
-    })??;
+    })?;
+    if let Err(err) = result {
+        let cleanup_cancel = CancellationToken::new();
+        let worker_cancel = cleanup_cancel.clone();
+        let vpath = dest_vpath.clone();
+        let creds = creds.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            run_sftp_batch_blocking(&vpath, &creds, &clean_up, &worker_cancel)
+        });
+        if tokio::time::timeout(Duration::from_secs(3), cleanup)
+            .await
+            .is_err()
+        {
+            cleanup_cancel.cancel();
+        }
+        return Err(err);
+    }
     Ok(len)
 }
 
@@ -1514,5 +1549,19 @@ mod tests {
             classify_sftp_error("stat remote: No such file or directory", Some(1))
                 .contains("Remote path not found")
         );
+    }
+
+    #[test]
+    fn sftp_upload_stages_next_to_target_and_only_cleans_up_the_staged_name() {
+        let local = Path::new("source file.txt");
+        let (upload, cleanup) =
+            sftp_upload_commands(local, "/folder/final file.txt", ".onyx-upload-test.part")
+                .unwrap();
+        assert_eq!(
+            upload,
+            "put -- \"source file.txt\" \"/folder/.onyx-upload-test.part\"\nrename -- \"/folder/.onyx-upload-test.part\" \"/folder/final file.txt\"\n"
+        );
+        assert_eq!(cleanup, "rm -- \"/folder/.onyx-upload-test.part\"\n");
+        assert!(sftp_upload_commands(local, "/", ".onyx-upload-test.part").is_err());
     }
 }

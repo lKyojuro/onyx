@@ -706,8 +706,9 @@ fn copy_items_blocking(
                     PathConflictOutcome::Skip => return Ok(None),
                     PathConflictOutcome::Proceed(path) => path,
                     PathConflictOutcome::Overwrite(path) => {
-                        remove_existing_for_overwrite(&path)?;
-                        path
+                        let outcome =
+                            copy_replacement(src, &path, &meta, options, cancel, &transfer)?;
+                        return Ok((outcome == CopyOutcome::Copied).then_some(path));
                     }
                 };
 
@@ -1011,12 +1012,6 @@ fn execute_copy_plan(
         .collect())
 }
 
-fn staging_part_path(dst: &Path) -> PathBuf {
-    let mut os = dst.as_os_str().to_os_string();
-    os.push(".onyx.part");
-    PathBuf::from(os)
-}
-
 fn transfer_file(
     file: &PlannedFile,
     tiny_fast_path: bool,
@@ -1041,7 +1036,6 @@ fn transfer_file(
     }
 
     if tiny_fast_path && size < 128 * 1024 {
-        let _ = fs::remove_file(&file.dst);
         let done = copy_tiny_file(&file.src, &file.dst, &meta, cancel)?;
         progress.add_bytes(&file.src, done);
         if options.verify_after_copy {
@@ -1050,44 +1044,34 @@ fn transfer_file(
         return Ok(());
     }
 
-    // Stage into `<dst>.onyx.part` inside the target directory and atomically promote on success
-    // so interrupted or failed copies never leave partial files masquerading as complete.
-    let part_dst = staging_part_path(&file.dst);
-    let _ = fs::remove_file(&part_dst);
-
-    let copy_result: OnyxResult<()> = (|| {
-        let mut reported = 0;
-        onyx_windows::copy_file_fast(
-            &file.src,
-            &part_dst,
-            onyx_windows::CopyFileOptions {
-                no_buffering: size >= 8 * 1024 * 1024,
-                overwrite: false,
-            },
-            || cancel.is_cancelled(),
-            |done, _| {
-                if done > reported {
-                    progress.add_bytes(&file.src, done - reported);
-                    reported = done;
-                }
-                let _ = options.wait_if_paused(cancel);
-            },
-        )?;
-        if size > reported {
-            progress.add_bytes(&file.src, size - reported);
-        }
-        if options.verify_after_copy {
-            verify_file_bytes(&file.src, &part_dst, options, cancel)?;
-        }
-        options.wait_if_paused(cancel)?;
-        fs::rename(&part_dst, &file.dst)?;
-        Ok(())
-    })();
-
-    if copy_result.is_err() {
-        let _ = fs::remove_file(&part_dst);
+    // Reserve private staging on the target volume before writing any file data.
+    let staging = transfer_workspace(&file.dst)?;
+    let part_dst = staging.path().join("incoming");
+    let mut reported = 0;
+    onyx_windows::copy_file_fast(
+        &file.src,
+        &part_dst,
+        onyx_windows::CopyFileOptions {
+            no_buffering: size >= 8 * 1024 * 1024,
+            overwrite: false,
+        },
+        || cancel.is_cancelled(),
+        |done, _| {
+            if done > reported {
+                progress.add_bytes(&file.src, done - reported);
+                reported = done;
+            }
+            let _ = options.wait_if_paused(cancel);
+        },
+    )?;
+    if size > reported {
+        progress.add_bytes(&file.src, size - reported);
     }
-    copy_result
+    if options.verify_after_copy {
+        verify_file_bytes(&file.src, &part_dst, options, cancel)?;
+    }
+    options.wait_if_paused(cancel)?;
+    Ok(onyx_windows::rename_without_replace(&part_dst, &file.dst)?)
 }
 
 /// Streams `src` and `dst` in 256 KiB chunks to verify an exact byte-for-byte match.
@@ -1248,6 +1232,57 @@ fn remove_existing_for_overwrite(path: &Path) -> OnyxResult<()> {
     Ok(())
 }
 
+fn transfer_workspace(target: &Path) -> OnyxResult<tempfile::TempDir> {
+    let parent = target.parent().ok_or_else(|| OnyxError::InvalidPath {
+        message: format!("Cannot replace root path '{}'", target.display()),
+    })?;
+    Ok(tempfile::Builder::new()
+        .prefix(".onyx-transfer-")
+        .tempdir_in(parent)?)
+}
+
+fn replace_existing(source: &Path, target: &Path) -> OnyxResult<()> {
+    let target_meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(onyx_windows::rename_without_replace(source, target)?);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let source_meta = fs::symlink_metadata(source)?;
+    if source_meta.is_file()
+        && target_meta.is_file()
+        && !is_reparse_or_symlink(&source_meta)
+        && !is_reparse_or_symlink(&target_meta)
+    {
+        return Ok(fs::rename(source, target)?);
+    }
+
+    // Windows cannot rename over an existing directory. Retain the old entry
+    // until the new one has been published, and restore it if publication fails.
+    let workspace = transfer_workspace(target)?;
+    let backup = workspace.path().join("previous");
+    onyx_windows::rename_without_replace(target, &backup)?;
+    if let Err(publish_error) = onyx_windows::rename_without_replace(source, target) {
+        if let Err(restore_error) = onyx_windows::rename_without_replace(&backup, target) {
+            let _ = workspace.keep();
+            return Err(OnyxError::OperationFailed {
+                message: format!(
+                    "Replacing '{}' failed ({publish_error}). Could not restore the old target ({restore_error}). It is preserved at '{}'.",
+                    target.display(),
+                    backup.display()
+                ),
+            });
+        }
+        return Err(publish_error.into());
+    }
+    if let Err(err) = remove_existing_for_overwrite(&backup) {
+        tracing::warn!(path = %backup.display(), error = %err, "could not clean up replaced entry");
+        let _ = workspace.keep();
+    }
+    Ok(())
+}
+
 /// Removes a directory tree safely without ever following symlinks or junctions into external trees.
 fn remove_dir_safe_no_follow(dir: &Path) -> OnyxResult<()> {
     for entry_res in fs::read_dir(dir)? {
@@ -1344,7 +1379,7 @@ fn move_items_blocking(
             continue;
         }
 
-        let target = match resolve_item_conflict(
+        let (target, overwrite) = match resolve_item_conflict(
             src,
             &desired_target,
             conflict,
@@ -1356,15 +1391,8 @@ fn move_items_blocking(
                 transfer.complete(src);
                 continue;
             }
-            Ok(PathConflictOutcome::Proceed(path)) => path,
-            Ok(PathConflictOutcome::Overwrite(path)) => {
-                if let Err(err) = remove_existing_for_overwrite(&path) {
-                    report.failed.push((src.clone(), err.to_string()));
-                    transfer.complete(src);
-                    continue;
-                }
-                path
-            }
+            Ok(PathConflictOutcome::Proceed(path)) => (path, false),
+            Ok(PathConflictOutcome::Overwrite(path)) => (path, true),
             Err(OnyxError::Cancelled) => {
                 transfer.emit(&src.to_string_lossy(), true, true);
                 return Err(OnyxError::Cancelled);
@@ -1376,12 +1404,22 @@ fn move_items_blocking(
             }
         };
 
-        let move_res = match fs::rename(src, &target) {
+        let rename = if overwrite {
+            options
+                .wait_if_paused(cancel)
+                .and_then(|()| replace_existing(src, &target))
+        } else {
+            onyx_windows::rename_without_replace(src, &target).map_err(OnyxError::Io)
+        };
+        let move_res = match rename {
             Ok(()) => Ok(()),
-            Err(err) if is_cross_device_error(&err) => {
+            Err(OnyxError::Io(err)) if is_cross_device_error(&err) => {
                 // Cross-volume move: copy completely, then delete source.
-                let result =
-                    copy_for_cross_volume_move(src, &target, &meta, options, cancel, &transfer);
+                let result = if overwrite {
+                    copy_replacement(src, &target, &meta, options, cancel, &transfer)
+                } else {
+                    copy_complete(src, &target, &meta, options, cancel, &transfer)
+                };
                 match result {
                     Ok(CopyOutcome::Copied) => {
                         check_cancelled(cancel).and_then(|()| remove_existing_for_overwrite(src))
@@ -1394,7 +1432,7 @@ fn move_items_blocking(
                     Err(err) => Err(err),
                 }
             }
-            Err(err) => Err(OnyxError::Io(err)),
+            Err(err) => Err(err),
         };
 
         match move_res {
@@ -1423,7 +1461,25 @@ fn move_items_blocking(
     Ok(report)
 }
 
-fn copy_for_cross_volume_move(
+fn copy_replacement(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    options: &TransferOptions,
+    cancel: &CancellationToken,
+    progress: &TransferProgress<'_>,
+) -> OnyxResult<CopyOutcome> {
+    let workspace = transfer_workspace(dst)?;
+    let staged = workspace.path().join("incoming");
+    let outcome = copy_complete(src, &staged, meta, options, cancel, progress)?;
+    if outcome == CopyOutcome::Copied {
+        options.wait_if_paused(cancel)?;
+        replace_existing(&staged, dst)?;
+    }
+    Ok(outcome)
+}
+
+fn copy_complete(
     src: &Path,
     dst: &Path,
     meta: &fs::Metadata,
@@ -1475,14 +1531,16 @@ fn rename_item_blocking(
             report.skipped.push(source.to_path_buf());
             return Ok(report);
         }
-        PathConflictOutcome::Proceed(path) => path,
+        PathConflictOutcome::Proceed(path) => {
+            fs::rename(source, &path)?;
+            path
+        }
         PathConflictOutcome::Overwrite(path) => {
-            remove_existing_for_overwrite(&path)?;
+            replace_existing(source, &path)?;
             path
         }
     };
 
-    fs::rename(source, &target)?;
     report.succeeded.push(target.clone());
     report.undo_action = Some(UndoAction::ReverseRename {
         from: target,
@@ -2137,7 +2195,7 @@ mod tests {
 
         assert!(progress.bytes.load(Ordering::Relaxed) > 0);
         assert!(!destination.exists());
-        assert!(!staging_part_path(&destination).exists());
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -3197,7 +3255,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staging_part_path_and_atomic_promotion_clean_up_on_failure() {
+    async fn staged_copy_preserves_unrelated_part_files() {
         let work = TempDir::new().unwrap();
         let (engine, _) = test_engine(&work);
         let src = work.path().join("report.tar.gz");
@@ -3207,10 +3265,8 @@ mod tests {
         fs::write(&src, &data).unwrap();
 
         let expected_dst = dst_dir.join("report.tar.gz");
-        assert_eq!(
-            staging_part_path(&expected_dst),
-            dst_dir.join("report.tar.gz.onyx.part")
-        );
+        let unrelated = dst_dir.join("report.tar.gz.onyx.part");
+        fs::write(&unrelated, b"unrelated data").unwrap();
 
         let report = engine
             .copy_items(
@@ -3223,28 +3279,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.succeeded, std::slice::from_ref(&expected_dst));
-        assert!(expected_dst.exists());
-        assert!(!staging_part_path(&expected_dst).exists());
+        assert_eq!(fs::read(expected_dst).unwrap(), data);
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated data");
+        assert_eq!(fs::read_dir(&dst_dir).unwrap().count(), 2);
+    }
 
-        // Pre-existing stale .onyx.part file is cleanly replaced and removed on cancelled copy.
-        let cancelled_dir = work.path().join("cancelled");
-        fs::create_dir(&cancelled_dir).unwrap();
-        let cancelled_dst = cancelled_dir.join("report.tar.gz");
-        let stale_part = staging_part_path(&cancelled_dst);
-        fs::write(&stale_part, b"stale partial data").unwrap();
+    #[tokio::test]
+    async fn overwrite_preserves_old_target_when_windows_refuses_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
 
+        let work = TempDir::new().unwrap();
+        let source = work.path().join("payload.txt");
+        let destination = work.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        let target = destination.join("payload.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let open_target = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target)
+            .unwrap();
+        let engine = FileOperationsEngine::new();
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let res = engine
+
+        let copy = engine
             .copy_items(
-                &[src],
-                &cancelled_dir,
+                std::slice::from_ref(&source),
+                &destination,
+                ConflictPolicy::Overwrite,
+                cancel.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(copy.failed.len(), 1);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+
+        let moved = engine
+            .move_items(
+                std::slice::from_ref(&source),
+                &destination,
+                ConflictPolicy::Overwrite,
+                cancel.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.failed.len(), 1);
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+
+        drop(open_target);
+        let retry = engine
+            .copy_items(
+                &[source],
+                &destination,
                 ConflictPolicy::Overwrite,
                 cancel,
                 None,
             )
+            .await
+            .unwrap();
+        assert!(retry.failed.is_empty());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_approved_overwrite_preserves_the_old_target() {
+        let work = TempDir::new().unwrap();
+        let source = work.path().join("payload.txt");
+        let destination = work.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        let target = destination.join("payload.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let engine = FileOperationsEngine::new();
+        let cancel = CancellationToken::new();
+        let decision_cancel = cancel.clone();
+
+        let result = engine
+            .copy_items_with_resolver(
+                std::slice::from_ref(&source),
+                &destination,
+                ConflictPolicy::Fail,
+                move |_: &ConflictInfo| {
+                    decision_cancel.cancel();
+                    crate::ConflictDecision::once(ConflictResolution::Overwrite)
+                },
+                cancel,
+                None,
+            )
             .await;
-        assert!(matches!(res, Err(OnyxError::Cancelled)));
-        assert!(!cancelled_dst.exists());
+
+        assert!(matches!(result, Err(OnyxError::Cancelled)));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_directory_replacement_restores_the_original_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+
+        let work = TempDir::new().unwrap();
+        let source = work.path().join("source.txt");
+        let target = work.path().join("destination");
+        fs::write(&source, b"new").unwrap();
+        fs::create_dir(&target).unwrap();
+        let original = target.join("original.txt");
+        fs::write(&original, b"old").unwrap();
+        let _open_source = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&source)
+            .unwrap();
+
+        assert!(replace_existing(&source, &target).is_err());
+        assert_eq!(fs::read(original).unwrap(), b"old");
+        assert_eq!(fs::read(source).unwrap(), b"new");
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 2);
     }
 }
