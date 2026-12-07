@@ -136,6 +136,28 @@ pub fn render_toolbar(
                 Some("Ctrl+Shift+N"),
                 theme,
             ))
+            .child(with_tooltip(
+                fluent_action_button(
+                    ActionButtonProps {
+                        id: "tb-new-file".into(),
+                        glyph: Some(OnyxGlyph::File),
+                        trailing_glyph: None,
+                        label: None,
+                        active: false,
+                        primary: false,
+                        danger: false,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(28.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, window, cx| explorer.prompt_new_file(window, cx)),
+                )
+                .aria_label("New file"),
+                "New file",
+                None,
+                theme,
+            ))
             .child(vertical_divider(theme, px(16.0)))
             .child(with_tooltip(
                 fluent_action_button(

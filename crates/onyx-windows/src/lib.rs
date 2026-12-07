@@ -74,8 +74,9 @@ pub use recycle_bin::{
     restore_recycle_bin_items,
 };
 pub use shell::{
-    TerminalProfile, launch_terminal, launch_terminal_with_profile, open_file, open_with_dialog,
-    recycle_paths, show_properties_dialog,
+    FolderApp, TerminalProfile, discover_installed_folder_apps, launch_folder_in_app,
+    launch_terminal, launch_terminal_with_profile, open_file, open_with_dialog, recycle_paths,
+    set_desktop_wallpaper, set_lock_screen_wallpaper, show_properties_dialog,
 };
 pub use single_instance::{
     IpcCommand, SingleInstanceServer, default_ipc_pipe_name, focus_window,

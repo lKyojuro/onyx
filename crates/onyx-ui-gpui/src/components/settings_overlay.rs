@@ -21,9 +21,64 @@ use onyx_config::{FolderSizeMode, SplitOrientation, UiDensity};
 use onyx_core::{GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
-const CARD_WIDTH: f32 = 640.0;
-const CARD_HEIGHT: f32 = 620.0;
+const CARD_WIDTH: f32 = 960.0;
+const CARD_HEIGHT: f32 = 720.0;
+const SIDEBAR_WIDTH: f32 = 196.0;
 const SETTINGS_LAYER: usize = 24;
+
+/// Active category tab in the Settings dialog sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Browsing,
+    Search,
+    Shortcuts,
+    System,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Browsing,
+        Self::Search,
+        Self::Shortcuts,
+        Self::System,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Browsing => "Browsing",
+            Self::Search => "Search",
+            Self::Shortcuts => "Shortcuts",
+            Self::System => "System",
+        }
+    }
+
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Theme, accent color, density, and default view layout.",
+            Self::Browsing => "Visibility, split panes, workspace presets, and folder sizes.",
+            Self::Search => "Background FTS5/USN indexing and excluded folders.",
+            Self::Shortcuts => "Customize single hotkeys and 2-key chord sequences.",
+            Self::System => "Terminal profile, background tray, startup, and shell defaults.",
+        }
+    }
+
+    #[must_use]
+    pub const fn glyph(self) -> OnyxGlyph {
+        match self {
+            Self::Appearance => OnyxGlyph::Sun,
+            Self::Browsing => OnyxGlyph::Folder,
+            Self::Search => OnyxGlyph::Search,
+            Self::Shortcuts => OnyxGlyph::Command,
+            Self::System => OnyxGlyph::Settings,
+        }
+    }
+}
 /// Number of excluded index folders rendered before the list is elided.
 pub const MAX_VISIBLE_EXCLUDED_DIRS: usize = 3;
 
@@ -108,17 +163,6 @@ pub const fn view_label(mode: ViewMode) -> &'static str {
         ViewMode::Grid => "Grid",
         ViewMode::Details | ViewMode::List => "Details",
     }
-}
-
-fn section(title: &str, theme: OnyxTheme) -> impl IntoElement {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(6.0))
-        .text_size(FONT_XS)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.accent_bright())
-        .child(title.to_string())
 }
 
 fn settings_row(
@@ -741,108 +785,83 @@ pub fn render_settings_overlay(
         );
     }
 
+    let active_tab = view.settings_tab;
+
     let mut body = div()
         .id("settings-body")
         .flex()
         .flex_col()
-        .w_full()
         .flex_1()
+        .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_y_scroll()
         .p(px(18.0))
         .gap(px(10.0))
-        .child(section("APPEARANCE", theme))
-        .child(settings_row(
-            "Theme",
-            "Choose Dark, OLED, Light, Umbra, or follow the Windows app theme.",
-            theme,
-            theme_controls,
-        ))
-        .child(settings_row(
-            "Accent color",
-            "Follow Windows accent or pick a highlight color.",
-            theme,
-            accent_controls,
-        ))
-        .child(settings_row(
-            "Custom theme (.toml)",
-            "Load user color palettes from <config_dir>/themes/*.toml.",
-            theme,
-            custom_theme_controls,
-        ))
-        .child(settings_row(
-            "Default view",
-            "Layout used when a folder opens.",
-            theme,
-            view_controls,
-        ))
-        .child(settings_row(
-            "Grid icon size",
-            "Adjust folder and thumbnail size in Grid view (or Ctrl + Wheel).",
-            theme,
-            grid_size_controls,
-        ))
-        .child(settings_row(
-            "Row density",
-            "Control vertical row height and spacing in Details view.",
-            theme,
-            density_controls,
-        ))
-        .child(section("BROWSING", theme))
-        .child(settings_row(
-            "Hidden files",
-            "Show files and folders marked hidden.",
-            theme,
-            hidden_controls,
-        ))
-        .child(settings_row(
-            "Protected system files",
-            "Also list protected operating-system files.",
-            theme,
-            system_controls,
-        ))
-        .child(settings_row(
-            "Preview pane",
-            "Dock the preview beside the file panes.",
-            theme,
-            preview_controls,
-        ))
-        .child(settings_row(
-            "Dual pane by default",
-            "Start every window with two file panes.",
-            theme,
-            dual_controls,
-        ))
-        .child(settings_row(
-            "Split orientation",
-            "Arrange dual panes side-by-side (Vertical) or top/bottom (Horizontal).",
-            theme,
-            vec![
-                fluent_chip(
-                    "settings-split-vertical".into(),
-                    "Vertical",
-                    view.split_orientation == SplitOrientation::Vertical,
-                    true,
-                    theme,
-                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                        explorer.set_split_orientation(SplitOrientation::Vertical, cx);
-                    }))),
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .pb(px(6.0))
+                .border_b_1()
+                .border_color(theme.border_subtle())
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(FONT_LG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary())
+                        .child(active_tab.label()),
                 )
-                .into_any_element(),
-                fluent_chip(
-                    "settings-split-horizontal".into(),
-                    "Horizontal",
-                    view.split_orientation == SplitOrientation::Horizontal,
-                    true,
+                .child(
+                    div()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(active_tab.subtitle()),
+                ),
+        );
+
+    match active_tab {
+        SettingsTab::Appearance => {
+            body = body
+                .child(settings_row(
+                    "Theme",
+                    "Choose Dark, OLED, Light, Umbra, or follow the Windows app theme.",
                     theme,
-                    Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                        explorer.set_split_orientation(SplitOrientation::Horizontal, cx);
-                    }))),
-                )
-                .into_any_element(),
-            ],
-        ))
-        .child({
+                    theme_controls,
+                ))
+                .child(settings_row(
+                    "Accent color",
+                    "Follow Windows accent or pick a highlight color.",
+                    theme,
+                    accent_controls,
+                ))
+                .child(settings_row(
+                    "Custom theme (.toml)",
+                    "Load user color palettes from <config_dir>/themes/*.toml.",
+                    theme,
+                    custom_theme_controls,
+                ))
+                .child(settings_row(
+                    "Default view",
+                    "Layout used when a folder opens.",
+                    theme,
+                    view_controls,
+                ))
+                .child(settings_row(
+                    "Grid icon size",
+                    "Adjust folder and thumbnail size in Grid view (or Ctrl + Wheel).",
+                    theme,
+                    grid_size_controls,
+                ))
+                .child(settings_row(
+                    "Row density",
+                    "Control vertical row height and spacing in Details view.",
+                    theme,
+                    density_controls,
+                ));
+        }
+        SettingsTab::Browsing => {
             let mut preset_controls: Vec<AnyElement> = vec![
                 fluent_chip(
                     "settings-preset-focus".into(),
@@ -928,288 +947,444 @@ pub fn render_settings_overlay(
                     .into_any_element(),
                 );
             }
-            settings_row(
-                "Workspace layouts",
-                "Switch panel layouts or save the active arrangement.",
-                theme,
-                preset_controls,
-            )
-        })
-        .child(settings_row(
-            "Folder sizes",
-            "Auto scans folders automatically; On Demand uses cache until requested.",
-            theme,
-            size_controls,
-        ))
-        .child(section("TOOLS", theme))
-        .child(settings_row(
-            "Default terminal",
-            "Profile used by Open Terminal and the context menu.",
-            theme,
-            terminal_controls
-                .into_iter()
-                .chain(terminal_cycle_controls)
-                .collect(),
-        ))
-        .child(section("SYSTEM", theme))
-        .child(settings_row(
-            "Default file manager",
-            "Open folders and drives in Onyx by default (reversible per-user).",
-            theme,
-            default_explorer_controls,
-        ))
-        .child(settings_row(
-            "Intercept Win+E",
-            "Launch Onyx instead of File Explorer on Win+E (reversible per-user HKCU CLSID).",
-            theme,
-            win_e_intercept_controls,
-        ))
-        .child(settings_row(
-            "Windows Explorer rollback",
-            "1-click restore removing all per-user default manager and Win+E overrides.",
-            theme,
-            rollback_controls,
-        ))
-        .child(settings_row(
-            "Keep running in background",
-            "Hide to the system tray on close for instant reopen.",
-            theme,
-            keep_background_controls,
-        ))
-        .child(settings_row(
-            "Launch at startup",
-            "Start Onyx silently in the system tray at Windows sign-in.",
-            theme,
-            launch_startup_controls,
-        ))
-        .child(section("SEARCH INDEXING", theme))
-        .child(settings_row(
-            "Indexed search",
-            "Keep a persistent index in the folder tree and search beyond the open folder.",
-            theme,
-            indexed_search_controls,
-        ))
-        .child(settings_row(
-            "Excluded index folders",
-            "Folders the background indexer must skip.",
-            theme,
-            excluded_controls,
-        ))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(FONT_XS)
-                .text_color(theme.text_muted())
-                .child(view.index_status.label()),
-        );
 
-    if !excluded_labels.is_empty() {
-        let mut list = div()
-            .id("settings-excluded-list")
-            .role(Role::List)
-            .aria_label("Excluded index folders")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w_full()
-            .gap(px(4.0))
-            .pl(px(4.0));
-        for label in excluded_labels {
-            let remove_focus = ring.slot();
-            list = list.child(
-                div()
-                    .id(format!("settings-excluded-{label}"))
-                    .role(Role::ListItem)
-                    .aria_label(format!("Excluded folder {label}"))
+            body = body
+                .child(settings_row(
+                    "Hidden files",
+                    "Show files and folders marked hidden.",
+                    theme,
+                    hidden_controls,
+                ))
+                .child(settings_row(
+                    "Protected system files",
+                    "Also list protected operating-system files.",
+                    theme,
+                    system_controls,
+                ))
+                .child(settings_row(
+                    "Preview pane",
+                    "Dock the preview beside the file panes.",
+                    theme,
+                    preview_controls,
+                ))
+                .child(settings_row(
+                    "Dual pane by default",
+                    "Start every window with two file panes.",
+                    theme,
+                    dual_controls,
+                ))
+                .child(settings_row(
+                    "Split orientation",
+                    "Arrange dual panes side-by-side (Vertical) or top/bottom (Horizontal).",
+                    theme,
+                    vec![
+                        fluent_chip(
+                            "settings-split-vertical".into(),
+                            "Vertical",
+                            view.split_orientation == SplitOrientation::Vertical,
+                            true,
+                            theme,
+                            Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                                explorer.set_split_orientation(SplitOrientation::Vertical, cx);
+                            }))),
+                        )
+                        .into_any_element(),
+                        fluent_chip(
+                            "settings-split-horizontal".into(),
+                            "Horizontal",
+                            view.split_orientation == SplitOrientation::Horizontal,
+                            true,
+                            theme,
+                            Some(Box::new(cx.listener(|explorer, _, _, cx| {
+                                explorer.set_split_orientation(SplitOrientation::Horizontal, cx);
+                            }))),
+                        )
+                        .into_any_element(),
+                    ],
+                ))
+                .child(settings_row(
+                    "Workspace layouts",
+                    "Switch panel layouts or save the active arrangement.",
+                    theme,
+                    preset_controls,
+                ))
+                .child(settings_row(
+                    "Folder sizes",
+                    "Auto scans folders automatically; On Demand uses cache until requested.",
+                    theme,
+                    size_controls,
+                ));
+        }
+        SettingsTab::Search => {
+            body = body
+                .child(settings_row(
+                    "Indexed search",
+                    "Keep a persistent index in the folder tree and search beyond the open folder.",
+                    theme,
+                    indexed_search_controls,
+                ))
+                .child(settings_row(
+                    "Excluded index folders",
+                    "Folders the background indexer must skip.",
+                    theme,
+                    excluded_controls,
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(view.index_status.label()),
+                );
+
+            if !excluded_labels.is_empty() {
+                let mut list = div()
+                    .id("settings-excluded-list")
+                    .role(Role::List)
+                    .aria_label("Excluded index folders")
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
                     .flex_shrink_0()
-                    .gap(px(6.0))
                     .w_full()
-                    .h(px(22.0))
-                    .px(px(6.0))
-                    .rounded(RADIUS_SM)
-                    .bg(theme.bg_input())
-                    .child(
+                    .gap(px(4.0))
+                    .pl(px(4.0));
+                for label in excluded_labels {
+                    let remove_focus = ring.slot();
+                    list = list.child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(FONT_XS)
-                            .text_color(theme.text_secondary())
-                            .child(label.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(format!("settings-remove-excluded-{label}"))
-                            .role(Role::Button)
-                            .aria_label(format!("Remove excluded folder {label}"))
-                            .track_focus(&remove_focus)
-                            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                            .id(format!("settings-excluded-{label}"))
+                            .role(Role::ListItem)
+                            .aria_label(format!("Excluded folder {label}"))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .flex_shrink_0()
+                            .gap(px(6.0))
+                            .w_full()
+                            .h(px(22.0))
+                            .px(px(6.0))
                             .rounded(RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(theme.danger_bg()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |explorer, _, _, cx| {
-                                    explorer.remove_excluded_index_dir(Path::new(&label), cx);
-                                }),
+                            .bg(theme.bg_input())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(FONT_XS)
+                                    .text_color(theme.text_secondary())
+                                    .child(label.clone()),
                             )
-                            .child(render_glyph(OnyxGlyph::Close, px(10.0), theme.text_muted())),
-                    ),
-            );
+                            .child(
+                                div()
+                                    .id(format!("settings-remove-excluded-{label}"))
+                                    .role(Role::Button)
+                                    .aria_label(format!("Remove excluded folder {label}"))
+                                    .track_focus(&remove_focus)
+                                    .focus_visible(move |style| {
+                                        a11y::focus_ring_style(theme, style)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(theme.danger_bg()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |explorer, _, _, cx| {
+                                            explorer
+                                                .remove_excluded_index_dir(Path::new(&label), cx);
+                                        }),
+                                    )
+                                    .child(render_glyph(
+                                        OnyxGlyph::Close,
+                                        px(10.0),
+                                        theme.text_muted(),
+                                    )),
+                            ),
+                    );
+                }
+                if hidden_excluded > 0 {
+                    list = list.child(
+                        div()
+                            .text_size(FONT_XS)
+                            .text_color(theme.text_muted())
+                            .child(format!("+{hidden_excluded} more")),
+                    );
+                }
+                body = body.child(list);
+            }
         }
-        if hidden_excluded > 0 {
-            list = list.child(
-                div()
-                    .text_size(FONT_XS)
-                    .text_color(theme.text_muted())
-                    .child(format!("+{hidden_excluded} more")),
-            );
+        SettingsTab::Shortcuts => {
+            let shortcut_items: &[(&str, &str, &str)] = &[
+                (
+                    "toggle-flatten",
+                    "Flattened subfolder view",
+                    "Flatten subdirectories into one searchable list",
+                ),
+                (
+                    "batch-rename",
+                    "Batch rename",
+                    "Open multi-file batch rename modal",
+                ),
+                ("dual", "Dual pane split", "Toggle side-by-side file panes"),
+                (
+                    "sidebar",
+                    "Toggle sidebar",
+                    "Show or hide the navigation sidebar",
+                ),
+                (
+                    "preview",
+                    "Toggle preview pane",
+                    "Show or hide the inspector panel",
+                ),
+                (
+                    "go-home",
+                    "Go Home",
+                    "2-key chord or shortcut to Home folder",
+                ),
+                (
+                    "go-downloads",
+                    "Go Downloads",
+                    "2-key chord or shortcut to Downloads",
+                ),
+                (
+                    "go-desktop",
+                    "Go Desktop",
+                    "2-key chord or shortcut to Desktop",
+                ),
+                (
+                    "go-documents",
+                    "Go Documents",
+                    "2-key chord or shortcut to Documents",
+                ),
+                (
+                    "go-top",
+                    "Jump to top",
+                    "Select the first entry in the active pane",
+                ),
+                (
+                    "go-bottom",
+                    "Jump to bottom",
+                    "Select the last entry in the active pane",
+                ),
+            ];
+
+            for (cmd_id, label, desc) in shortcut_items {
+                let cmd_id_str = (*cmd_id).to_string();
+                let is_capturing = view.capturing_hotkey_for.as_deref() == Some(*cmd_id);
+                let has_override = view.config.keybindings.overrides.contains_key(*cmd_id);
+                let key_label = if is_capturing {
+                    "Press key… (Esc cancel)".to_string()
+                } else {
+                    view.config
+                        .keybindings
+                        .effective_label(cmd_id)
+                        .unwrap_or_else(|| "Unbound".to_string())
+                };
+                let rebind_focus = ring.slot();
+                let cmd_for_capture = cmd_id_str.clone();
+                let mut row_controls: Vec<AnyElement> = vec![
+                    fluent_chip(
+                        format!("settings-hotkey-{cmd_id}").into(),
+                        &key_label,
+                        is_capturing,
+                        true,
+                        theme,
+                        Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                            explorer.start_hotkey_capture(cmd_for_capture.clone(), cx);
+                        }))),
+                    )
+                    .aria_label(format!("Rebind {label} shortcut"))
+                    .track_focus(&rebind_focus)
+                    .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                    .into_any_element(),
+                ];
+                if has_override {
+                    let cmd_for_reset = cmd_id_str;
+                    row_controls.push(
+                        fluent_chip(
+                            format!("settings-hotkey-reset-{cmd_id}").into(),
+                            "Reset",
+                            false,
+                            true,
+                            theme,
+                            Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                                explorer.reset_single_hotkey(&cmd_for_reset, cx);
+                            }))),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                body = body.child(settings_row(label, desc, theme, row_controls));
+            }
+
+            if !view.config.keybindings.overrides.is_empty() {
+                let reset_all_focus = ring.slot();
+                body = body.child(settings_row(
+                    "Reset custom shortcuts",
+                    "Restore all keyboard shortcuts and chord sequences to defaults.",
+                    theme,
+                    vec![
+                        fluent_action_button(
+                            ActionButtonProps {
+                                id: "settings-hotkey-reset-all".into(),
+                                glyph: None,
+                                trailing_glyph: None,
+                                label: Some("Reset Defaults"),
+                                active: false,
+                                primary: false,
+                                danger: true,
+                                enabled: true,
+                                compact: true,
+                                min_width: px(96.0),
+                            },
+                            theme,
+                            cx.listener(|explorer, _, _, cx| explorer.reset_all_hotkeys(cx)),
+                        )
+                        .track_focus(&reset_all_focus)
+                        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+                        .into_any_element(),
+                    ],
+                ));
+            }
         }
-        body = body.child(list);
+        SettingsTab::System => {
+            body = body
+                .child(settings_row(
+                    "Default terminal",
+                    "Profile used by Open Terminal and the context menu.",
+                    theme,
+                    terminal_controls
+                        .into_iter()
+                        .chain(terminal_cycle_controls)
+                        .collect(),
+                ))
+                .child(settings_row(
+                    "Keep running in background",
+                    "Hide to the system tray on close for instant reopen.",
+                    theme,
+                    keep_background_controls,
+                ))
+                .child(settings_row(
+                    "Launch at startup",
+                    "Start Onyx silently in the system tray at Windows sign-in.",
+                    theme,
+                    launch_startup_controls,
+                ))
+                .child(settings_row(
+                    "Default file manager",
+                    "Open folders and drives in Onyx by default (reversible per-user).",
+                    theme,
+                    default_explorer_controls,
+                ))
+                .child(settings_row(
+                    "Intercept Win+E (Legacy HKCU)",
+                    "Registry override — ignored on some Windows 11 24H2+ builds.",
+                    theme,
+                    win_e_intercept_controls,
+                ))
+                .child(settings_row(
+                    "Windows Explorer rollback",
+                    "1-click restore removing all per-user default manager and Win+E overrides.",
+                    theme,
+                    rollback_controls,
+                ));
+        }
     }
 
-    body = body.child(section("KEYBOARD SHORTCUTS", theme));
-    let shortcut_items: &[(&str, &str, &str)] = &[
-        (
-            "toggle-flatten",
-            "Flattened subfolder view",
-            "Flatten subdirectories into one searchable list",
-        ),
-        (
-            "batch-rename",
-            "Batch rename",
-            "Open multi-file batch rename modal",
-        ),
-        ("dual", "Dual pane split", "Toggle side-by-side file panes"),
-        (
-            "sidebar",
-            "Toggle sidebar",
-            "Show or hide the navigation sidebar",
-        ),
-        (
-            "preview",
-            "Toggle preview pane",
-            "Show or hide the inspector panel",
-        ),
-        (
-            "go-home",
-            "Go Home",
-            "2-key chord or shortcut to Home folder",
-        ),
-        (
-            "go-downloads",
-            "Go Downloads",
-            "2-key chord or shortcut to Downloads",
-        ),
-        (
-            "go-desktop",
-            "Go Desktop",
-            "2-key chord or shortcut to Desktop",
-        ),
-        (
-            "go-documents",
-            "Go Documents",
-            "2-key chord or shortcut to Documents",
-        ),
-        (
-            "go-top",
-            "Jump to top",
-            "Select the first entry in the active pane",
-        ),
-        (
-            "go-bottom",
-            "Jump to bottom",
-            "Select the last entry in the active pane",
-        ),
-    ];
+    let mut nav_rail = div()
+        .id("settings-nav-rail")
+        .role(Role::TabList)
+        .aria_label("Settings categories")
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w(px(SIDEBAR_WIDTH))
+        .h_full()
+        .p(px(10.0))
+        .gap(px(4.0))
+        .border_r_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_surface());
 
-    for (cmd_id, label, desc) in shortcut_items {
-        let cmd_id_str = (*cmd_id).to_string();
-        let is_capturing = view.capturing_hotkey_for.as_deref() == Some(*cmd_id);
-        let has_override = view.config.keybindings.overrides.contains_key(*cmd_id);
-        let key_label = if is_capturing {
-            "Press key… (Esc cancel)".to_string()
-        } else {
-            view.config
-                .keybindings
-                .effective_label(cmd_id)
-                .unwrap_or_else(|| "Unbound".to_string())
-        };
-        let rebind_focus = ring.slot();
-        let cmd_for_capture = cmd_id_str.clone();
-        let mut row_controls: Vec<AnyElement> = vec![
-            fluent_chip(
-                format!("settings-hotkey-{cmd_id}").into(),
-                &key_label,
-                is_capturing,
-                true,
-                theme,
-                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
-                    explorer.start_hotkey_capture(cmd_for_capture.clone(), cx);
-                }))),
-            )
-            .aria_label(format!("Rebind {label} shortcut"))
-            .track_focus(&rebind_focus)
-            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
-            .into_any_element(),
-        ];
-        if has_override {
-            let cmd_for_reset = cmd_id_str;
-            row_controls.push(
-                fluent_chip(
-                    format!("settings-hotkey-reset-{cmd_id}").into(),
-                    "Reset",
-                    false,
-                    true,
-                    theme,
-                    Some(Box::new(cx.listener(move |explorer, _, _, cx| {
-                        explorer.reset_single_hotkey(&cmd_for_reset, cx);
-                    }))),
-                )
-                .into_any_element(),
-            );
-        }
-        body = body.child(settings_row(label, desc, theme, row_controls));
-    }
-
-    if !view.config.keybindings.overrides.is_empty() {
-        let reset_all_focus = ring.slot();
-        body = body.child(settings_row(
-            "Reset custom shortcuts",
-            "Restore all keyboard shortcuts and chord sequences to defaults.",
-            theme,
-            vec![
-                fluent_action_button(
-                    ActionButtonProps {
-                        id: "settings-hotkey-reset-all".into(),
-                        glyph: None,
-                        trailing_glyph: None,
-                        label: Some("Reset Defaults"),
-                        active: false,
-                        primary: false,
-                        danger: true,
-                        enabled: true,
-                        compact: true,
-                        min_width: px(96.0),
-                    },
-                    theme,
-                    cx.listener(|explorer, _, _, cx| explorer.reset_all_hotkeys(cx)),
-                )
-                .track_focus(&reset_all_focus)
+    for tab in SettingsTab::ALL {
+        let is_active = tab == active_tab;
+        let tab_focus = ring.slot();
+        nav_rail = nav_rail.child(
+            div()
+                .id(format!("settings-tab-{}", tab.label()))
+                .role(Role::Tab)
+                .aria_label(tab.label())
+                .aria_selected(is_active)
+                .track_focus(&tab_focus)
                 .focus_visible(move |style| a11y::focus_ring_style(theme, style))
-                .into_any_element(),
-            ],
-        ));
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(RADIUS_MD)
+                .cursor_pointer()
+                .bg(if is_active {
+                    theme.bg_selected()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .border_1()
+                .border_color(if is_active {
+                    theme.accent_subtle()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(move |s| if is_active { s } else { s.bg(theme.bg_hover()) })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |explorer, _, _, cx| {
+                        explorer.set_settings_tab(tab, cx);
+                    }),
+                )
+                .child(render_glyph(
+                    tab.glyph(),
+                    px(15.0),
+                    if is_active {
+                        theme.accent_bright()
+                    } else {
+                        theme.text_secondary()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(FONT_SM)
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            theme.text_primary()
+                        } else {
+                            theme.text_secondary()
+                        })
+                        .child(tab.label()),
+                ),
+        );
     }
+
+    let content_split = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .w_full()
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(nav_rail)
+        .child(body);
 
     let header = div()
         .flex()
@@ -1325,7 +1500,7 @@ pub fn render_settings_overlay(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body);
+        .child(content_split);
 
     if theme.is_celestial() {
         card = card.child(
@@ -1357,6 +1532,9 @@ pub fn render_settings_overlay(
                         explorer.close_settings(window, cx);
                     }),
                 )
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .child(card),
         )
         .with_priority(SETTINGS_LAYER),

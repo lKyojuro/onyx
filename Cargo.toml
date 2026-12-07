@@ -114,10 +114,25 @@ opt-level = 2
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+# Keep hot-path core/filesystem/search/transfer crates at opt-level = 3 while the
+# large UI, GPUI, SQLite, and archive dependency graph stays size-optimized for
+# faster cold-start paging and smaller release binaries.
+[profile.release.package.onyx-core]
+opt-level = 3
+
+[profile.release.package.onyx-fs]
+opt-level = 3
+
+[profile.release.package.onyx-search]
+opt-level = 3
+
+[profile.release.package.onyx-operations]
+opt-level = 3
 
 [profile.release-fast]
 inherits = "release"

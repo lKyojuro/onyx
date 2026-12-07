@@ -10,13 +10,15 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
     FileOperation, IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
     SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNORMAL, SystemParametersInfoW,
+};
 use windows::core::PCWSTR;
 
 /// Opens a file or folder with its registered default Windows shell handler (`ShellExecuteW`).
@@ -77,6 +79,92 @@ pub fn open_with_dialog(path: &Path) -> OnyxResult<()> {
                 path.display()
             ),
         })
+}
+
+/// Sets the Windows desktop wallpaper to `path` via `SystemParametersInfoW(SPI_SETDESKWALLPAPER)`.
+pub fn set_desktop_wallpaper(path: &Path) -> OnyxResult<()> {
+    if !path.is_file() {
+        return Err(OnyxError::NotFound {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_display = normalize_display_path(&resolved);
+    let mut path_w = to_wide_null(OsStr::new(&path_display));
+
+    // SAFETY: `path_w` is a null-terminated UTF-16 image path outliving `SystemParametersInfoW`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(path_w.as_mut_ptr().cast::<std::ffi::c_void>()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|err| OnyxError::Platform {
+        message: format!(
+            "Failed to set desktop background to '{}': {err}",
+            path.display()
+        ),
+    })
+}
+
+/// Sets the Windows 10/11 Lock Screen image to `path` via the per-user WinRT
+/// `Windows.System.UserProfile.LockScreen::SetImageFileAsync` API (no admin required).
+pub fn set_lock_screen_wallpaper(path: &Path) -> OnyxResult<()> {
+    if !path.is_file() {
+        return Err(OnyxError::NotFound {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_display = normalize_display_path(&resolved);
+    const SCRIPT: &str = concat!(
+        "$ErrorActionPreference='Stop';",
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;",
+        "$asTaskG=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];",
+        "$asTaskA=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'})[0];",
+        "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]|Out-Null;",
+        "[Windows.System.UserProfile.LockScreen,Windows.System.UserProfile,ContentType=WindowsRuntime]|Out-Null;",
+        "$ft=$asTaskG.MakeGenericMethod([Windows.Storage.StorageFile]).Invoke($null,@([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:ONYX_LOCKSCREEN_PATH)));",
+        "$ft.Wait(-1)|Out-Null;",
+        "$lt=$asTaskA.Invoke($null,@([Windows.System.UserProfile.LockScreen]::SetImageFileAsync($ft.Result)));",
+        "$lt.Wait(-1)|Out-Null;"
+    );
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("ONYX_LOCKSCREEN_PATH", &path_display)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .map_err(|err| OnyxError::Platform {
+            message: format!("Failed to invoke WinRT LockScreen API: {err}"),
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(OnyxError::Platform {
+            message: if stderr.is_empty() {
+                format!(
+                    "Setting lock screen image failed (exit code {:?})",
+                    output.status.code()
+                )
+            } else {
+                format!("Setting lock screen image failed: {stderr}")
+            },
+        })
+    }
 }
 
 /// Displays the native Windows Shell Properties dialog for `path`.
@@ -263,6 +351,184 @@ fn recycle_paths_sta(paths: &[String]) -> OnyxResult<()> {
         });
     }
 
+    Ok(())
+}
+
+/// An installed external application capable of opening a directory (e.g. Antigravity, VS Code, Zed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderApp {
+    pub id: String,
+    pub label: String,
+    pub executable: PathBuf,
+    pub extra_args: Vec<String>,
+}
+
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_known_locations(relative_paths: &[(&str, &str)]) -> Option<PathBuf> {
+    for (env_key, rel) in relative_paths {
+        if let Some(base) = std::env::var_os(env_key) {
+            let candidate = PathBuf::from(base).join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers installed external editors/IDEs that can open a directory on Windows,
+/// plus Windows Explorer as a built-in fallback. Safe to call off the UI thread.
+#[must_use]
+pub fn discover_installed_folder_apps() -> Vec<FolderApp> {
+    struct Probe {
+        id: &'static str,
+        label: &'static str,
+        path_names: &'static [&'static str],
+        known: &'static [(&'static str, &'static str)],
+    }
+
+    const PROBES: &[Probe] = &[
+        Probe {
+            id: "antigravity",
+            label: "Antigravity",
+            path_names: &["agy.exe", "agy.cmd", "Antigravity.exe"],
+            known: &[
+                ("LOCALAPPDATA", r"agy\bin\agy.exe"),
+                ("LOCALAPPDATA", r"Programs\Antigravity\Antigravity.exe"),
+            ],
+        },
+        Probe {
+            id: "vscode",
+            label: "VS Code",
+            path_names: &["code.cmd", "code.exe", "Code.exe"],
+            known: &[
+                ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
+                ("ProgramFiles", r"Microsoft VS Code\Code.exe"),
+            ],
+        },
+        Probe {
+            id: "vscode-insiders",
+            label: "VS Code Insiders",
+            path_names: &["code-insiders.cmd", "Code - Insiders.exe"],
+            known: &[(
+                "LOCALAPPDATA",
+                r"Programs\Microsoft VS Code Insiders\Code - Insiders.exe",
+            )],
+        },
+        Probe {
+            id: "cursor",
+            label: "Cursor",
+            path_names: &["cursor.cmd", "Cursor.exe"],
+            known: &[("LOCALAPPDATA", r"Programs\cursor\Cursor.exe")],
+        },
+        Probe {
+            id: "windsurf",
+            label: "Windsurf",
+            path_names: &["windsurf.cmd", "Windsurf.exe"],
+            known: &[("LOCALAPPDATA", r"Programs\Windsurf\Windsurf.exe")],
+        },
+        Probe {
+            id: "zed",
+            label: "Zed",
+            path_names: &["zed.exe", "Zed.exe"],
+            known: &[("LOCALAPPDATA", r"Programs\Zed\bin\Zed.exe")],
+        },
+        Probe {
+            id: "sublime",
+            label: "Sublime Text",
+            path_names: &["subl.exe", "sublime_text.exe"],
+            known: &[("ProgramFiles", r"Sublime Text\subl.exe")],
+        },
+        Probe {
+            id: "rustrover",
+            label: "RustRover",
+            path_names: &["rustrover64.exe", "rustrover.cmd", "rustrover.bat"],
+            known: &[],
+        },
+        Probe {
+            id: "idea",
+            label: "IntelliJ IDEA",
+            path_names: &["idea64.exe", "idea.cmd", "idea.bat"],
+            known: &[],
+        },
+    ];
+
+    let mut apps = Vec::new();
+    for probe in PROBES {
+        // Prefer direct known `.exe` over `.cmd` shims where available, otherwise PATH.
+        let resolved =
+            find_in_known_locations(probe.known).or_else(|| find_on_path(probe.path_names));
+        if let Some(executable) = resolved {
+            apps.push(FolderApp {
+                id: probe.id.to_string(),
+                label: probe.label.to_string(),
+                executable,
+                extra_args: Vec::new(),
+            });
+        }
+    }
+
+    apps.push(FolderApp {
+        id: "explorer".to_string(),
+        label: "Windows Explorer".to_string(),
+        executable: PathBuf::from("explorer.exe"),
+        extra_args: Vec::new(),
+    });
+
+    apps
+}
+
+/// Launches `executable` with `extra_args` and `dir` as the target directory.
+/// `.cmd` / `.bat` shims are invoked via `cmd.exe /C` with `CREATE_NO_WINDOW`
+/// so no console window flashes on screen.
+pub fn launch_folder_in_app(
+    dir: &Path,
+    executable: &Path,
+    extra_args: &[String],
+) -> OnyxResult<()> {
+    if !dir.exists() {
+        return Err(OnyxError::NotFound {
+            path: dir.to_path_buf(),
+        });
+    }
+
+    let dir_display = normalize_display_path(dir);
+    let is_batch = executable
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+
+    let mut cmd = if is_batch {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(executable);
+        c.creation_flags(CREATE_NO_WINDOW.0);
+        c
+    } else {
+        Command::new(executable)
+    };
+
+    cmd.args(extra_args)
+        .arg(&dir_display)
+        .spawn()
+        .map_err(|err| OnyxError::Platform {
+            message: format!(
+                "Failed to open '{}' in '{}': {err}",
+                dir.display(),
+                executable.display()
+            ),
+        })?;
     Ok(())
 }
 

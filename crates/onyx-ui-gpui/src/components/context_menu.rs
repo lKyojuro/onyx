@@ -20,6 +20,20 @@ const SEPARATOR_HEIGHT: f32 = 9.0;
 const MENU_PADDING: f32 = 10.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
 
+/// Returns `true` when `path` has an image file extension supported by Windows
+/// desktop wallpaper and lock screen APIs.
+#[must_use]
+pub fn is_wallpaper_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "bmp" | "dib" | "gif" | "tif" | "tiff" | "webp"
+            )
+        })
+}
+
 /// Target of an open context menu (item, pane background, Recycle Bin, or Details column header).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextMenuTarget {
@@ -54,6 +68,8 @@ pub enum ContextMenuAction {
     Open,
     OpenInNewTab,
     OpenWith,
+    SetDesktopWallpaper,
+    SetLockScreenWallpaper,
     Cut,
     Copy,
     Paste,
@@ -66,11 +82,13 @@ pub enum ContextMenuAction {
     ToggleTag(FileTag),
     ClearTags,
     OpenInTerminal,
+    OpenInFolderApp(usize),
     Properties,
     RecycleBin,
     Restore,
     EmptyRecycleBin,
     NewFolder,
+    NewFile,
     CalculateFolderSizes,
     Refresh,
     ShowMoreOptions,
@@ -89,6 +107,7 @@ pub struct ContextMenuState {
     pub anchor_y: f32,
     pub can_paste: bool,
     pub focused_index: Option<usize>,
+    pub folder_apps: Vec<(usize, String)>,
 }
 
 impl ContextMenuState {
@@ -106,16 +125,32 @@ impl ContextMenuState {
             anchor_y,
             can_paste,
             focused_index: None,
+            folder_apps: Vec::new(),
         }
+    }
+
+    /// Attaches the discovered/configured "Open in <App>" entries for directory menus.
+    #[must_use]
+    pub fn with_folder_apps(mut self, folder_apps: Vec<(usize, String)>) -> Self {
+        self.folder_apps = folder_apps;
+        self
     }
 
     /// Returns the ordered list of actionable entries for keyboard navigation.
     #[must_use]
     pub fn actionable_items(&self) -> Vec<MenuItemSpec> {
-        build_menu_entries(&self.target, self.can_paste)
+        build_menu_entries_with_apps(&self.target, self.can_paste, &self.folder_apps)
             .into_iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Item(spec) => Some(spec),
+                MenuEntry::AppItem { app_index, .. } => Some(MenuItemSpec {
+                    action: ContextMenuAction::OpenInFolderApp(app_index),
+                    label: "Open in App",
+                    glyph: OnyxGlyph::ArrowUpRight,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }),
                 MenuEntry::TagStrip(_) | MenuEntry::Separator => None,
             })
             .collect()
@@ -172,11 +207,21 @@ pub struct MenuItemSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuEntry {
     Item(MenuItemSpec),
+    AppItem { app_index: usize, label: String },
     TagStrip(PathBuf),
     Separator,
 }
 
+#[cfg(test)]
 fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEntry> {
+    build_menu_entries_with_apps(target, can_paste, &[])
+}
+
+fn build_menu_entries_with_apps(
+    target: &ContextMenuTarget,
+    can_paste: bool,
+    folder_apps: &[(usize, String)],
+) -> Vec<MenuEntry> {
     match target {
         ContextMenuTarget::Item { path, is_dir, .. } => {
             let mut entries = Vec::with_capacity(20);
@@ -197,15 +242,34 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                     enabled: true,
                     danger: false,
                 }));
+            } else {
+                entries.push(MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::OpenWith,
+                    label: "Open With...",
+                    glyph: OnyxGlyph::File,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }));
+                if is_wallpaper_image_path(path) {
+                    entries.push(MenuEntry::Item(MenuItemSpec {
+                        action: ContextMenuAction::SetDesktopWallpaper,
+                        label: "Set as Desktop Background",
+                        glyph: OnyxGlyph::Image,
+                        shortcut: None,
+                        enabled: true,
+                        danger: false,
+                    }));
+                    entries.push(MenuEntry::Item(MenuItemSpec {
+                        action: ContextMenuAction::SetLockScreenWallpaper,
+                        label: "Set as Lock Screen",
+                        glyph: OnyxGlyph::Desktop,
+                        shortcut: None,
+                        enabled: true,
+                        danger: false,
+                    }));
+                }
             }
-            entries.push(MenuEntry::Item(MenuItemSpec {
-                action: ContextMenuAction::OpenWith,
-                label: "Open With...",
-                glyph: OnyxGlyph::File,
-                shortcut: None,
-                enabled: true,
-                danger: false,
-            }));
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item(MenuItemSpec {
                 action: ContextMenuAction::Cut,
@@ -291,6 +355,14 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                 danger: false,
             }));
             if *is_dir {
+                for (app_index, app_label) in folder_apps {
+                    entries.push(MenuEntry::AppItem {
+                        app_index: *app_index,
+                        label: format!("Open in {app_label}"),
+                    });
+                }
+            }
+            if *is_dir {
                 entries.push(MenuEntry::Item(MenuItemSpec {
                     action: ContextMenuAction::CalculateFolderSizes,
                     label: "Calculate folder sizes",
@@ -352,6 +424,14 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                     danger: false,
                 }),
                 MenuEntry::Item(MenuItemSpec {
+                    action: ContextMenuAction::NewFile,
+                    label: "New File",
+                    glyph: OnyxGlyph::File,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                }),
+                MenuEntry::Item(MenuItemSpec {
                     action: ContextMenuAction::OpenInTerminal,
                     label: "Open in Terminal",
                     glyph: OnyxGlyph::Terminal,
@@ -359,6 +439,14 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                     enabled: true,
                     danger: false,
                 }),
+            ];
+            for (app_index, app_label) in folder_apps {
+                entries.push(MenuEntry::AppItem {
+                    app_index: *app_index,
+                    label: format!("Open in {app_label}"),
+                });
+            }
+            entries.extend([
                 MenuEntry::Item(MenuItemSpec {
                     action: ContextMenuAction::Refresh,
                     label: "Refresh",
@@ -375,7 +463,7 @@ fn build_menu_entries(target: &ContextMenuTarget, can_paste: bool) -> Vec<MenuEn
                     enabled: true,
                     danger: false,
                 }),
-            ];
+            ]);
             if *has_folder_override {
                 entries.push(MenuEntry::Item(MenuItemSpec {
                     action: ContextMenuAction::ResetFolderView(*pane),
@@ -512,7 +600,7 @@ fn estimate_menu_height(entries: &[MenuEntry]) -> f32 {
     let mut height = MENU_PADDING;
     for entry in entries {
         height += match entry {
-            MenuEntry::Item(_) => ROW_HEIGHT + 1.0,
+            MenuEntry::Item(_) | MenuEntry::AppItem { .. } => ROW_HEIGHT + 1.0,
             MenuEntry::TagStrip(_) => TAG_STRIP_HEIGHT + 1.0,
             MenuEntry::Separator => SEPARATOR_HEIGHT + 1.0,
         };
@@ -550,7 +638,7 @@ pub fn render_context_menu_overlay(
     // highlighted entry, which is reported as the active descendant.
     view.modals.menu.begin();
     let card_focus = view.modals.menu.slot();
-    let entries = build_menu_entries(&state.target, state.can_paste);
+    let entries = build_menu_entries_with_apps(&state.target, state.can_paste, &state.folder_apps);
     let menu_h = estimate_menu_height(&entries);
 
     let viewport = window.viewport_size();
@@ -607,7 +695,34 @@ pub fn render_context_menu_overlay(
             }
             MenuEntry::Item(spec) => {
                 let is_highlighted = state.focused_index == Some(action_idx);
-                card = card.child(render_menu_row(action_idx, spec, is_highlighted, theme, cx));
+                card = card.child(render_menu_row(
+                    action_idx,
+                    spec,
+                    None,
+                    is_highlighted,
+                    theme,
+                    cx,
+                ));
+                action_idx += 1;
+            }
+            MenuEntry::AppItem { app_index, label } => {
+                let is_highlighted = state.focused_index == Some(action_idx);
+                let spec = MenuItemSpec {
+                    action: ContextMenuAction::OpenInFolderApp(app_index),
+                    label: "",
+                    glyph: OnyxGlyph::ArrowUpRight,
+                    shortcut: None,
+                    enabled: true,
+                    danger: false,
+                };
+                card = card.child(render_menu_row(
+                    action_idx,
+                    spec,
+                    Some(label),
+                    is_highlighted,
+                    theme,
+                    cx,
+                ));
                 action_idx += 1;
             }
             MenuEntry::TagStrip(ref item_path) => {
@@ -651,6 +766,7 @@ pub fn render_context_menu_overlay(
 fn render_menu_row(
     idx: usize,
     spec: MenuItemSpec,
+    label_override: Option<String>,
     is_highlighted: bool,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
@@ -679,10 +795,11 @@ fn render_menu_row(
         gpui_kit::transparent_black()
     };
 
+    let display_label = label_override.unwrap_or_else(|| spec.label.to_string());
     let mut row = div()
         .id(("ctx-menu-row", idx))
         .role(Role::MenuItem)
-        .aria_label(spec.label)
+        .aria_label(display_label.clone())
         .aria_selected(is_highlighted)
         .when(is_highlighted, |row| row.aria_active_descendant())
         .when_some(spec.shortcut, |row, shortcut| {
@@ -742,7 +859,7 @@ fn render_menu_row(
                     FontWeight::NORMAL
                 })
                 .text_color(label_color)
-                .child(spec.label),
+                .child(display_label),
         );
 
     if let Some(shortcut) = spec.shortcut {

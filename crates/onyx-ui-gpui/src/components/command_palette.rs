@@ -301,6 +301,12 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Files",
     },
     PaletteCommand {
+        id: "new-file",
+        title: "New File",
+        shortcut: "",
+        category: "Files",
+    },
+    PaletteCommand {
         id: "rename",
         title: "Rename",
         shortcut: "F2",
@@ -388,6 +394,30 @@ pub const COMMANDS: &[PaletteCommand] = &[
         id: "terminal",
         title: "Open Terminal",
         shortcut: "Ctrl+`",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "open-in-antigravity",
+        title: "Open Folder in Antigravity (agy)",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "open-in-vscode",
+        title: "Open Folder in VS Code",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "open-in-zed",
+        title: "Open Folder in Zed",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "open-in-explorer",
+        title: "Open Folder in Windows Explorer",
+        shortcut: "",
         category: "Tools",
     },
     PaletteCommand {

@@ -524,40 +524,56 @@ pub fn render_tab_bar(
         ));
 
     // Native Windows 11 window control buttons (`WindowControlArea::Min/Max/Close`)
+    // with direct GPUI click fallbacks so maximized corner/edge clicks always register on click 1.
     let window_controls = div()
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
         .h_full()
-        .child(win_control_btn(
-            "win-min",
-            "Minimize",
-            OnyxGlyph::WindowMinimize,
-            WindowControlArea::Min,
-            false,
-            theme,
-        ))
-        .child(win_control_btn(
-            "win-max",
-            if is_maximized { "Restore" } else { "Maximize" },
-            if is_maximized {
-                OnyxGlyph::WindowRestore
-            } else {
-                OnyxGlyph::WindowMaximize
-            },
-            WindowControlArea::Max,
-            false,
-            theme,
-        ))
-        .child(win_control_btn(
-            "win-close",
-            "Close",
-            OnyxGlyph::Close,
-            WindowControlArea::Close,
-            true,
-            theme,
-        ));
+        .child(
+            win_control_btn(
+                "win-min",
+                "Minimize",
+                OnyxGlyph::WindowMinimize,
+                WindowControlArea::Min,
+                false,
+                theme,
+            )
+            .on_click(|_, window, _| {
+                window.minimize_window();
+            }),
+        )
+        .child(
+            win_control_btn(
+                "win-max",
+                if is_maximized { "Restore" } else { "Maximize" },
+                if is_maximized {
+                    OnyxGlyph::WindowRestore
+                } else {
+                    OnyxGlyph::WindowMaximize
+                },
+                WindowControlArea::Max,
+                false,
+                theme,
+            )
+            .on_click(|_, window, _| {
+                window.zoom_window();
+            }),
+        )
+        .child(
+            win_control_btn(
+                "win-close",
+                "Close",
+                OnyxGlyph::Close,
+                WindowControlArea::Close,
+                true,
+                theme,
+            )
+            .on_click(cx.listener(|explorer, _, window, cx| {
+                explorer.request_window_close(window, cx);
+            })),
+        );
 
     div()
         .relative()
@@ -590,41 +606,36 @@ fn win_control_btn(
     area: WindowControlArea,
     is_close: bool,
     theme: OnyxTheme,
-) -> impl IntoElement {
-    with_tooltip(
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(42.0))
-            .h_full()
-            .flex_shrink_0()
-            .window_control_area(area)
-            .text_color(theme.text_secondary())
-            .hover(move |s| {
-                if is_close {
-                    s.bg(gpui_kit::rgb(0xc42b1c))
-                        .text_color(gpui_kit::rgb(0xffffff))
-                } else {
-                    s.bg(theme.bg_hover()).text_color(theme.text_primary())
-                }
-            })
-            .active(move |s| {
-                if is_close {
-                    s.bg(gpui_kit::rgb(0xb22416))
-                        .text_color(gpui_kit::rgb(0xffffff))
-                } else {
-                    s.bg(theme.bg_pressed())
-                }
-            })
-            .child(render_glyph(glyph, px(13.0), theme.text_secondary())),
-        label,
-        None,
-        theme,
-    )
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(46.0))
+        .h_full()
+        .flex_shrink_0()
+        .window_control_area(area)
+        .text_color(theme.text_secondary())
+        .hover(move |s| {
+            if is_close {
+                s.bg(gpui_kit::rgb(0xc42b1c))
+                    .text_color(gpui_kit::rgb(0xffffff))
+            } else {
+                s.bg(theme.bg_hover()).text_color(theme.text_primary())
+            }
+        })
+        .active(move |s| {
+            if is_close {
+                s.bg(gpui_kit::rgb(0xb22416))
+                    .text_color(gpui_kit::rgb(0xffffff))
+            } else {
+                s.bg(theme.bg_pressed())
+            }
+        })
+        .child(render_glyph(glyph, px(13.0), theme.text_secondary()))
 }
 
 fn render_closing_tab_slot(

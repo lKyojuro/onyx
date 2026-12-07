@@ -12,7 +12,7 @@ pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 512;
 /// Default maximum number of cached thumbnails.
 pub const DEFAULT_THUMBNAIL_CACHE_CAPACITY: usize = 64;
 /// Default maximum number of cached folder size calculations.
-pub const DEFAULT_FOLDER_SIZE_CACHE_CAPACITY: usize = 512;
+pub const DEFAULT_FOLDER_SIZE_CACHE_CAPACITY: usize = 2048;
 
 /// Decoded RGBA8 image buffer used by icon and thumbnail caches.
 #[derive(Debug, Clone, PartialEq, Eq)]

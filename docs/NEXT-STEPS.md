@@ -16,8 +16,9 @@ Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
 
 ## 2. Technische Konsolidierung (nach dem Dogfooding)
 
-- [ ] **`explorer/mod.rs` weiter modularisieren:** [crates/onyx-ui-gpui/src/explorer/mod.rs](../crates/onyx-ui-gpui/src/explorer/mod.rs) (~11,9k Zeilen) schrittweise in fokussierte Module aufteilen (z. B. Navigation/Tabs, Search/Filter, Selection/File-Actions, Archives, Render/Layout).
-- [ ] **Cold-Start & Binary-Größe zurück unter Zielwerte bringen:**
-  - Cold-Start wieder unter `< 300 ms` drücken (Stand `v0.2.0`: `~346 ms`).
-  - Release-Binary-Größe (`~28 MB`) und Idle-`PrivateMemorySize64` (`~100 MB`) analysieren und ggf. entschlacken.
+- [x] **`explorer/mod.rs` weiter modularisieren:** Von `12.971` auf `4.080` Zeilen reduziert und in 14 fokussierte Submodule (`operations`, `navigation`, `layout`, `settings`, `view_state`, `network`, `menus`, `dnd`, `preview`, `search`, `selection_ops`, `archives`, `recycle_bin`, `render`) aufgeteilt.
+- [x] **Cold-Start & Binary-Größe zurück unter Zielwerte bringen:**
+  - Cold-Start wieder unter `< 300 ms` gedrückt (`251,00 ms` Median bei `--new-window D:\Onyx`).
+  - Release-Binary-Größe von `44,58 MB` auf `26,62 MB` reduziert (`opt-level = "s"` global + `opt-level = 3` für Core-/FS-/Search-/Operations-Crates) und Idle-`PrivateMemorySize64` auf `85,04 MB` gesenkt.
+- [ ] **Transfer-Engine Upgrade:** Pause/Resume für laufende Kopier-/Verschiebevorgänge, Transfer-Queue und optionale Byte-für-Byte-/Hash-Verifizierung.
 - [ ] **Code-Signing & offizielles GitHub-Release:** Signierte MSI/MSIX-Installer und öffentliches Tag-Release (`git tag v0.2.0`) veröffentlichen.

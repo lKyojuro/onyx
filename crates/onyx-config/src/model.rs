@@ -87,6 +87,15 @@ impl UiDensity {
     }
 }
 
+/// User-configured external application for opening directories from the context menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomFolderApp {
+    pub name: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// Persistent user configuration for Onyx.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,6 +140,9 @@ pub struct AppConfig {
     /// Saved remote FTP / SFTP connection profiles (credentials stored only in memory or SSH agent).
     #[serde(default)]
     pub remote_connections: Vec<RemoteConnectionProfile>,
+    /// User-defined external applications for opening directories ("Open in ...").
+    #[serde(default)]
+    pub open_folder_apps: Vec<CustomFolderApp>,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -166,6 +178,7 @@ impl Default for AppConfig {
             custom_theme: None,
             workspace_presets: Vec::new(),
             remote_connections: Vec::new(),
+            open_folder_apps: Vec::new(),
             recent_locations: Vec::new(),
         }
     }

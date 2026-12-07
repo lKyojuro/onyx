@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 
 /// Default maximum number of filesystem entries traversed when computing a folder's size.
-pub const DEFAULT_MAX_FOLDER_SIZE_ENTRIES: usize = 100_000;
+pub const DEFAULT_MAX_FOLDER_SIZE_ENTRIES: usize = 2_000_000;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;

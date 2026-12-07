@@ -1,0 +1,1740 @@
+use super::*;
+
+pub(super) enum ClipboardCommand {
+    Write(FileList),
+    Read(oneshot::Sender<Option<FileList>>),
+    Moved {
+        original: Vec<PathBuf>,
+        moved: Vec<PathBuf>,
+    },
+}
+
+pub(super) enum ClipboardUpdate {
+    CanPaste(bool),
+    Status(String),
+}
+
+#[derive(Default)]
+pub(super) struct ClipboardState {
+    observed: Option<FileList>,
+    fallback: Option<FileList>,
+    consumed: Vec<PathBuf>,
+}
+
+impl ClipboardState {
+    pub(super) fn read(&mut self) -> Option<FileList> {
+        let system = get_clipboard_files();
+        if system.is_some() && system != self.observed {
+            self.observed = system.clone();
+            self.fallback = None;
+            self.consumed.clear();
+        } else if system.is_none() && self.fallback.is_none() {
+            self.observed = None;
+            self.consumed.clear();
+        }
+        let (mut paths, cut) = self.fallback.clone().or(system)?;
+        if cut {
+            paths.retain(|path| !self.consumed.iter().any(|moved| same_path(moved, path)));
+        }
+        (!paths.is_empty()).then_some((paths, cut))
+    }
+
+    pub(super) fn write(&mut self, files: FileList) -> Option<String> {
+        let (paths, cut) = &files;
+        self.consumed.clear();
+        match set_clipboard_files(paths, *cut) {
+            Ok(()) => {
+                self.fallback = None;
+                self.observed = Some(files);
+                None
+            }
+            Err(error) => {
+                self.observed = get_clipboard_files();
+                self.fallback = Some(files);
+                Some(format!("Available in Onyx only · {error}"))
+            }
+        }
+    }
+}
+
+pub(super) enum FileOperation {
+    Create {
+        parent: PathBuf,
+        name: String,
+    },
+    CreateFile {
+        parent: PathBuf,
+        name: String,
+    },
+    Rename {
+        source: PathBuf,
+        name: String,
+    },
+    BatchRename(Vec<(PathBuf, String)>),
+    Duplicate(PathBuf),
+    Recycle(Vec<PathBuf>),
+    PermanentDelete(PermanentDeleteRequest),
+    CopyItems {
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        conflict: ConflictPolicy,
+        per_destination: HashMap<PathBuf, ConflictResolution>,
+    },
+    MoveItems {
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        conflict: ConflictPolicy,
+        per_destination: HashMap<PathBuf, ConflictResolution>,
+        from_cut_clipboard: bool,
+    },
+    CreateArchive {
+        sources: Vec<PathBuf>,
+        current_dir: PathBuf,
+        format_ext: &'static str,
+    },
+    ExtractArchive {
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+    },
+    ExtractArchiveMembers {
+        archive_path: PathBuf,
+        inner_paths: Vec<String>,
+        dest_dir: PathBuf,
+    },
+    RemoteDownload {
+        sources: Vec<(RemoteVirtualPath, bool)>,
+        creds: RemoteCredentials,
+        dest_dir: PathBuf,
+    },
+    RemoteUpload {
+        sources: Vec<PathBuf>,
+        dest_dir: RemoteVirtualPath,
+        creds: RemoteCredentials,
+    },
+    RemoteCreateDir {
+        parent: RemoteVirtualPath,
+        name: String,
+        creds: RemoteCredentials,
+    },
+    RemoteRename {
+        source: RemoteVirtualPath,
+        name: String,
+        creds: RemoteCredentials,
+    },
+    RemoteDelete {
+        targets: Vec<(RemoteVirtualPath, bool)>,
+        creds: RemoteCredentials,
+    },
+    RestoreRecycleItems(Vec<RecycleBinItem>),
+    EmptyRecycleBin,
+    Undo,
+    Redo,
+}
+
+impl FileOperation {
+    pub(super) fn title(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "New folder",
+            Self::CreateFile { .. } => "New file",
+            Self::Rename { .. } => "Rename",
+            Self::BatchRename(_) => "Batch rename",
+            Self::Duplicate(_) => "Duplicate",
+            Self::Recycle(_) => "Move to Recycle Bin",
+            Self::PermanentDelete(_) => "Permanent delete",
+            Self::CopyItems { .. } => "Copy",
+            Self::MoveItems { .. } => "Move",
+            Self::CreateArchive { format_ext, .. } => match *format_ext {
+                "7z" => "Compress to 7z",
+                _ => "Compress to ZIP",
+            },
+            Self::ExtractArchive { .. } => "Extract archive",
+            Self::ExtractArchiveMembers { .. } => "Extract from archive",
+            Self::RemoteDownload { .. } => "Download remote items",
+            Self::RemoteUpload { .. } => "Upload to remote",
+            Self::RemoteCreateDir { .. } => "New remote folder",
+            Self::RemoteRename { .. } => "Rename remote item",
+            Self::RemoteDelete { .. } => "Delete remote items",
+            Self::RestoreRecycleItems(_) => "Restore",
+            Self::EmptyRecycleBin => "Empty Recycle Bin",
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+        }
+    }
+
+    const fn progress_title(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "Creating folder",
+            Self::CreateFile { .. } => "Creating file",
+            Self::Rename { .. } => "Renaming",
+            Self::BatchRename(_) => "Batch renaming",
+            Self::Duplicate(_) => "Duplicating",
+            Self::Recycle(_) => "Recycling",
+            Self::PermanentDelete(_) => "Deleting",
+            Self::CopyItems { .. } => "Copying",
+            Self::MoveItems { .. } => "Moving",
+            Self::CreateArchive { .. } => "Compressing",
+            Self::ExtractArchive { .. } => "Extracting",
+            Self::ExtractArchiveMembers { .. } => "Extracting from archive",
+            Self::RemoteDownload { .. } => "Downloading remote items",
+            Self::RemoteUpload { .. } => "Uploading to remote",
+            Self::RemoteCreateDir { .. } => "Creating remote folder",
+            Self::RemoteRename { .. } => "Renaming remote item",
+            Self::RemoteDelete { .. } => "Deleting remote items",
+            Self::RestoreRecycleItems(_) => "Restoring",
+            Self::EmptyRecycleBin => "Emptying Recycle Bin",
+            Self::Undo => "Undoing",
+            Self::Redo => "Redoing",
+        }
+    }
+
+    const fn operation_kind(&self) -> Option<OperationKind> {
+        match self {
+            Self::Create { .. } | Self::CreateFile { .. } | Self::RemoteCreateDir { .. } => {
+                Some(OperationKind::CreateDir)
+            }
+            Self::Rename { .. } | Self::BatchRename(_) | Self::RemoteRename { .. } => {
+                Some(OperationKind::Rename)
+            }
+            Self::Duplicate(_) => Some(OperationKind::Duplicate),
+            Self::Recycle(_) => Some(OperationKind::Recycle),
+            Self::PermanentDelete(_) | Self::RemoteDelete { .. } => {
+                Some(OperationKind::PermanentDelete)
+            }
+            Self::CopyItems { .. } | Self::RemoteDownload { .. } | Self::RemoteUpload { .. } => {
+                Some(OperationKind::Copy)
+            }
+            Self::MoveItems { .. } => Some(OperationKind::Move),
+            Self::CreateArchive { .. } => Some(OperationKind::CreateArchive),
+            Self::ExtractArchive { .. } | Self::ExtractArchiveMembers { .. } => {
+                Some(OperationKind::ExtractArchive)
+            }
+            Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin | Self::Undo | Self::Redo => None,
+        }
+    }
+
+    pub(super) const fn is_recycle_bin_operation(&self) -> bool {
+        matches!(self, Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin)
+    }
+
+    pub(super) async fn run(
+        self,
+        engine: Arc<FileOperationsEngine>,
+        clipboard: mpsc::UnboundedSender<ClipboardCommand>,
+        cancel: CancellationToken,
+        progress: mpsc::Sender<OperationProgress>,
+        affected: &mut Vec<PathBuf>,
+    ) -> OnyxResult<Option<OperationReport>> {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+        let report = match self {
+            Self::Create { parent, name } => {
+                affected.push(parent.clone());
+                engine.create_dir(&parent, &name).await
+            }
+            Self::CreateFile { parent, name } => {
+                affected.push(parent.clone());
+                let trimmed = name.trim().to_string();
+                tokio::task::spawn_blocking(move || {
+                    if trimmed.is_empty()
+                        || trimmed.contains('/')
+                        || trimmed.contains('\\')
+                        || trimmed == "."
+                        || trimmed == ".."
+                    {
+                        return Err(OnyxError::InvalidPath {
+                            message: "File name must not be empty or contain path separators."
+                                .to_string(),
+                        });
+                    }
+                    let target = parent.join(&trimmed);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                        .map_err(|err| OnyxError::OperationFailed {
+                            message: format!("Could not create '{}': {err}", target.display()),
+                        })?;
+                    Ok(OperationReport {
+                        succeeded: vec![target],
+                        ..OperationReport::default()
+                    })
+                })
+                .await
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Create file task join failed: {err}"),
+                })?
+            }
+            Self::Rename { source, name } => {
+                add_parent(affected, &source);
+                engine
+                    .rename_item(&source, &name, ConflictPolicy::Fail)
+                    .await
+            }
+            Self::BatchRename(pairs) => {
+                for (source, _) in &pairs {
+                    add_parent(affected, source);
+                }
+                engine.batch_rename(pairs).await
+            }
+            Self::Duplicate(source) => {
+                add_parent(affected, &source);
+                engine.duplicate_item(&source, cancel, Some(progress)).await
+            }
+            Self::Recycle(paths) => {
+                for path in &paths {
+                    add_parent(affected, path);
+                }
+                engine.recycle_items(&paths, cancel, Some(progress)).await
+            }
+            Self::PermanentDelete(request) => {
+                for path in &request.paths {
+                    add_parent(affected, path);
+                }
+                engine
+                    .permanent_delete(request, cancel, Some(progress))
+                    .await
+            }
+            Self::CopyItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+            } => {
+                affected.push(destination.clone());
+                for path in &sources {
+                    add_parent(affected, path);
+                }
+                if per_destination.is_empty() {
+                    engine
+                        .copy_items(&sources, &destination, conflict, cancel, Some(progress))
+                        .await
+                } else {
+                    let fallback = conflict_resolution_from_policy(conflict);
+                    engine
+                        .copy_items_with_resolver(
+                            &sources,
+                            &destination,
+                            conflict,
+                            move |info: &ConflictInfo| {
+                                let resolution = per_destination
+                                    .iter()
+                                    .find(|(path, _)| same_path(path, &info.destination))
+                                    .map_or(fallback, |(_, &res)| res);
+                                ConflictDecision::once(resolution)
+                            },
+                            cancel,
+                            Some(progress),
+                        )
+                        .await
+                }
+            }
+            Self::MoveItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+                from_cut_clipboard,
+            } => {
+                affected.push(destination.clone());
+                for path in &sources {
+                    add_parent(affected, path);
+                }
+                let report = if per_destination.is_empty() {
+                    engine
+                        .move_items(&sources, &destination, conflict, cancel, Some(progress))
+                        .await
+                } else {
+                    let fallback = conflict_resolution_from_policy(conflict);
+                    engine
+                        .move_items_with_resolver(
+                            &sources,
+                            &destination,
+                            conflict,
+                            move |info: &ConflictInfo| {
+                                let resolution = per_destination
+                                    .iter()
+                                    .find(|(path, _)| same_path(path, &info.destination))
+                                    .map_or(fallback, |(_, &res)| res);
+                                ConflictDecision::once(resolution)
+                            },
+                            cancel,
+                            Some(progress),
+                        )
+                        .await
+                };
+                if from_cut_clipboard
+                    && let Ok(report) = &report
+                    && let Some(UndoAction::ReverseMoves(moves)) = &report.undo_action
+                {
+                    let moved = moves.iter().map(|(_, source)| source.clone()).collect();
+                    let _ = clipboard.send(ClipboardCommand::Moved {
+                        original: sources,
+                        moved,
+                    });
+                }
+                report
+            }
+            Self::CreateArchive {
+                sources,
+                current_dir,
+                format_ext,
+            } => {
+                affected.push(current_dir.clone());
+                let sources_for_dest = sources.clone();
+                let cancel_for_dest = cancel.clone();
+                let dest_zip = tokio::task::spawn_blocking(move || {
+                    if cancel_for_dest.is_cancelled() {
+                        return Err(OnyxError::Cancelled);
+                    }
+                    Ok(archive_destination_with_ext(
+                        &sources_for_dest,
+                        &current_dir,
+                        format_ext,
+                        |path| path.exists(),
+                    ))
+                })
+                .await
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Archive destination task join failed: {err}"),
+                })??;
+                add_parent(affected, &dest_zip);
+                create_archive(sources, dest_zip, Some(progress), cancel).await
+            }
+            Self::ExtractArchive {
+                archive_path,
+                dest_dir,
+            } => {
+                affected.push(dest_dir.clone());
+                add_parent(affected, &dest_dir);
+                extract_archive(
+                    archive_path,
+                    dest_dir,
+                    ConflictPolicy::AutoRename,
+                    Some(progress),
+                    cancel,
+                )
+                .await
+            }
+            Self::ExtractArchiveMembers {
+                archive_path,
+                inner_paths,
+                dest_dir,
+            } => {
+                affected.push(dest_dir.clone());
+                add_parent(affected, &dest_dir);
+                extract_archive_members(
+                    archive_path,
+                    inner_paths,
+                    dest_dir,
+                    ConflictPolicy::AutoRename,
+                    Some(progress),
+                    cancel,
+                )
+                .await
+            }
+            Self::RemoteDownload {
+                sources,
+                creds,
+                dest_dir,
+            } => {
+                remote::run_remote_download_op(sources, creds, dest_dir, cancel, progress, affected)
+                    .await
+            }
+            Self::RemoteUpload {
+                sources,
+                dest_dir,
+                creds,
+            } => {
+                remote::run_remote_upload_op(sources, dest_dir, creds, cancel, progress, affected)
+                    .await
+            }
+            Self::RemoteCreateDir {
+                parent,
+                name,
+                creds,
+            } => remote::run_remote_create_dir_op(parent, name, creds, cancel, affected).await,
+            Self::RemoteRename {
+                source,
+                name,
+                creds,
+            } => remote::run_remote_rename_op(source, name, creds, cancel, affected).await,
+            Self::RemoteDelete { targets, creds } => {
+                remote::run_remote_delete_op(targets, creds, cancel, progress, affected).await
+            }
+            Self::RestoreRecycleItems(items) => {
+                let mut restored_paths = Vec::with_capacity(items.len());
+                for item in &items {
+                    if let Some(original) = &item.original_path {
+                        add_parent(affected, original);
+                        restored_paths.push(original.clone());
+                    } else {
+                        restored_paths.push(item.shell_path.clone());
+                    }
+                }
+                let cancel_for_restore = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    if cancel_for_restore.is_cancelled() {
+                        return Err(OnyxError::Cancelled);
+                    }
+                    restore_recycle_bin_items(&items)
+                })
+                .await
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Recycle Bin restore task join failed: {err}"),
+                })??;
+                Ok(OperationReport {
+                    succeeded: restored_paths,
+                    ..OperationReport::default()
+                })
+            }
+            Self::EmptyRecycleBin => {
+                let cancel_for_empty = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    if cancel_for_empty.is_cancelled() {
+                        return Err(OnyxError::Cancelled);
+                    }
+                    empty_recycle_bin()
+                })
+                .await
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Empty Recycle Bin task join failed: {err}"),
+                })??;
+                Ok(OperationReport::default())
+            }
+            Self::Undo => return engine.undo_last().await,
+            Self::Redo => return engine.redo_last().await,
+        };
+        report.map(Some)
+    }
+}
+
+pub(super) enum OperationEvent {
+    Progress(OperationProgress),
+    Finished {
+        result: OnyxResult<Option<OperationReport>>,
+        can_undo: bool,
+        can_redo: bool,
+        undo_history: UndoHistorySnapshot,
+        affected: Vec<PathBuf>,
+        is_undo: bool,
+        is_redo: bool,
+        is_recycle_delete: bool,
+        is_recycle_bin_op: bool,
+        is_empty_recycle: bool,
+    },
+}
+
+impl OnyxExplorer {
+    // ---- Clipboard Monitor & Async File Operations ----
+
+    pub(super) fn start_clipboard_monitor(
+        &self,
+        mut commands: mpsc::UnboundedReceiver<ClipboardCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = Arc::clone(&self.runtime);
+        let handle = runtime.handle().clone();
+        let shutdown = self.shutdown_token.clone();
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel::<ClipboardUpdate>();
+
+        runtime.spawn_blocking(move || {
+            let mut clipboard = ClipboardState::default();
+            let mut last_has_files = false;
+            let mut timer =
+                handle.block_on(async { tokio::time::interval(Duration::from_millis(800)) });
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                let command = handle.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => None,
+                        command = commands.recv() => command.map(Some),
+                        _ = timer.tick() => Some(None),
+                    }
+                });
+                match command {
+                    None => break,
+                    Some(Some(ClipboardCommand::Write(files))) => {
+                        let title = if files.1 { "Cut" } else { "Copied" };
+                        let message = clipboard
+                            .write(files)
+                            .unwrap_or_else(|| format!("{title} to clipboard."));
+                        let _ = update_tx.send(ClipboardUpdate::Status(message));
+                    }
+                    Some(Some(ClipboardCommand::Read(reply))) => {
+                        let _ = reply.send(clipboard.read());
+                    }
+                    Some(Some(ClipboardCommand::Moved { original, moved })) => {
+                        if clipboard
+                            .read()
+                            .is_some_and(|(paths, cut)| cut && paths == original)
+                        {
+                            clipboard.consumed.extend(moved);
+                        }
+                    }
+                    Some(None) => {}
+                }
+                let has_files = clipboard.read().is_some();
+                if has_files != last_has_files {
+                    last_has_files = has_files;
+                    let _ = update_tx.send(ClipboardUpdate::CanPaste(has_files));
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = update_rx.recv().await {
+                let ok = this
+                    .update(cx, |explorer, cx| {
+                        match update {
+                            ClipboardUpdate::CanPaste(can_paste) => {
+                                explorer.can_paste = can_paste;
+                                if let Some(menu) = &mut explorer.context_menu {
+                                    menu.can_paste = can_paste;
+                                }
+                            }
+                            ClipboardUpdate::Status(msg) => {
+                                explorer.status_message = Some(msg);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn prompt_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Creating folders", cx) {
+            return;
+        }
+        let parent = self.active_directory();
+        self.open_prompt(
+            PromptKind::NewFolder(parent),
+            "New folder",
+            "Enter a name for the folder.",
+            "",
+            "Create",
+            window,
+            cx,
+        );
+    }
+
+    pub fn prompt_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Creating files", cx)
+            || self.refuse_in_recycle_bin("Creating files", cx)
+        {
+            return;
+        }
+        let parent = self.active_directory();
+        if RemoteVirtualPath::parse(&parent).is_some() {
+            self.status_message =
+                Some("Creating files directly on remote servers is not supported yet.".to_string());
+            cx.notify();
+            return;
+        }
+        self.open_prompt(
+            PromptKind::NewFile(parent),
+            "New file",
+            "Enter a file name including its extension (e.g. notes.txt).",
+            "New File.txt",
+            "Create",
+            window,
+            cx,
+        );
+    }
+
+    /// Whether the given entry in `pane` is currently being renamed inline.
+    #[must_use]
+    pub fn is_inline_renaming(&self, pane: PaneId, path: &Path) -> bool {
+        self.inline_rename
+            .as_ref()
+            .is_some_and(|r| r.pane == pane && same_path(&r.path, path))
+    }
+
+    pub fn prompt_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_recycle_bin("Renaming recycled items", cx)
+            || self.refuse_in_virtual_archive("Renaming items", cx)
+        {
+            return;
+        }
+        if self.active_operation.is_some() {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        if self.selected_paths().len() > 1 {
+            self.open_batch_rename(window, cx);
+            return;
+        }
+        let pane = self.active_pane;
+        let Some(idx) = self.pane_selected_index(pane) else {
+            return;
+        };
+        let Some(entry) = self.pane_entries(pane).get(idx).cloned() else {
+            return;
+        };
+        if self.pane_view_mode(pane) == ViewMode::Grid {
+            self.open_prompt(
+                PromptKind::Rename(entry.path),
+                "Rename",
+                "Enter a new name.",
+                &entry.name,
+                "Rename",
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let name = entry.name.clone();
+        let stem_range = filename_stem_range(&name, entry.is_dir());
+        self.inline_rename = Some(InlineRenameState {
+            pane,
+            path: entry.path,
+            original_name: name.clone(),
+        });
+        self.reveal_list_row(pane, idx, cx);
+        let rename_input = self.ensure_inline_rename_input(window, cx);
+        rename_input.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+            input.set_selected_range(stem_range, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits the active inline rename via `onyx-operations::rename_item`.
+    pub fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.inline_rename.take() else {
+            return;
+        };
+        let new_name = self
+            .inline_rename_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.focus_active_pane(window, cx);
+        if new_name.is_empty() || new_name == rename.original_name {
+            cx.notify();
+            return;
+        }
+        if let Some(rpath) = RemoteVirtualPath::parse(&rename.path) {
+            if let Some(parent_vp) = rpath.parent().and_then(|p| RemoteVirtualPath::parse(&p)) {
+                let renamed_path = parent_vp.join(&new_name).to_path_buf();
+                match rename.pane {
+                    PaneId::Primary => self.pending_selection = Some(renamed_path),
+                    PaneId::Secondary => self.secondary.pending_selection = Some(renamed_path),
+                }
+            }
+            let creds = self.credentials_for_remote(&rpath);
+            self.start_operation(
+                FileOperation::RemoteRename {
+                    source: rpath,
+                    name: new_name,
+                    creds,
+                },
+                cx,
+            );
+            return;
+        }
+        if let Some(parent) = rename.path.parent() {
+            let renamed_path = parent.join(&new_name);
+            match rename.pane {
+                PaneId::Primary => self.pending_selection = Some(renamed_path),
+                PaneId::Secondary => self.secondary.pending_selection = Some(renamed_path),
+            }
+        }
+        self.start_operation(
+            FileOperation::Rename {
+                source: rename.path,
+                name: new_name,
+            },
+            cx,
+        );
+    }
+
+    /// Cancels any active inline rename and returns keyboard focus to the file pane.
+    pub fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_rename.take().is_some() {
+            self.focus_active_pane(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn prompt_permanent_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Permanent deletion", cx) {
+            return;
+        }
+        let selected: Vec<FileEntry> = self.selected_entries().into_iter().cloned().collect();
+        if selected.is_empty() {
+            return;
+        }
+        let message = if selected.len() == 1 {
+            format!(
+                "Permanently delete \"{}\"? This cannot be undone.",
+                selected[0].name
+            )
+        } else {
+            format!(
+                "Permanently delete {} selected items? This cannot be undone.",
+                selected.len()
+            )
+        };
+        let paths: Vec<PathBuf> = selected.into_iter().map(|entry| entry.path).collect();
+        self.open_prompt(
+            PromptKind::PermanentDelete(paths),
+            "Permanently delete?",
+            &message,
+            "",
+            "Delete permanently",
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_prompt(
+        &mut self,
+        kind: PromptKind,
+        title: &str,
+        message: &str,
+        initial_input: &str,
+        confirm_label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_operation.is_some() {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let is_danger = kind.is_danger();
+        let show_input = !is_danger;
+        self.prompt_state = Some(PromptState {
+            kind,
+            title: title.to_string(),
+            message: message.to_string(),
+            confirm_label: confirm_label.to_string(),
+            is_danger,
+            show_input,
+        });
+        a11y::open_modal(self, ModalSurface::Prompt, 0, window, cx);
+        if show_input {
+            let value = initial_input.to_string();
+            let prompt_input = self.ensure_prompt_input(window, cx);
+            prompt_input.update(cx, |input, cx| {
+                input.set_value(value, window, cx);
+                input.focus(window, cx);
+            });
+        } else {
+            window.focus(&self.prompt_focus_handle, cx);
+            a11y::focus_modal_slot(self, ModalSurface::Prompt, 0, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Walks the prompt dialog stops: the name field (when it has one), Cancel
+    /// and Confirm. The text field lives in an `InputState`, so it is focused by
+    /// entity rather than through the ring slot it occupies.
+    pub(super) fn step_prompt_focus(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let show_input = self.prompt_state.as_ref().is_some_and(|p| p.show_input);
+        let input_focused = show_input
+            && self
+                .prompt_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let focused_slot = a11y::modal_focused_slot(self, ModalSurface::Prompt, window);
+        let current = if input_focused {
+            Some(0)
+        } else {
+            focused_slot.map(|slot| if show_input { slot + 1 } else { slot })
+        };
+        let count = if show_input { 3 } else { 2 };
+        let next = a11y::next_stop(current, forward, count);
+        if show_input && next == 0 {
+            let prompt_input = self.ensure_prompt_input(window, cx);
+            prompt_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            let slot = if show_input { next - 1 } else { next };
+            a11y::focus_modal_slot(self, ModalSurface::Prompt, slot, window, cx);
+        }
+    }
+
+    pub fn cancel_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_state = None;
+        a11y::close_modal(self, ModalSurface::Prompt, window, cx);
+        cx.notify();
+    }
+
+    pub fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt_state.take() else {
+            return;
+        };
+        let input_text = self
+            .prompt_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        a11y::close_modal(self, ModalSurface::Prompt, window, cx);
+
+        let operation = match prompt.kind {
+            PromptKind::NewFolder(parent) => {
+                if let Some(rpath) = RemoteVirtualPath::parse(&parent) {
+                    let creds = self.credentials_for_remote(&rpath);
+                    FileOperation::RemoteCreateDir {
+                        parent: rpath,
+                        name: input_text,
+                        creds,
+                    }
+                } else {
+                    FileOperation::Create {
+                        parent,
+                        name: input_text,
+                    }
+                }
+            }
+            PromptKind::NewFile(parent) => FileOperation::CreateFile {
+                parent,
+                name: input_text,
+            },
+            PromptKind::Rename(source) => {
+                if let Some(rpath) = RemoteVirtualPath::parse(&source) {
+                    let creds = self.credentials_for_remote(&rpath);
+                    FileOperation::RemoteRename {
+                        source: rpath,
+                        name: input_text,
+                        creds,
+                    }
+                } else {
+                    FileOperation::Rename {
+                        source,
+                        name: input_text,
+                    }
+                }
+            }
+            PromptKind::PermanentDelete(paths) => {
+                let first_remote = paths.first().and_then(|p| RemoteVirtualPath::parse(p));
+                if let Some(first) = first_remote {
+                    let creds = self.credentials_for_remote(&first);
+                    let pane = self.active_pane;
+                    let targets = paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            RemoteVirtualPath::parse(&p)
+                                .map(|rp| (rp, self.pane_remote_entry_is_dir(pane, &p)))
+                        })
+                        .collect();
+                    FileOperation::RemoteDelete { targets, creds }
+                } else {
+                    FileOperation::PermanentDelete(PermanentDeleteRequest::confirmed(paths))
+                }
+            }
+            PromptKind::EmptyRecycleBin => FileOperation::EmptyRecycleBin,
+        };
+        self.start_operation(operation, cx);
+    }
+
+    pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        self.write_selection_to_clipboard(true, cx);
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        self.write_selection_to_clipboard(false, cx);
+    }
+
+    pub(super) fn write_selection_to_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if self.is_remote_pane(self.active_pane) {
+            if cut {
+                self.status_message = Some(
+                    "Cut is not supported on remote servers — copy items and delete manually if needed."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let pane = self.active_pane;
+            let items: Vec<(RemoteVirtualPath, bool)> = paths
+                .iter()
+                .filter_map(|p| {
+                    RemoteVirtualPath::parse(p)
+                        .map(|rp| (rp, self.pane_remote_entry_is_dir(pane, p)))
+                })
+                .collect();
+            if !items.is_empty() {
+                let count = items.len();
+                self.archive_clipboard = None;
+                self.remote_clipboard = Some(items);
+                self.can_paste = true;
+                self.status_message = Some(format!(
+                    "Copied {count} remote item(s) — Paste (Ctrl+V) in a local folder to download."
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        if self.is_virtual_archive_pane(self.active_pane) {
+            if cut {
+                self.status_message = Some(
+                    "Cut is not supported inside archives — use Copy (Ctrl+C) to extract."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let mut archive_root: Option<PathBuf> = None;
+            let mut inner_paths = Vec::new();
+            for path in &paths {
+                if let Some(vp) = ArchiveVirtualPath::parse(path)
+                    && !vp.inner_path.is_empty()
+                {
+                    if archive_root.is_none() {
+                        archive_root = Some(vp.archive_path);
+                    }
+                    inner_paths.push(vp.inner_path);
+                }
+            }
+            if let Some(archive_path) = archive_root
+                && !inner_paths.is_empty()
+            {
+                let count = inner_paths.len();
+                self.remote_clipboard = None;
+                self.archive_clipboard = Some((archive_path, inner_paths));
+                self.can_paste = true;
+                self.status_message = Some(format!(
+                    "Copied {count} item(s) from archive — Paste (Ctrl+V) in a folder to extract."
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        self.archive_clipboard = None;
+        self.remote_clipboard = None;
+        self.can_paste = true;
+        let _ = self
+            .clipboard_tx
+            .send(ClipboardCommand::Write((paths, cut)));
+        cx.notify();
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        let destination = self.active_directory();
+        self.initiate_paste(destination, cx);
+    }
+
+    pub(super) fn initiate_paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
+        if self.refuse_in_recycle_bin("Editing recycled items", cx) {
+            return;
+        }
+        if ArchiveVirtualPath::parse(&destination).is_some() {
+            self.refuse_in_virtual_archive("Pasting into an archive", cx);
+            return;
+        }
+        if let Some(remote_items) = self.remote_clipboard.clone() {
+            if RemoteVirtualPath::parse(&destination).is_some() {
+                self.status_message = Some(
+                    "Direct server-to-server copy is not supported — paste into a local folder first."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if let Some((first, _)) = remote_items.first() {
+                let creds = self.credentials_for_remote(first);
+                self.start_operation(
+                    FileOperation::RemoteDownload {
+                        sources: remote_items,
+                        creds,
+                        dest_dir: destination,
+                    },
+                    cx,
+                );
+            }
+            return;
+        }
+        if let Some((archive_path, inner_paths)) = self.archive_clipboard.clone() {
+            if RemoteVirtualPath::parse(&destination).is_some() {
+                self.status_message = Some(
+                    "Extract archive items to a local folder before uploading to a remote server."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            self.start_operation(
+                FileOperation::ExtractArchiveMembers {
+                    archive_path,
+                    inner_paths,
+                    dest_dir: destination,
+                },
+                cx,
+            );
+            return;
+        }
+        if self.active_operation.is_some()
+            || self.conflict_dialog.is_some()
+            || self.pending_conflict_check
+        {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(dest_vpath) = RemoteVirtualPath::parse(&destination) {
+            self.pending_conflict_check = true;
+            let clipboard = self.clipboard_tx.clone();
+            let runtime = Arc::clone(&self.runtime);
+            let creds = self.credentials_for_remote(&dest_vpath);
+            let (tx, rx) = oneshot::channel();
+            runtime.spawn(async move {
+                let (reply, answer) = oneshot::channel();
+                let _ = clipboard.send(ClipboardCommand::Read(reply));
+                let files = answer.await.ok().flatten().map(|(sources, _cut)| sources);
+                let _ = tx.send(files);
+            });
+            cx.spawn(async move |this, cx| {
+                let sources = rx.await.ok().flatten().unwrap_or_default();
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.pending_conflict_check = false;
+                    if sources.is_empty() {
+                        explorer.status_message =
+                            Some("The clipboard has no local files to upload.".to_string());
+                        cx.notify();
+                        return;
+                    }
+                    explorer.start_operation(
+                        FileOperation::RemoteUpload {
+                            sources,
+                            dest_dir: dest_vpath,
+                            creds,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+        self.pending_conflict_check = true;
+        let clipboard = self.clipboard_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+
+        runtime.spawn(async move {
+            let (reply, answer) = oneshot::channel();
+            let _ = clipboard.send(ClipboardCommand::Read(reply));
+            let files = answer.await.ok().flatten();
+            let result = match files {
+                Some((sources, cut)) => {
+                    let dest_for_scan = destination.clone();
+                    let sources_for_scan = sources.clone();
+                    let conflicts = tokio::task::spawn_blocking(move || {
+                        detect_conflicts(&sources_for_scan, &dest_for_scan)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    Some((sources, cut, destination, conflicts))
+                }
+                None => None,
+            };
+            let _ = tx.send(result);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.ok().flatten();
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.pending_conflict_check = false;
+                let Some((sources, cut, destination, conflicts)) = result else {
+                    explorer.status_message =
+                        Some("The clipboard has no files to paste.".to_string());
+                    cx.notify();
+                    return;
+                };
+                let kind = if cut {
+                    TransferKind::Move
+                } else {
+                    TransferKind::Copy
+                };
+                if conflicts.is_empty() {
+                    explorer.dispatch_resolved_transfer(
+                        ResolvedTransfer {
+                            kind,
+                            sources,
+                            destination,
+                            default_policy: ConflictPolicy::AutoRename,
+                            per_destination: HashMap::new(),
+                            from_cut_clipboard: cut,
+                        },
+                        cx,
+                    );
+                } else {
+                    explorer.conflict_dialog = Some(ConflictDialogState::new(
+                        kind,
+                        sources,
+                        destination,
+                        conflicts,
+                        cut,
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn initiate_transfer(
+        &mut self,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        from_cut_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_in_recycle_bin("Editing recycled items", cx) {
+            return;
+        }
+        if self.active_operation.is_some()
+            || self.conflict_dialog.is_some()
+            || self.pending_conflict_check
+        {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        if sources.is_empty() {
+            return;
+        }
+        self.pending_conflict_check = true;
+        let runtime = Arc::clone(&self.runtime);
+        let sources_for_scan = sources.clone();
+        let dest_for_scan = destination.clone();
+        let (tx, rx) = oneshot::channel();
+
+        runtime.spawn_blocking(move || {
+            let conflicts = detect_conflicts(&sources_for_scan, &dest_for_scan);
+            let _ = tx.send(conflicts);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let conflicts = rx.await.unwrap_or_default();
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.pending_conflict_check = false;
+                if conflicts.is_empty() {
+                    explorer.dispatch_resolved_transfer(
+                        ResolvedTransfer {
+                            kind,
+                            sources,
+                            destination,
+                            default_policy: ConflictPolicy::AutoRename,
+                            per_destination: HashMap::new(),
+                            from_cut_clipboard,
+                        },
+                        cx,
+                    );
+                } else {
+                    explorer.conflict_dialog = Some(ConflictDialogState::new(
+                        kind,
+                        sources,
+                        destination,
+                        conflicts,
+                        from_cut_clipboard,
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_conflict_apply_to_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.conflict_dialog {
+            dialog.toggle_apply_to_all();
+            cx.notify();
+        }
+    }
+
+    pub fn resolve_conflict(
+        &mut self,
+        policy: ConflictPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut dialog) = self.conflict_dialog.take() else {
+            return;
+        };
+        match dialog.choose(policy) {
+            ConflictOutcome::NextConflict => {
+                self.conflict_dialog = Some(dialog);
+                cx.notify();
+            }
+            ConflictOutcome::Dispatch(resolved) => {
+                a11y::close_modal(self, ModalSurface::Conflict, window, cx);
+                self.dispatch_resolved_transfer(resolved, cx);
+            }
+            ConflictOutcome::Cancelled => {
+                a11y::close_modal(self, ModalSurface::Conflict, window, cx);
+                self.status_message = Some(format!("{} cancelled.", dialog.kind.verb()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_conflict_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.conflict_dialog.take() {
+            a11y::close_modal(self, ModalSurface::Conflict, window, cx);
+            self.status_message = Some(format!("{} cancelled.", dialog.kind.verb()));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn activate_conflict_focused_slot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = &self.conflict_dialog else {
+            return;
+        };
+        let multi = dialog.has_multiple_conflicts();
+        let Some(slot) = a11y::modal_focused_slot(self, ModalSurface::Conflict, window) else {
+            return;
+        };
+        let action_slot = if multi {
+            if slot == 0 {
+                self.toggle_conflict_apply_to_all(cx);
+                return;
+            }
+            slot - 1
+        } else {
+            slot
+        };
+        match action_slot {
+            0 => self.cancel_conflict_dialog(window, cx),
+            1 => self.resolve_conflict(ConflictPolicy::AutoRename, window, cx),
+            2 => self.resolve_conflict(ConflictPolicy::Skip, window, cx),
+            3 => self.resolve_conflict(ConflictPolicy::Overwrite, window, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn dispatch_resolved_transfer(
+        &mut self,
+        transfer: ResolvedTransfer,
+        cx: &mut Context<Self>,
+    ) {
+        let operation = match transfer.kind {
+            TransferKind::Copy => FileOperation::CopyItems {
+                sources: transfer.sources,
+                destination: transfer.destination,
+                conflict: transfer.default_policy,
+                per_destination: transfer.per_destination,
+            },
+            TransferKind::Move => FileOperation::MoveItems {
+                sources: transfer.sources,
+                destination: transfer.destination,
+                conflict: transfer.default_policy,
+                per_destination: transfer.per_destination,
+                from_cut_clipboard: transfer.from_cut_clipboard,
+            },
+        };
+        self.start_operation(operation, cx);
+    }
+
+    pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Duplicating items", cx)
+            || self.refuse_in_remote("Duplicating remote items", cx)
+        {
+            return;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        self.start_operation(FileOperation::Duplicate(entry.path), cx);
+    }
+
+    /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete).
+    pub fn recycle_selection(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_virtual_archive("Deleting items", cx) {
+            return;
+        }
+        if self.is_remote_pane(self.active_pane) {
+            self.status_message = Some(
+                "Remote servers have no Recycle Bin — press Shift+Delete to delete permanently."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.start_operation(FileOperation::Recycle(paths), cx);
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.start_operation(FileOperation::Undo, cx);
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.start_operation(FileOperation::Redo, cx);
+    }
+
+    pub fn open_undo_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_command_palette(window, cx);
+        self.context_menu = None;
+        self.prompt_state = None;
+        self.batch_rename = None;
+        self.quick_look_open = false;
+        self.settings_open = false;
+        self.undo_history_open = true;
+        self.ui_anim.trigger_modal_open();
+        a11y::open_modal(self, ModalSurface::UndoHistory, 0, window, cx);
+
+        let engine = Arc::clone(&self.operations);
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn(async move {
+            let can_undo = engine.can_undo().await;
+            let can_redo = engine.can_redo().await;
+            let snapshot = engine.undo_history_snapshot().await;
+            let _ = tx.send((can_undo, can_redo, snapshot));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((can_undo, can_redo, snapshot)) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.can_undo = can_undo;
+                    explorer.can_redo = can_redo;
+                    explorer.undo_history = snapshot;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_undo_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo_history_open {
+            self.undo_history_open = false;
+            a11y::close_modal(self, ModalSurface::UndoHistory, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(op) = &mut self.active_operation {
+            op.cancelling = true;
+            op.cancel.cancel();
+            self.status_message = Some("Cancelling file operation…".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_operation(&mut self, operation: FileOperation, cx: &mut Context<Self>) {
+        let is_recycle_bin_op = operation.is_recycle_bin_operation();
+        let allowed_while_browsing_archive = matches!(
+            operation,
+            FileOperation::ExtractArchiveMembers { .. } | FileOperation::Undo | FileOperation::Redo
+        );
+        if !is_recycle_bin_op && self.refuse_in_recycle_bin("Editing recycled items", cx) {
+            return;
+        }
+        if !allowed_while_browsing_archive && self.refuse_in_virtual_archive("Modifying items", cx)
+        {
+            return;
+        }
+        if self.active_operation.is_some() {
+            self.status_message = Some("A file operation is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let title = operation.title();
+        let progress_title = operation.progress_title();
+        let kind = operation.operation_kind();
+        let is_undo = matches!(operation, FileOperation::Undo);
+        let is_redo = matches!(operation, FileOperation::Redo);
+        let is_recycle_delete = matches!(operation, FileOperation::Recycle(_));
+        let is_empty_recycle = matches!(operation, FileOperation::EmptyRecycleBin);
+        let cancel = CancellationToken::new();
+        self.status_message = None;
+        self.active_operation = Some(ActiveOperation {
+            title: progress_title,
+            kind,
+            current_item: String::new(),
+            completed_items: 0,
+            total_items: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            error: None,
+            cancelling: false,
+            cancel: cancel.clone(),
+        });
+        self.ensure_led_animation(cx);
+        cx.notify();
+
+        let engine = Arc::clone(&self.operations);
+        let clipboard = self.clipboard_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<OperationEvent>();
+
+        runtime.spawn(async move {
+            let (progress_tx, mut progress_rx) = mpsc::channel(16);
+            let drain_tx = event_tx.clone();
+            let drain = async move {
+                while let Some(progress) = progress_rx.recv().await {
+                    let _ = drain_tx.send(OperationEvent::Progress(progress));
+                }
+            };
+            let mut affected = Vec::new();
+            let (result, ()) = tokio::join!(
+                operation.run(
+                    Arc::clone(&engine),
+                    clipboard,
+                    cancel,
+                    progress_tx,
+                    &mut affected,
+                ),
+                drain,
+            );
+            let can_undo = engine.can_undo().await;
+            let can_redo = engine.can_redo().await;
+            let undo_history = engine.undo_history_snapshot().await;
+            let _ = event_tx.send(OperationEvent::Finished {
+                result,
+                can_undo,
+                can_redo,
+                undo_history,
+                affected,
+                is_undo,
+                is_redo,
+                is_recycle_delete,
+                is_recycle_bin_op,
+                is_empty_recycle,
+            });
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                let ok = this
+                    .update(cx, |explorer, cx| match event {
+                        OperationEvent::Progress(progress) => {
+                            if let Some(active) = &mut explorer.active_operation {
+                                active.title = operation_kind_title(progress.kind);
+                                active.kind = Some(progress.kind);
+                                active.current_item = progress.current_item;
+                                active.completed_items = progress.completed_items;
+                                active.total_items = progress.total_items;
+                                active.bytes_done = progress.bytes_copied;
+                                active.bytes_total = progress.total_bytes;
+                                active.error = progress.error;
+                            }
+                            cx.notify();
+                        }
+                        OperationEvent::Finished {
+                            result,
+                            can_undo,
+                            can_redo,
+                            undo_history,
+                            affected,
+                            is_undo,
+                            is_redo,
+                            is_recycle_delete,
+                            is_recycle_bin_op,
+                            is_empty_recycle,
+                        } => {
+                            let succeeded = result.is_ok();
+                            explorer.active_operation = None;
+                            explorer.can_undo = can_undo;
+                            explorer.can_redo = can_redo;
+                            explorer.undo_history = undo_history;
+                            explorer.status_message = Some(operation_message(title, result));
+                            if is_undo || is_redo {
+                                explorer.directories.clear();
+                                explorer.refresh(cx);
+                            } else if is_recycle_bin_op {
+                                if is_empty_recycle && succeeded {
+                                    explorer.recycle_bin_has_items = false;
+                                }
+                                explorer.refresh_affected_paths(&affected, cx);
+                                if explorer.is_recycle_bin_mode() {
+                                    explorer.load_recycle_bin(false, cx);
+                                } else {
+                                    explorer.refresh_recycle_bin_icons(cx);
+                                }
+                            } else {
+                                if is_recycle_delete && succeeded {
+                                    explorer.recycle_bin_has_items = true;
+                                    explorer.refresh_recycle_bin_icons(cx);
+                                }
+                                explorer.refresh_affected_paths(&affected, cx);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_affected_paths(&mut self, affected: &[PathBuf], cx: &mut Context<Self>) {
+        let mut reload_current = false;
+        let current = self.current_path().to_path_buf();
+
+        for path in affected {
+            self.directories.invalidate(path);
+            self.folder_sizes.invalidate_prefix(path);
+            self.folder_sizes.invalidate_ancestors(path);
+            if let Some(store) = self.folder_size_store.clone() {
+                let path_for_db = path.clone();
+                self.runtime.spawn_blocking(move || {
+                    let _ = store.invalidate_with_ancestors(&path_for_db);
+                });
+            }
+            if same_path(path, &current) {
+                reload_current = true;
+            }
+        }
+
+        if reload_current {
+            self.load_directory(current, false, false, cx);
+        }
+        if self.dual_pane {
+            let secondary = self.secondary.path.clone();
+            if affected.iter().any(|path| same_path(path, &secondary)) {
+                self.load_secondary_directory(secondary, false, false, cx);
+            }
+        }
+    }
+
+    pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let path = self.active_directory();
+        let profile = terminal_profile_from_config(self.config.normalized_terminal());
+        self.spawn_shell_task(
+            path,
+            move |dir| launch_terminal_with_profile(dir, profile),
+            cx,
+        );
+    }
+
+    pub(super) fn folder_app_menu_entries(&self) -> Vec<(usize, String)> {
+        self.folder_apps
+            .iter()
+            .enumerate()
+            .map(|(idx, app)| (idx, app.label.clone()))
+            .collect()
+    }
+
+    pub fn open_directory_in_app_index(
+        &mut self,
+        dir: PathBuf,
+        app_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if ArchiveVirtualPath::parse(&dir).is_some()
+            || RemoteVirtualPath::parse(&dir).is_some()
+            || Self::is_recycle_bin_path(&dir)
+        {
+            self.status_message =
+                Some("Opening virtual folders in external apps is not supported.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(app) = self.folder_apps.get(app_idx).cloned() else {
+            return;
+        };
+        let label = app.label.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let _ = tx.send(launch_folder_in_app(&dir, &app.executable, &app.extra_args));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.status_message = Some(match result {
+                    Ok(()) => format!("Opened in {label}."),
+                    Err(err) => err.to_string(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_active_directory_in_app_id(&mut self, app_id: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self
+            .folder_apps
+            .iter()
+            .position(|app| app.id.eq_ignore_ascii_case(app_id))
+        {
+            let dir = self.active_directory();
+            self.open_directory_in_app_index(dir, idx, cx);
+        } else {
+            self.status_message = Some(format!(
+                "Application '{app_id}' was not detected on this system."
+            ));
+            cx.notify();
+        }
+    }
+
+    pub fn show_properties(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .selected_entry()
+            .map_or_else(|| self.active_directory(), |e| e.path.clone());
+        self.spawn_shell_task(path, show_properties_dialog, cx);
+    }
+
+    pub(super) fn spawn_shell_task(
+        &mut self,
+        path: PathBuf,
+        action: impl FnOnce(&Path) -> OnyxResult<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_in_recycle_bin("That Shell action", cx)
+            || ArchiveVirtualPath::parse(&path).is_some()
+                && self.refuse_in_virtual_archive("That Shell action", cx)
+            || RemoteVirtualPath::parse(&path).is_some()
+                && self.refuse_in_remote("That Shell action", cx)
+        {
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel::<String>();
+        runtime.spawn_blocking(move || {
+            if let Err(error) = action(&path) {
+                let _ = tx.send(error.to_string());
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(message) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.status_message = Some(message);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

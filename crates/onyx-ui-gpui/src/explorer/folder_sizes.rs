@@ -266,7 +266,7 @@ impl OnyxExplorer {
                     .await;
 
                     match lookup {
-                        Ok((_, Some(cached))) => {
+                        Ok((_, Some(cached))) if !cached.truncated => {
                             let output = FolderSizeScanOutput {
                                 root: FolderSizeResult {
                                     total_bytes: cached.total_bytes,
@@ -278,7 +278,7 @@ impl OnyxExplorer {
                             let _ = tx.send(Some((dir_path, output)));
                             return;
                         }
-                        Ok((mtime, None)) => mtime,
+                        Ok((mtime, _)) => mtime,
                         Err(_) => entry_modified,
                     }
                 } else {
@@ -366,16 +366,9 @@ impl OnyxExplorer {
                         }
                     }
                     if let Some((path, output)) = outcome {
-                        for subtree in &output.subtrees {
-                            explorer.folder_sizes.put(
-                                &subtree.path,
-                                CachedFolderSize::new(
-                                    subtree.total_bytes,
-                                    subtree.file_count,
-                                    subtree.truncated,
-                                ),
-                            );
-                        }
+                        // All nested subtrees are persisted to SQLite (`upsert_batch`);
+                        // only insert the scanned root into the bounded in-memory LRU
+                        // so deep subtrees never evict sibling folders in the current view.
                         let cached = CachedFolderSize::new(
                             output.root.total_bytes,
                             output.root.file_count,

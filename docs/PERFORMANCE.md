@@ -11,6 +11,17 @@
 | Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
 | Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
 
+## Modularization & Cold-Start / Size Tuning (`target/release/onyx.exe`)
+
+Measured directly on the 2026-12-07 `release` build (`opt-level = "s"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`, with targeted `opt-level = 3` overrides on `onyx-core`, `onyx-fs`, `onyx-search`, and `onyx-operations`), two-phase sidebar bootstrap, lazy `IndexController`, and 14-module `explorer/` split:
+
+| Metric | Measured Result | Notes |
+|---|---|---|
+| Release executable size | **`26.62 MB`** (`27,908,608` bytes) | Down from `44.58 MB` (`opt-level = 3` global, `-40.3%`); `onyx-launch.exe` stub is `0.25 MB` |
+| GUI startup (`CreateProcess` -> `MainWindowHandle`, `--new-window D:\Onyx`) | **`251.00 ms`** median | 3 runs (`289.06` / `251.00` / `246.49` ms), 2 ms `.NET` poll; `< 300 ms` target met |
+| Idle `WorkingSet64` (4 s idle, warm tray retention) | `91.76 MB` | DX11/GPUI/font pages intentionally kept resident for instant warm restores; aggressive trim drops to `~15–17 MB` |
+| Idle `PrivateMemorySize64` (4 s idle) | `85.04 MB` | Down from `99.84 MB` |
+
 ## RustyFiles Parity Release (Blocks R1–R3, `target/release/onyx.exe`)
 
 Measured directly on the 2026-12-03 `release` build after completing RustyFiles Parity Blocks R1–R3 (Full Redo & Undo History + `Win+E` intercept/rollback, Archives as Folders + `.rar` read/extract via Windows `bsdtar`, and `ftp://` / `sftp://` virtual client + Sidebar connection manager):

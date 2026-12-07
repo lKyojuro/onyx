@@ -11,7 +11,6 @@ mod theme;
 use explorer::{
     StartupBootstrap, default_initial_path, open_explorer_window, start_preflight_enumeration,
 };
-use gpui_kit::assets::Assets;
 use onyx_config::ConfigStore;
 use onyx_core::GenerationId;
 use onyx_fs::{EnumerationOptions, FsEngine};
@@ -210,7 +209,7 @@ async fn smoke_test() -> AppResult<()> {
 }
 
 fn run_window(runtime: Arc<Runtime>, initial_path: PathBuf, bootstrap: StartupBootstrap) {
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
+    gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         if let Err(err) = open_explorer_window(runtime, initial_path, bootstrap, cx) {
             eprintln!("failed to open Onyx GPUI window: {err}");
