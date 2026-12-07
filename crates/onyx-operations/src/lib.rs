@@ -31,7 +31,8 @@ pub use path_guard::{
 pub use recycler::{Recycler, SpaceChecker, WindowsRecycler, WindowsSpaceChecker};
 pub use types::{
     ConflictDecision, ConflictInfo, ConflictPolicy, ConflictResolution, ConflictResolver,
-    OperationKind, OperationProgress, OperationReport, PermanentDeleteRequest,
+    OperationKind, OperationProgress, OperationReport, PauseGate, PermanentDeleteRequest,
+    TransferOptions,
 };
 pub use undo::{
     DEFAULT_UNDO_CAPACITY, RedoAction, RedoEntry, UndoAction, UndoEntry, UndoHistoryItem,

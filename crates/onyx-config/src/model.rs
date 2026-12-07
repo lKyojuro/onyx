@@ -143,6 +143,9 @@ pub struct AppConfig {
     /// User-defined external applications for opening directories ("Open in ...").
     #[serde(default)]
     pub open_folder_apps: Vec<CustomFolderApp>,
+    /// Verify copied/moved files byte-for-byte against their source before completing.
+    #[serde(default)]
+    pub verify_transfers: bool,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -179,6 +182,7 @@ impl Default for AppConfig {
             workspace_presets: Vec::new(),
             remote_connections: Vec::new(),
             open_folder_apps: Vec::new(),
+            verify_transfers: false,
             recent_locations: Vec::new(),
         }
     }

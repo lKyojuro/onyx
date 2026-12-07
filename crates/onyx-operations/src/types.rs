@@ -1,7 +1,11 @@
 //! Public value types for file operations, conflict policies, progress reporting, and results.
 
 use crate::undo::{RedoAction, UndoAction};
+use onyx_core::{OnyxError, OnyxResult};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Strategy applied when a destination path already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -150,6 +154,98 @@ pub struct OperationProgress {
     pub finished: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+}
+
+/// Cooperative pause/resume gate shared between UI controls and blocking file transfers.
+#[derive(Debug, Clone, Default)]
+pub struct PauseGate {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PauseGate {
+    /// Creates an active (unpaused) gate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pauses any worker threads awaiting this gate.
+    pub fn pause(&self) {
+        let (lock, _) = &*self.state;
+        let mut paused = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *paused = true;
+    }
+
+    /// Resumes all paused worker threads immediately.
+    pub fn resume(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut paused = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *paused = false;
+        cvar.notify_all();
+    }
+
+    /// Toggles the pause state and returns the new `is_paused` value.
+    pub fn toggle(&self) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut paused = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *paused = !*paused;
+        let now_paused = *paused;
+        if !now_paused {
+            cvar.notify_all();
+        }
+        now_paused
+    }
+
+    /// Returns `true` when the gate is currently paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        let (lock, _) = &*self.state;
+        *lock.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Blocks while paused, waking immediately on [`Self::resume`] or when `cancel` is triggered.
+    pub fn wait_if_paused(&self, cancel: &CancellationToken) -> OnyxResult<()> {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+        let (lock, cvar) = &*self.state;
+        let mut paused = lock.lock().unwrap_or_else(|err| err.into_inner());
+        while *paused {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+            let (guard, _) = cvar
+                .wait_timeout(paused, Duration::from_millis(40))
+                .unwrap_or_else(|err| err.into_inner());
+            paused = guard;
+        }
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Optional transfer controls for copy and move operations.
+#[derive(Debug, Clone, Default)]
+pub struct TransferOptions {
+    /// Cooperative pause/resume gate checked between files and copy chunks.
+    pub pause_gate: Option<PauseGate>,
+    /// When `true`, compare each copied file byte-for-byte against its source before completing.
+    pub verify_after_copy: bool,
+}
+
+impl TransferOptions {
+    /// Waits while paused, returning [`OnyxError::Cancelled`] if cancelled.
+    pub fn wait_if_paused(&self, cancel: &CancellationToken) -> OnyxResult<()> {
+        if let Some(gate) = &self.pause_gate {
+            gate.wait_if_paused(cancel)
+        } else if cancel.is_cancelled() {
+            Err(OnyxError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Summary report returned after an operation finishes (including partial failures).

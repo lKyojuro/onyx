@@ -732,6 +732,12 @@ pub fn render_settings_overlay(
         view.indexed_search,
         OnyxExplorer::set_indexed_search,
     );
+    let verify_transfers_controls = boolean_controls(
+        "settings-verify-transfers",
+        "Verify transfers",
+        config.verify_transfers,
+        OnyxExplorer::set_verify_transfers,
+    );
 
     let add_excluded_focus = ring.slot();
     let mut excluded_controls: Vec<AnyElement> = vec![
@@ -1013,6 +1019,12 @@ pub fn render_settings_overlay(
                     "Auto scans folders automatically; On Demand uses cache until requested.",
                     theme,
                     size_controls,
+                ))
+                .child(settings_row(
+                    "Verify transfers (byte-for-byte)",
+                    "Compare copied files byte-for-byte against their source and reject corrupted writes.",
+                    theme,
+                    verify_transfers_controls,
                 ));
         }
         SettingsTab::Search => {

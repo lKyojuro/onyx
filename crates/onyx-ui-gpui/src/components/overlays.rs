@@ -918,6 +918,8 @@ pub fn render_operation_progress_toast(
 
     let title = if op.cancelling {
         "Cancelling…"
+    } else if op.paused {
+        "Paused"
     } else if op.title.is_empty() {
         "Running operation"
     } else {
@@ -930,10 +932,15 @@ pub fn render_operation_progress_toast(
         op.completed_items,
         op.total_items,
     );
-    let badge_text = match mode {
-        ProgressMode::Determinate { percent, .. } => format!("{percent}%"),
-        ProgressMode::Indeterminate => "Working".to_string(),
+    let badge_text = if op.paused {
+        "Paused".to_string()
+    } else {
+        match mode {
+            ProgressMode::Determinate { percent, .. } => format!("{percent}%"),
+            ProgressMode::Indeterminate => "Working".to_string(),
+        }
     };
+    let queued_count = view.queued_operation_count();
     let counter_text = format_operation_counter(
         op.bytes_done,
         op.bytes_total,
@@ -945,6 +952,55 @@ pub fn render_operation_progress_toast(
         ProgressMode::Determinate { percent, .. } => format!("{title}, {percent} percent"),
         ProgressMode::Indeterminate => format!("{title}, in progress"),
     };
+
+    let mut header_badges = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(5.0));
+    if op.verify_after_copy {
+        header_badges = header_badges.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(RADIUS_SM)
+                .bg(theme.bg_surface())
+                .border_1()
+                .border_color(theme.border_subtle())
+                .text_size(FONT_XS)
+                .text_color(theme.text_secondary())
+                .child("Verify"),
+        );
+    }
+    if queued_count > 0 {
+        header_badges = header_badges.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(RADIUS_SM)
+                .bg(theme.bg_surface())
+                .border_1()
+                .border_color(theme.border_subtle())
+                .text_size(FONT_XS)
+                .text_color(theme.text_secondary())
+                .child(format!("+{queued_count} queued")),
+        );
+    }
+    header_badges = header_badges.child(
+        div()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(RADIUS_SM)
+            .bg(theme.accent_subtle())
+            .text_size(FONT_XS)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent_bright())
+            .child(badge_text),
+    );
 
     let header = div()
         .flex()
@@ -977,18 +1033,7 @@ pub fn render_operation_progress_toast(
                         .child(title.to_string()),
                 ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(RADIUS_SM)
-                .bg(theme.accent_subtle())
-                .text_size(FONT_XS)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.accent_bright())
-                .child(badge_text),
-        );
+        .child(header_badges);
 
     let mut content = div()
         .flex()
@@ -1064,6 +1109,61 @@ pub fn render_operation_progress_toast(
         }
     };
 
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(6.0));
+    if op.pause_gate.is_some() {
+        actions = actions.child(
+            fluent_action_button(
+                ActionButtonProps {
+                    id: "op-toast-pause".into(),
+                    glyph: None,
+                    trailing_glyph: None,
+                    label: Some(if op.paused { "Resume" } else { "Pause" }),
+                    active: op.paused,
+                    primary: false,
+                    danger: false,
+                    enabled: !op.cancelling,
+                    compact: true,
+                    min_width: px(56.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| explorer.toggle_pause_operation(cx)),
+            )
+            .aria_label(if op.paused {
+                "Resume file operation"
+            } else {
+                "Pause file operation"
+            }),
+        );
+    }
+    actions = actions.child(
+        fluent_action_button(
+            ActionButtonProps {
+                id: "op-toast-cancel".into(),
+                glyph: None,
+                trailing_glyph: None,
+                label: Some(if op.cancelling {
+                    "Cancelling"
+                } else {
+                    "Cancel"
+                }),
+                active: false,
+                primary: false,
+                danger: true,
+                enabled: !op.cancelling,
+                compact: true,
+                min_width: px(60.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.cancel_operation(cx)),
+        )
+        .aria_label("Cancel file operation"),
+    );
+
     let footer = div()
         .flex()
         .flex_row()
@@ -1080,29 +1180,7 @@ pub fn render_operation_progress_toast(
                 .text_color(theme.text_muted())
                 .child(counter_text),
         )
-        .child(
-            fluent_action_button(
-                ActionButtonProps {
-                    id: "op-toast-cancel".into(),
-                    glyph: None,
-                    trailing_glyph: None,
-                    label: Some(if op.cancelling {
-                        "Cancelling"
-                    } else {
-                        "Cancel"
-                    }),
-                    active: false,
-                    primary: false,
-                    danger: true,
-                    enabled: !op.cancelling,
-                    compact: true,
-                    min_width: px(60.0),
-                },
-                theme,
-                cx.listener(|explorer, _, _, cx| explorer.cancel_operation(cx)),
-            )
-            .aria_label("Cancel file operation"),
-        );
+        .child(actions);
 
     content = content.child(progress_track).child(footer);
 

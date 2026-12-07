@@ -683,6 +683,20 @@ impl OnyxExplorer {
         .detach();
     }
 
+    pub fn set_verify_transfers(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.config.verify_transfers == enable {
+            return;
+        }
+        self.config.verify_transfers = enable;
+        self.persist_config();
+        self.status_message = Some(if enable {
+            "Transfers will be verified byte-for-byte after copying.".to_string()
+        } else {
+            "Byte-for-byte transfer verification disabled.".to_string()
+        });
+        cx.notify();
+    }
+
     pub fn set_keep_running_in_background(&mut self, enable: bool, cx: &mut Context<Self>) {
         if self.config.keep_running_in_background == enable {
             return;

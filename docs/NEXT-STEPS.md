@@ -20,5 +20,5 @@ Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
 - [x] **Cold-Start & Binary-Größe zurück unter Zielwerte bringen:**
   - Cold-Start wieder unter `< 300 ms` gedrückt (`251,00 ms` Median bei `--new-window D:\Onyx`).
   - Release-Binary-Größe von `44,58 MB` auf `26,62 MB` reduziert (`opt-level = "s"` global + `opt-level = 3` für Core-/FS-/Search-/Operations-Crates) und Idle-`PrivateMemorySize64` auf `85,04 MB` gesenkt.
-- [ ] **Transfer-Engine Upgrade:** Pause/Resume für laufende Kopier-/Verschiebevorgänge, Transfer-Queue und optionale Byte-für-Byte-/Hash-Verifizierung.
+- [x] **Transfer-Engine Upgrade:** Pause/Resume für laufende Kopier-/Verschiebevorgänge, Transfer-Queue und optionale Byte-für-Byte-/Hash-Verifizierung.
 - [ ] **Code-Signing & offizielles GitHub-Release:** Signierte MSI/MSIX-Installer und öffentliches Tag-Release (`git tag v0.2.0`) veröffentlichen.

@@ -220,6 +220,7 @@ impl FileOperation {
         self,
         engine: Arc<FileOperationsEngine>,
         clipboard: mpsc::UnboundedSender<ClipboardCommand>,
+        transfer_options: TransferOptions,
         cancel: CancellationToken,
         progress: mpsc::Sender<OperationProgress>,
         affected: &mut Vec<PathBuf>,
@@ -305,29 +306,28 @@ impl FileOperation {
                 for path in &sources {
                     add_parent(affected, path);
                 }
-                if per_destination.is_empty() {
-                    engine
-                        .copy_items(&sources, &destination, conflict, cancel, Some(progress))
-                        .await
-                } else {
-                    let fallback = conflict_resolution_from_policy(conflict);
-                    engine
-                        .copy_items_with_resolver(
-                            &sources,
-                            &destination,
-                            conflict,
-                            move |info: &ConflictInfo| {
+                let fallback = conflict_resolution_from_policy(conflict);
+                engine
+                    .copy_items_with_options(
+                        &sources,
+                        &destination,
+                        conflict,
+                        move |info: &ConflictInfo| {
+                            if per_destination.is_empty() {
+                                ConflictDecision::for_all(fallback)
+                            } else {
                                 let resolution = per_destination
                                     .iter()
                                     .find(|(path, _)| same_path(path, &info.destination))
                                     .map_or(fallback, |(_, &res)| res);
                                 ConflictDecision::once(resolution)
-                            },
-                            cancel,
-                            Some(progress),
-                        )
-                        .await
-                }
+                            }
+                        },
+                        transfer_options,
+                        cancel,
+                        Some(progress),
+                    )
+                    .await
             }
             Self::MoveItems {
                 sources,
@@ -340,29 +340,28 @@ impl FileOperation {
                 for path in &sources {
                     add_parent(affected, path);
                 }
-                let report = if per_destination.is_empty() {
-                    engine
-                        .move_items(&sources, &destination, conflict, cancel, Some(progress))
-                        .await
-                } else {
-                    let fallback = conflict_resolution_from_policy(conflict);
-                    engine
-                        .move_items_with_resolver(
-                            &sources,
-                            &destination,
-                            conflict,
-                            move |info: &ConflictInfo| {
+                let fallback = conflict_resolution_from_policy(conflict);
+                let report = engine
+                    .move_items_with_options(
+                        &sources,
+                        &destination,
+                        conflict,
+                        move |info: &ConflictInfo| {
+                            if per_destination.is_empty() {
+                                ConflictDecision::for_all(fallback)
+                            } else {
                                 let resolution = per_destination
                                     .iter()
                                     .find(|(path, _)| same_path(path, &info.destination))
                                     .map_or(fallback, |(_, &res)| res);
                                 ConflictDecision::once(resolution)
-                            },
-                            cancel,
-                            Some(progress),
-                        )
-                        .await
-                };
+                            }
+                        },
+                        transfer_options,
+                        cancel,
+                        Some(progress),
+                    )
+                    .await;
                 if from_cut_clipboard
                     && let Ok(report) = &report
                     && let Some(UndoAction::ReverseMoves(moves)) = &report.undo_action
@@ -1436,9 +1435,34 @@ impl OnyxExplorer {
         }
     }
 
+    #[must_use]
+    pub(crate) fn queued_operation_count(&self) -> usize {
+        self.queued_operations.len()
+    }
+
+    pub fn toggle_pause_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(op) = &mut self.active_operation
+            && !op.cancelling
+            && let Some(gate) = &op.pause_gate
+        {
+            let paused = gate.toggle();
+            op.paused = paused;
+            self.status_message = Some(if paused {
+                format!("Paused {}…", op.title.to_ascii_lowercase())
+            } else {
+                format!("Resumed {}.", op.title.to_ascii_lowercase())
+            });
+            cx.notify();
+        }
+    }
+
     pub fn cancel_operation(&mut self, cx: &mut Context<Self>) {
         if let Some(op) = &mut self.active_operation {
             op.cancelling = true;
+            op.paused = false;
+            if let Some(gate) = &op.pause_gate {
+                gate.resume();
+            }
             op.cancel.cancel();
             self.status_message = Some("Cancelling file operation…".to_string());
             cx.notify();
@@ -1459,18 +1483,34 @@ impl OnyxExplorer {
             return;
         }
         if self.active_operation.is_some() {
-            self.status_message = Some("A file operation is already in progress.".to_string());
+            let queued_title = operation.title();
+            self.queued_operations.push_back(operation);
+            let waiting = self.queued_operations.len();
+            self.status_message = Some(format!(
+                "Queued {queued_title} ({waiting} operation{} waiting).",
+                if waiting == 1 { "" } else { "s" }
+            ));
             cx.notify();
             return;
         }
         let title = operation.title();
         let progress_title = operation.progress_title();
         let kind = operation.operation_kind();
+        let is_transfer = matches!(
+            operation,
+            FileOperation::CopyItems { .. } | FileOperation::MoveItems { .. }
+        );
         let is_undo = matches!(operation, FileOperation::Undo);
         let is_redo = matches!(operation, FileOperation::Redo);
         let is_recycle_delete = matches!(operation, FileOperation::Recycle(_));
         let is_empty_recycle = matches!(operation, FileOperation::EmptyRecycleBin);
         let cancel = CancellationToken::new();
+        let pause_gate = is_transfer.then(PauseGate::new);
+        let verify_after_copy = is_transfer && self.config.verify_transfers;
+        let transfer_options = TransferOptions {
+            pause_gate: pause_gate.clone(),
+            verify_after_copy,
+        };
         self.status_message = None;
         self.active_operation = Some(ActiveOperation {
             title: progress_title,
@@ -1481,6 +1521,9 @@ impl OnyxExplorer {
             bytes_done: 0,
             bytes_total: 0,
             error: None,
+            paused: false,
+            pause_gate,
+            verify_after_copy,
             cancelling: false,
             cancel: cancel.clone(),
         });
@@ -1505,6 +1548,7 @@ impl OnyxExplorer {
                 operation.run(
                     Arc::clone(&engine),
                     clipboard,
+                    transfer_options,
                     cancel,
                     progress_tx,
                     &mut affected,
@@ -1582,6 +1626,9 @@ impl OnyxExplorer {
                                     explorer.refresh_recycle_bin_icons(cx);
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
+                            }
+                            if let Some(next_op) = explorer.queued_operations.pop_front() {
+                                explorer.start_operation(next_op, cx);
                             }
                             cx.notify();
                         }

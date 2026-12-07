@@ -9,13 +9,14 @@ use crate::path_guard::{
 use crate::recycler::{Recycler, SpaceChecker, WindowsRecycler, WindowsSpaceChecker};
 use crate::types::{
     ConflictInfo, ConflictPolicy, ConflictResolution, ConflictResolver, OperationKind,
-    OperationProgress, OperationReport, PermanentDeleteRequest,
+    OperationProgress, OperationReport, PermanentDeleteRequest, TransferOptions,
 };
 use crate::undo::{RedoAction, RedoEntry, UndoAction, UndoEntry, UndoHistorySnapshot, UndoJournal};
 use chrono::Utc;
 use onyx_core::{OnyxError, OnyxResult};
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -115,8 +116,16 @@ impl FileOperationsEngine {
         cancel: CancellationToken,
         progress: Option<mpsc::Sender<OperationProgress>>,
     ) -> OnyxResult<OperationReport> {
-        self.copy_items_internal(sources, destination_dir, conflict, None, cancel, progress)
-            .await
+        self.copy_items_internal(
+            sources,
+            destination_dir,
+            conflict,
+            None,
+            TransferOptions::default(),
+            cancel,
+            progress,
+        )
+        .await
     }
 
     /// Copies `sources` into `destination_dir`, invoking `resolver` whenever a destination
@@ -139,18 +148,49 @@ impl FileOperationsEngine {
             destination_dir,
             default_conflict,
             Some(Box::new(resolver)),
+            TransferOptions::default(),
             cancel,
             progress,
         )
         .await
     }
 
+    /// Copies `sources` into `destination_dir` with explicit [`TransferOptions`]
+    /// (cooperative pause/resume gate and optional byte-for-byte verification).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_items_with_options<R>(
+        &self,
+        sources: &[PathBuf],
+        destination_dir: &Path,
+        default_conflict: ConflictPolicy,
+        resolver: R,
+        options: TransferOptions,
+        cancel: CancellationToken,
+        progress: Option<mpsc::Sender<OperationProgress>>,
+    ) -> OnyxResult<OperationReport>
+    where
+        R: ConflictResolver + 'static,
+    {
+        self.copy_items_internal(
+            sources,
+            destination_dir,
+            default_conflict,
+            Some(Box::new(resolver)),
+            options,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn copy_items_internal(
         &self,
         sources: &[PathBuf],
         destination_dir: &Path,
         conflict: ConflictPolicy,
         resolver: Option<Box<dyn ConflictResolver>>,
+        options: TransferOptions,
         cancel: CancellationToken,
         progress: Option<mpsc::Sender<OperationProgress>>,
     ) -> OnyxResult<OperationReport> {
@@ -167,6 +207,7 @@ impl FileOperationsEngine {
                 &destination_dir,
                 conflict,
                 resolver,
+                &options,
                 &cancel,
                 progress.as_ref(),
                 space_checker.as_ref(),
@@ -192,8 +233,16 @@ impl FileOperationsEngine {
         cancel: CancellationToken,
         progress: Option<mpsc::Sender<OperationProgress>>,
     ) -> OnyxResult<OperationReport> {
-        self.move_items_internal(sources, destination_dir, conflict, None, cancel, progress)
-            .await
+        self.move_items_internal(
+            sources,
+            destination_dir,
+            conflict,
+            None,
+            TransferOptions::default(),
+            cancel,
+            progress,
+        )
+        .await
     }
 
     /// Moves `sources` into `destination_dir`, invoking `resolver` whenever a destination
@@ -216,18 +265,49 @@ impl FileOperationsEngine {
             destination_dir,
             default_conflict,
             Some(Box::new(resolver)),
+            TransferOptions::default(),
             cancel,
             progress,
         )
         .await
     }
 
+    /// Moves `sources` into `destination_dir` with explicit [`TransferOptions`]
+    /// (cooperative pause/resume gate and optional byte-for-byte verification on cross-volume moves).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn move_items_with_options<R>(
+        &self,
+        sources: &[PathBuf],
+        destination_dir: &Path,
+        default_conflict: ConflictPolicy,
+        resolver: R,
+        options: TransferOptions,
+        cancel: CancellationToken,
+        progress: Option<mpsc::Sender<OperationProgress>>,
+    ) -> OnyxResult<OperationReport>
+    where
+        R: ConflictResolver + 'static,
+    {
+        self.move_items_internal(
+            sources,
+            destination_dir,
+            default_conflict,
+            Some(Box::new(resolver)),
+            options,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn move_items_internal(
         &self,
         sources: &[PathBuf],
         destination_dir: &Path,
         conflict: ConflictPolicy,
         resolver: Option<Box<dyn ConflictResolver>>,
+        options: TransferOptions,
         cancel: CancellationToken,
         progress: Option<mpsc::Sender<OperationProgress>>,
     ) -> OnyxResult<OperationReport> {
@@ -243,6 +323,7 @@ impl FileOperationsEngine {
                 &destination_dir,
                 conflict,
                 resolver,
+                &options,
                 &cancel,
                 progress.as_ref(),
                 space_checker.as_ref(),
@@ -342,6 +423,7 @@ impl FileOperationsEngine {
                 &parent_dir,
                 ConflictPolicy::AutoRename,
                 None,
+                &TransferOptions::default(),
                 &cancel,
                 progress.as_ref(),
                 space_checker.as_ref(),
@@ -569,6 +651,7 @@ fn copy_items_blocking(
     destination_dir: &Path,
     conflict: ConflictPolicy,
     mut resolver: Option<Box<dyn ConflictResolver>>,
+    options: &TransferOptions,
     cancel: &CancellationToken,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     space_checker: &dyn SpaceChecker,
@@ -610,7 +693,7 @@ fn copy_items_blocking(
                     || path_exists_any(&desired)
                     || src.starts_with(destination_dir)
                 {
-                    batch.execute(workers, cancel, &mut transfer, &mut report)?;
+                    batch.execute(workers, options, cancel, &mut transfer, &mut report)?;
                 }
                 let meta = fs::symlink_metadata(src)?;
                 let target = match resolve_item_conflict(
@@ -651,7 +734,7 @@ fn copy_items_blocking(
             batch.items.push((src, planned));
         }
 
-        batch.execute(workers, cancel, &mut transfer, &mut report)
+        batch.execute(workers, options, cancel, &mut transfer, &mut report)
     })();
 
     transfer.emit("", true, result.is_err());
@@ -685,6 +768,7 @@ impl CopyBatch<'_> {
     fn execute(
         &mut self,
         workers: usize,
+        options: &TransferOptions,
         cancel: &CancellationToken,
         progress: &mut TransferProgress<'_>,
         report: &mut OperationReport,
@@ -692,7 +776,14 @@ impl CopyBatch<'_> {
         if self.items.is_empty() {
             return Ok(());
         }
-        let failures = execute_copy_plan(&self.files, self.items.len(), workers, cancel, progress)?;
+        let failures = execute_copy_plan(
+            &self.files,
+            self.items.len(),
+            workers,
+            options,
+            cancel,
+            progress,
+        )?;
         for ((source, planned), failure) in self.items.drain(..).zip(failures) {
             match planned.and_then(|target| failure.map_or(Ok(target), Err)) {
                 Ok(Some(target)) => {
@@ -854,6 +945,7 @@ fn execute_copy_plan(
     files: &[PlannedFile],
     top_count: usize,
     workers: usize,
+    options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
 ) -> OnyxResult<Vec<Option<OnyxError>>> {
@@ -874,7 +966,7 @@ fn execute_copy_plan(
         {
             return;
         }
-        let result = transfer_file(file, tiny_fast_path, &cancel, progress);
+        let result = transfer_file(file, tiny_fast_path, options, &cancel, progress);
         match result {
             Ok(()) => {}
             Err(OnyxError::Cancelled) => cancel.cancel(),
@@ -893,6 +985,10 @@ fn execute_copy_plan(
             for _ in 0..workers.min(small.len()) {
                 scope.spawn(|| {
                     while !cancel.is_cancelled() {
+                        if options.wait_if_paused(&cancel).is_err() {
+                            cancel.cancel();
+                            break;
+                        }
                         let Some(file) = small.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
                         };
@@ -903,7 +999,7 @@ fn execute_copy_plan(
         });
     }
     for file in files {
-        check_cancelled(&cancel)?;
+        options.wait_if_paused(&cancel)?;
         if !parallel || file.size >= SMALL_FILE_LIMIT {
             copy(file, false);
         }
@@ -918,10 +1014,11 @@ fn execute_copy_plan(
 fn transfer_file(
     file: &PlannedFile,
     tiny_fast_path: bool,
+    options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
 ) -> OnyxResult<()> {
-    check_cancelled(cancel)?;
+    options.wait_if_paused(cancel)?;
     let meta = fs::symlink_metadata(&file.src)?;
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(OnyxError::InvalidPath {
@@ -931,12 +1028,18 @@ fn transfer_file(
     let size = meta.len();
     if onyx_windows::try_clone_file_refs(&file.src, &file.dst)? {
         progress.add_bytes(&file.src, size);
+        if options.verify_after_copy {
+            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
+        }
         return Ok(());
     }
 
     if tiny_fast_path && size < 128 * 1024 {
         let done = copy_tiny_file(&file.src, &file.dst, &meta, cancel)?;
         progress.add_bytes(&file.src, done);
+        if options.verify_after_copy {
+            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
+        }
         return Ok(());
     }
 
@@ -955,12 +1058,72 @@ fn transfer_file(
                 progress.add_bytes(&file.src, done - reported);
                 reported = done;
             }
+            let _ = options.wait_if_paused(cancel);
         },
     )?;
     if size > reported {
         progress.add_bytes(&file.src, size - reported);
     }
+    if options.verify_after_copy {
+        verify_file_bytes(&file.src, &file.dst, options, cancel)?;
+    }
     Ok(())
+}
+
+/// Streams `src` and `dst` in 256 KiB chunks to verify an exact byte-for-byte match.
+/// On mismatch, deletes the corrupted destination file and returns an error.
+fn verify_file_bytes(
+    src: &Path,
+    dst: &Path,
+    options: &TransferOptions,
+    cancel: &CancellationToken,
+) -> OnyxResult<()> {
+    const VERIFY_BUF_LEN: usize = 256 * 1024;
+    let src_len = fs::metadata(src)?.len();
+    let dst_len = fs::metadata(dst)?.len();
+    if src_len != dst_len {
+        let _ = fs::remove_file(dst);
+        return Err(OnyxError::OperationFailed {
+            message: format!(
+                "Verification failed for '{}' (expected {src_len} bytes, got {dst_len})",
+                dst.display()
+            ),
+        });
+    }
+
+    let mut src_file = File::open(src)?;
+    let mut dst_file = File::open(dst)?;
+    let mut src_buf = vec![0u8; VERIFY_BUF_LEN];
+    let mut dst_buf = vec![0u8; VERIFY_BUF_LEN];
+
+    loop {
+        options.wait_if_paused(cancel)?;
+        let n_src = read_full_or_eof(&mut src_file, &mut src_buf)?;
+        let n_dst = read_full_or_eof(&mut dst_file, &mut dst_buf)?;
+        if n_src != n_dst || src_buf[..n_src] != dst_buf[..n_dst] {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Err(OnyxError::OperationFailed {
+                message: format!("Byte-for-byte verification failed for '{}'", dst.display()),
+            });
+        }
+        if n_src == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
 }
 
 fn copy_tiny_file(
@@ -1083,6 +1246,7 @@ fn move_items_blocking(
     destination_dir: &Path,
     conflict: ConflictPolicy,
     mut resolver: Option<Box<dyn ConflictResolver>>,
+    options: &TransferOptions,
     cancel: &CancellationToken,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     space_checker: &dyn SpaceChecker,
@@ -1185,7 +1349,8 @@ fn move_items_blocking(
             Ok(()) => Ok(()),
             Err(err) if is_cross_device_error(&err) => {
                 // Cross-volume move: copy completely, then delete source.
-                let result = copy_for_cross_volume_move(src, &target, &meta, cancel, &transfer);
+                let result =
+                    copy_for_cross_volume_move(src, &target, &meta, options, cancel, &transfer);
                 match result {
                     Ok(CopyOutcome::Copied) => {
                         check_cancelled(cancel).and_then(|()| remove_existing_for_overwrite(src))
@@ -1231,6 +1396,7 @@ fn copy_for_cross_volume_move(
     src: &Path,
     dst: &Path,
     meta: &fs::Metadata,
+    options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
 ) -> OnyxResult<CopyOutcome> {
@@ -1244,7 +1410,7 @@ fn copy_for_cross_volume_move(
     };
     let outcome = plan.entry(src, dst, meta)?;
     let workers = onyx_windows::recommended_transfer_workers(src, dst);
-    let mut failures = execute_copy_plan(&files, 1, workers, cancel, progress)?;
+    let mut failures = execute_copy_plan(&files, 1, workers, options, cancel, progress)?;
     match failures.pop().flatten() {
         Some(err) => Err(err),
         None => Ok(outcome),
@@ -1722,6 +1888,7 @@ fn execute_redo_blocking(
                         .and_then(|(_, res)| res.as_ref().ok().and_then(|opt| opt.as_deref()))
                         .unwrap_or_else(|| Path::new(".")),
                 ),
+                &TransferOptions::default(),
                 &cancel,
                 &transfer,
             )?;
@@ -1810,7 +1977,15 @@ mod tests {
         plan.entry(&source, &forced, &fs::metadata(&source).unwrap())
             .unwrap();
         let progress = TransferProgress::new(1, OperationKind::Copy, 1, 0, None);
-        let failures = execute_copy_plan(&files, 1, 4, &cancel, &progress).unwrap();
+        let failures = execute_copy_plan(
+            &files,
+            1,
+            4,
+            &TransferOptions::default(),
+            &cancel,
+            &progress,
+        )
+        .unwrap();
         assert!(failures[0].is_none());
 
         for index in 0..64u8 {
@@ -1907,7 +2082,16 @@ mod tests {
         std::thread::scope(|scope| {
             // Hold the progress lock until the callback accounts for its first bytes.
             let update = progress.last_update.lock().unwrap();
-            let worker = scope.spawn(|| execute_copy_plan(&[file], 1, 1, &cancel, &progress));
+            let worker = scope.spawn(|| {
+                execute_copy_plan(
+                    &[file],
+                    1,
+                    1,
+                    &TransferOptions::default(),
+                    &cancel,
+                    &progress,
+                )
+            });
             let start = Instant::now();
             while progress.bytes.load(Ordering::Relaxed) == 0
                 && !worker.is_finished()
@@ -1982,7 +2166,13 @@ mod tests {
         let mut report = OperationReport::default();
         let mut progress = TransferProgress::new(1, OperationKind::Copy, 1, 0, None);
         batch
-            .execute(4, &cancel, &mut progress, &mut report)
+            .execute(
+                4,
+                &TransferOptions::default(),
+                &cancel,
+                &mut progress,
+                &mut report,
+            )
             .unwrap();
         assert!(report.succeeded.is_empty());
         assert_eq!(report.failed.len(), 1);
@@ -2862,5 +3052,115 @@ mod tests {
         engine.create_dir(work.path(), "Gamma").await.unwrap();
         assert!(!engine.can_redo().await);
         assert_eq!(engine.redo_len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn copy_with_pause_gate_pauses_and_resumes_cleanly() {
+        let work = TempDir::new().unwrap();
+        let (engine, _) = test_engine(&work);
+        let src = work.path().join("payload.bin");
+        let dst_dir = work.path().join("dest");
+        fs::create_dir(&dst_dir).unwrap();
+        let payload = vec![0x5Au8; 512 * 1024];
+        fs::write(&src, &payload).unwrap();
+
+        let gate = crate::types::PauseGate::new();
+        gate.pause();
+        let gate_resume = gate.clone();
+        let resume_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(gate_resume.is_paused());
+            gate_resume.resume();
+        });
+
+        let options = TransferOptions {
+            pause_gate: Some(gate.clone()),
+            verify_after_copy: true,
+        };
+        let started = Instant::now();
+        let report = engine
+            .copy_items_with_options(
+                std::slice::from_ref(&src),
+                &dst_dir,
+                ConflictPolicy::Overwrite,
+                |_: &ConflictInfo| {
+                    crate::types::ConflictDecision::for_all(ConflictResolution::Overwrite)
+                },
+                options,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        resume_task.await.unwrap();
+
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(!gate.is_paused());
+        assert_eq!(report.succeeded.len(), 1);
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read(dst_dir.join("payload.bin")).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn copy_cancels_cleanly_while_paused() {
+        let work = TempDir::new().unwrap();
+        let (engine, _) = test_engine(&work);
+        let src = work.path().join("paused.bin");
+        let dst_dir = work.path().join("dest");
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(&src, vec![0xA5u8; 64 * 1024]).unwrap();
+
+        let gate = crate::types::PauseGate::new();
+        gate.pause();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_clone.cancel();
+        });
+
+        let res = engine
+            .copy_items_with_options(
+                std::slice::from_ref(&src),
+                &dst_dir,
+                ConflictPolicy::Overwrite,
+                |_: &ConflictInfo| {
+                    crate::types::ConflictDecision::for_all(ConflictResolution::Overwrite)
+                },
+                TransferOptions {
+                    pause_gate: Some(gate),
+                    verify_after_copy: false,
+                },
+                cancel,
+                None,
+            )
+            .await;
+
+        assert!(matches!(res, Err(OnyxError::Cancelled)));
+        assert!(!dst_dir.join("paused.bin").exists());
+    }
+
+    #[test]
+    fn verify_file_bytes_accepts_identical_and_rejects_corrupted_copy() {
+        let work = TempDir::new().unwrap();
+        let src = work.path().join("src.bin");
+        let dst_ok = work.path().join("dst_ok.bin");
+        let dst_bad = work.path().join("dst_bad.bin");
+        let data = vec![0x3Cu8; 300 * 1024];
+        fs::write(&src, &data).unwrap();
+        fs::write(&dst_ok, &data).unwrap();
+
+        let mut corrupted = data;
+        corrupted[260 * 1024] ^= 0xFF;
+        fs::write(&dst_bad, &corrupted).unwrap();
+
+        let cancel = CancellationToken::new();
+        let opts = TransferOptions::default();
+        verify_file_bytes(&src, &dst_ok, &opts, &cancel).unwrap();
+        assert!(dst_ok.exists());
+
+        let err = verify_file_bytes(&src, &dst_bad, &opts, &cancel).unwrap_err();
+        assert!(err.to_string().contains("verification failed"));
+        assert!(!dst_bad.exists(), "corrupted destination should be removed");
     }
 }

@@ -95,9 +95,10 @@ use onyx_fs::{
 use onyx_operations::{
     ArchiveEntry, BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
     ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress, OperationReport,
-    PermanentDeleteRequest, UndoAction, UndoHistorySnapshot, create_archive, extract_archive,
-    extract_archive_member_to_temp, extract_archive_members, is_supported_archive_path,
-    list_archive_entries, list_archive_folder_entries, preview_batch_rename,
+    PauseGate, PermanentDeleteRequest, TransferOptions, UndoAction, UndoHistorySnapshot,
+    create_archive, extract_archive, extract_archive_member_to_temp, extract_archive_members,
+    is_supported_archive_path, list_archive_entries, list_archive_folder_entries,
+    preview_batch_rename,
 };
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
@@ -195,6 +196,9 @@ pub(crate) struct ActiveOperation {
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub error: Option<String>,
+    pub paused: bool,
+    pub pause_gate: Option<PauseGate>,
+    pub verify_after_copy: bool,
     pub cancelling: bool,
     pub cancel: CancellationToken,
 }
@@ -551,6 +555,7 @@ pub struct OnyxExplorer {
     pub(crate) palette_input: Option<Entity<InputState>>,
     pub(crate) prompt_focus_handle: FocusHandle,
     pub(crate) active_operation: Option<ActiveOperation>,
+    queued_operations: VecDeque<FileOperation>,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) dual_pane: bool,
     pub(crate) active_pane: PaneId,
@@ -925,6 +930,7 @@ impl OnyxExplorer {
             palette_input: None,
             prompt_focus_handle,
             active_operation: None,
+            queued_operations: VecDeque::new(),
             context_menu: None,
             dual_pane: initial_dual_pane,
             active_pane: PaneId::Primary,
