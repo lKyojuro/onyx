@@ -45,6 +45,9 @@ pub enum StorageMediaKind {
 static MEDIA_CACHE: LazyLock<Mutex<HashMap<char, StorageMediaKind>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static CLONE_CLUSTER_CACHE: LazyLock<Mutex<HashMap<char, Option<u64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 struct HandleGuard(HANDLE);
 
 impl Drop for HandleGuard {
@@ -158,6 +161,15 @@ fn clone_cluster_size(src: &Path, dst: &Path) -> Option<u64> {
     if drive_letter(dst) != Some(letter) {
         return None;
     }
+    let mut cache = CLONE_CLUSTER_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *cache
+        .entry(letter)
+        .or_insert_with(|| query_clone_cluster_size(letter))
+}
+
+fn query_clone_cluster_size(letter: char) -> Option<u64> {
     let root = drive_root(letter);
     let root = PCWSTR(root.as_ptr());
     let mut flags = 0;

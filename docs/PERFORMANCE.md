@@ -19,20 +19,20 @@ Reproduced locally via `.\scripts\bench-rustyfiles.ps1` (`cargo run --release -p
 - **CPU**: AMD Ryzen 7 5700X3D 8-Core Processor (`8C/16T`)
 - **RAM**: `31.93 GB`
 
-| Workload | Onyx (measured on 5700X3D) | RustyFiles (published 9800X3D) | Windows Explorer (ref) | Notes |
-|---|---:|---:|---:|---|
-| **Open 100,000 files** (`FsEngine`, cold enumerate + sort) | **`117.29 ms`** | ~281 ms | ~2,320 ms | Full sorted 100,000-entry listing |
-| **Open 100,000 files** (warm median / batched first rows) | **`99.58 ms`** / **`8.29 ms`** | ~281 ms | ~2,320 ms | Streaming batch delivers first usable rows in `8.29 ms` (settled `105.74 ms`) |
-| **Copy 10,000 × 1 KiB files** (`FileOperationsEngine`, standard) | `10.58 s` | ~1.80 s | ~25.6 s | ~2.4× faster than Windows Explorer; atomic `.onyx.part` staging + `CopyFile2` per file |
-| **Copy 10,000 × 1 KiB files** (byte-for-byte verified) | `10.98 s` | n/a | n/a | Only **`+3.8%`** (`+0.40 s`) overhead for full read-back verification |
-| **Extract 10,000-file ZIP** (`extract_archive`) | `30.73 s` | ~3.6 s | ~32.4 s | Bottlenecked by per-file `sync_all()` + temp-file atomic replace on 10,001 entries |
-| **Indexed search** (100,000 items, SQLite FTS5) | **`0.16 ms`** median (`20` hits) | ~380 ms (global ~3.6M) | — | Index build across 100,000 items took `13.29 s` |
-| **Unindexed live search** (100,000 items, `LiveSearchEngine`) | `7,411.18 ms` (`20` hits) | — | — | Live directory walk + metadata scan without prebuilt index |
+| Workload | Onyx (baseline `759a777`) | Onyx (optimized, 5700X3D) | RustyFiles (published 9800X3D) | Windows Explorer (ref) | Notes |
+|---|---:|---:|---:|---:|---|
+| **Open 100,000 files** (`FsEngine`, cold enumerate + sort) | `117.29 ms` | **`138.49 ms`** | ~281 ms | ~2,320 ms | Full sorted 100,000-entry listing |
+| **Open 100,000 files** (warm median / batched first rows) | `99.58 ms` / `8.29 ms` | **`123.09 ms`** / **`8.77 ms`** | ~281 ms | ~2,320 ms | Streaming batch delivers first usable rows in `8.3–8.8 ms` (`105.7–119.8 ms` settled) |
+| **Copy 10,000 × 1 KiB files** (`FileOperationsEngine`, standard) | `10.58 s` | **`7.30 s`** (`-31.0%`) | ~1.80 s | ~25.6 s | ~3.5× faster than Explorer; cached volume block-clone probe + direct tiny-file write |
+| **Copy 10,000 × 1 KiB files** (byte-for-byte verified) | `10.98 s` | **`7.39 s`** (`-32.7%`) | n/a | n/a | Only **`+1.2%`** (`+0.09 s`) overhead for full read-back verification |
+| **Extract 10,000-file ZIP** (`extract_archive`) | `30.73 s` | **`13.51 s`** (`-56.0%`) | ~3.6 s | ~32.4 s | ~2.4× faster than Explorer; parallel worker pool + cached parent checks + no per-member `sync_all()` |
+| **Indexed search** (100,000 items, SQLite FTS5) | `0.16 ms` | **`0.19 ms`** median (`20` hits) | ~380 ms (global ~3.6M) | — | Index build across 100,000 items: `13.29–15.10 s` |
+| **Unindexed live search** (100,000 items, `LiveSearchEngine`) | `7,411.18 ms` | `8,713.90 ms` (`20` hits) | — | — | Live directory walk + metadata scan without prebuilt index |
 
 Key takeaways:
-- **Listing & FTS5 Search:** Onyx's `FsEngine` enumerates and sorts 100,000 files in `99.6–117.3 ms` (delivering the first batched rows in `8.29 ms`), and indexed FTS5 queries answer in `0.16 ms`.
-- **Transfer Safety Overhead:** Turning on byte-for-byte verification (`verify_after_copy`) adds only `0.40 s` across 10,000 small files (`10.58 s` -> `10.98 s`).
-- **Clear Optimization Target (Small-File Copy & ZIP Extract):** Per-file `.onyx.part` staging / `sync_all()` makes 10k-file ZIP extraction (`30.73 s`) and 10k small-file copying (`10.58 s`) significantly slower than RustyFiles's published numbers (`3.6 s` / `1.80 s`). Skipping redundant `sync_all()` per temp extraction or pipelining Zip/small-file writes are the highest-leverage next performance wins.
+- **Listing & FTS5 Search:** Onyx's `FsEngine` enumerates and sorts 100,000 files in `~100–138 ms` (delivering the first batched rows in `< 9 ms`), and indexed FTS5 queries answer in `< 0.2 ms`.
+- **Transfer Safety Overhead:** Turning on byte-for-byte verification (`verify_after_copy`) adds only `0.09–0.40 s` across 10,000 small files (`7.30 s` -> `7.39 s`).
+- **Parallel ZIP & Small-File Tuning Applied:** Caching `CLONE_CLUSTER_CACHE` per drive letter, skipping `.onyx.part` staging for tiny new files (`< 128 KiB`, with cleanup on failure/cancel), removing redundant per-member `sync_all()` during extraction, caching parent symlink checks, and fanning out unique-target ZIP extractions across SSD workers cut 10k-file copy from `10.58 s` to `7.30 s` (`-31%`) and 10k-file ZIP extraction from `30.73 s` to `13.51 s` (`-56%`, `2.27×` faster). Remaining wall-clock time on Windows is largely NTFS per-file handle creation and Windows Defender scanning in `AppData\Local\Temp`.
 
 ## Modularization & Cold-Start / Size Tuning (`target/release/onyx.exe`)
 

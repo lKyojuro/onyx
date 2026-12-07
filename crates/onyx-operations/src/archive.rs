@@ -28,7 +28,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1989,6 +1990,136 @@ fn resolve_file_target_path(
     Ok(Some(target_path))
 }
 
+struct ZipExtractTask {
+    idx: usize,
+    raw_name: String,
+    target_path: PathBuf,
+    compressed_size: u64,
+    existed_before: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_single_zip_task(
+    archive: &mut ZipArchive<File>,
+    task: &ZipExtractTask,
+    op_id: u64,
+    total_items: usize,
+    declared_total_bytes: u64,
+    limits: ArchiveLimits,
+    bytes_extracted: &AtomicU64,
+    completed_items: &AtomicUsize,
+    abort: &AtomicBool,
+    buf: &mut [u8],
+    progress: Option<&mpsc::Sender<OperationProgress>>,
+    cancel: &CancellationToken,
+) -> OnyxResult<()> {
+    if cancel.is_cancelled() || abort.load(Ordering::Relaxed) {
+        return Err(OnyxError::Cancelled);
+    }
+
+    let write_path = if task.existed_before {
+        let target_parent = task
+            .target_path
+            .parent()
+            .ok_or_else(|| OnyxError::InvalidPath {
+                message: format!(
+                    "Target file path '{}' has no parent directory",
+                    task.target_path.display()
+                ),
+            })?;
+        target_parent.join(format!(
+            ".onyx_extract_tmp_{}_{}_{}",
+            std::process::id(),
+            op_id,
+            task.idx
+        ))
+    } else {
+        task.target_path.clone()
+    };
+
+    let extract_res = (|| -> OnyxResult<()> {
+        let mut entry = archive
+            .by_index(task.idx)
+            .map_err(|err| OnyxError::OperationFailed {
+                message: format!("Failed to open archive entry '{}': {err}", task.raw_name),
+            })?;
+
+        let mut out_file = File::create(&write_path)?;
+        let mut entry_bytes_written = 0u64;
+
+        loop {
+            if cancel.is_cancelled() || abort.load(Ordering::Relaxed) {
+                return Err(OnyxError::Cancelled);
+            }
+
+            let n = entry.read(buf).map_err(|err| OnyxError::OperationFailed {
+                message: format!(
+                    "Failed reading compressed data for '{}': {err}",
+                    task.raw_name
+                ),
+            })?;
+            if n == 0 {
+                break;
+            }
+
+            entry_bytes_written = entry_bytes_written.saturating_add(n as u64);
+            let total_now = bytes_extracted.fetch_add(n as u64, Ordering::Relaxed) + (n as u64);
+
+            // Runtime streaming guards against spoofed ZIP headers / zip bombs
+            if total_now > limits.max_total_uncompressed_bytes {
+                return Err(OnyxError::OperationFailed {
+                    message: format!(
+                        "Archive extraction exceeded maximum uncompressed limit of {} bytes",
+                        limits.max_total_uncompressed_bytes
+                    ),
+                });
+            }
+            check_entry_compression_ratio(
+                &task.raw_name,
+                entry_bytes_written,
+                task.compressed_size,
+                limits,
+            )?;
+
+            out_file.write_all(&buf[..n])?;
+        }
+
+        out_file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_file(&write_path);
+        return Err(err);
+    }
+
+    if task.existed_before {
+        replace_file_atomically(&write_path, &task.target_path)?;
+    }
+
+    let done = completed_items.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_copied = bytes_extracted.load(Ordering::Relaxed);
+    if progress.is_some() {
+        send_progress(
+            progress,
+            OperationProgress {
+                op_id,
+                kind: OperationKind::ExtractArchive,
+                current_item: task.raw_name.clone(),
+                completed_items: done,
+                total_items,
+                bytes_copied: total_copied,
+                total_bytes: declared_total_bytes,
+                finished: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_zip_archive_blocking(
     op_id: u64,
@@ -2073,10 +2204,14 @@ fn extract_zip_archive_blocking(
 
     let mut report = OperationReport::default();
     let mut recorded_succeeded = HashSet::<PathBuf>::new();
-    let mut bytes_extracted = 0u64;
-    let mut completed_items = 0usize;
-    let mut buf = vec![0u8; ARCHIVE_CHUNK_BYTES];
+    let mut checked_file_parents = HashSet::<PathBuf>::new();
+    let mut planned_targets = HashSet::<PathBuf>::new();
+    let mut all_targets_unique = true;
+    let mut file_tasks = Vec::with_capacity(validated_entries.len());
+    let completed_items = AtomicUsize::new(0);
+    let bytes_extracted = AtomicU64::new(0);
 
+    // Plan phase: prepare directories and resolve conflicts up front so file extraction can fan out.
     for (idx, raw_name, rel_path, is_dir, compressed_size) in validated_entries {
         if cancel.is_cancelled() {
             send_progress(
@@ -2085,9 +2220,9 @@ fn extract_zip_archive_blocking(
                     op_id,
                     kind: OperationKind::ExtractArchive,
                     current_item: raw_name,
-                    completed_items,
+                    completed_items: completed_items.load(Ordering::Relaxed),
                     total_items,
-                    bytes_copied: bytes_extracted,
+                    bytes_copied: 0,
                     total_bytes: declared_total_bytes,
                     finished: true,
                     cancelled: true,
@@ -2097,10 +2232,8 @@ fn extract_zip_archive_blocking(
             return Err(OnyxError::Cancelled);
         }
 
-        // Ensure no ancestor directory between `dest_dir` and target is a symlink/junction.
-        ensure_safe_parent_chain(dest_dir, &rel_path)?;
-
         if is_dir {
+            ensure_safe_parent_chain(dest_dir, &rel_path)?;
             extract_directory_entry(
                 dest_dir,
                 &raw_name,
@@ -2109,8 +2242,24 @@ fn extract_zip_archive_blocking(
                 &mut report,
                 &mut recorded_succeeded,
             )?;
-            completed_items += 1;
+            completed_items.fetch_add(1, Ordering::Relaxed);
             continue;
+        }
+
+        let parent_key = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !checked_file_parents.contains(&parent_key) {
+            ensure_safe_parent_chain(dest_dir, &rel_path)?;
+            if let Some(parent_rel) = rel_path.parent()
+                && !parent_rel.as_os_str().is_empty()
+            {
+                create_missing_dirs_under(
+                    dest_dir,
+                    parent_rel,
+                    &mut report.succeeded,
+                    &mut recorded_succeeded,
+                )?;
+            }
+            checked_file_parents.insert(parent_key);
         }
 
         let Some(target_path) = resolve_file_target_path(
@@ -2122,113 +2271,104 @@ fn extract_zip_archive_blocking(
             &mut report,
         )?
         else {
-            completed_items += 1;
+            completed_items.fetch_add(1, Ordering::Relaxed);
             continue;
         };
 
-        if let Some(parent_rel) = rel_path.parent()
-            && !parent_rel.as_os_str().is_empty()
-        {
-            create_missing_dirs_under(
-                dest_dir,
-                parent_rel,
-                &mut report.succeeded,
-                &mut recorded_succeeded,
-            )?;
+        let target_is_duplicate = !planned_targets.insert(target_path.clone());
+        if target_is_duplicate {
+            all_targets_unique = false;
         }
+        let existed_before = target_is_duplicate || target_path.symlink_metadata().is_ok();
+        file_tasks.push(ZipExtractTask {
+            idx,
+            raw_name,
+            target_path,
+            compressed_size,
+            existed_before,
+        });
+    }
 
-        let target_parent = target_path.parent().ok_or_else(|| OnyxError::InvalidPath {
-            message: format!(
-                "Target file path '{}' has no parent directory",
-                target_path.display()
-            ),
-        })?;
-        let temp_extract_path = target_parent.join(format!(
-            ".onyx_extract_tmp_{}_{}_{}",
-            std::process::id(),
-            op_id,
-            idx
-        ));
+    let workers = onyx_windows::recommended_transfer_workers(archive_path, dest_dir)
+        .min(file_tasks.len().max(1));
+    let abort = AtomicBool::new(false);
 
-        let extract_res = (|| -> OnyxResult<()> {
-            let mut entry = archive
-                .by_index(idx)
-                .map_err(|err| OnyxError::OperationFailed {
-                    message: format!("Failed to open archive entry '{raw_name}': {err}"),
-                })?;
+    if file_tasks.len() >= 32 && workers > 1 && all_targets_unique {
+        drop(archive);
+        let next_idx = AtomicUsize::new(0);
+        let first_error: Mutex<Option<OnyxError>> = Mutex::new(None);
+        let task_ref = &file_tasks;
 
-            let mut out_file = File::create(&temp_extract_path)?;
-            let mut entry_bytes_written = 0u64;
-
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(OnyxError::Cancelled);
-                }
-
-                let n = entry
-                    .read(&mut buf)
-                    .map_err(|err| OnyxError::OperationFailed {
-                        message: format!("Failed reading compressed data for '{raw_name}': {err}"),
-                    })?;
-                if n == 0 {
-                    break;
-                }
-
-                entry_bytes_written = entry_bytes_written.saturating_add(n as u64);
-                bytes_extracted = bytes_extracted.saturating_add(n as u64);
-
-                // Runtime streaming guards against spoofed ZIP headers / zip bombs
-                if bytes_extracted > limits.max_total_uncompressed_bytes {
-                    return Err(OnyxError::OperationFailed {
-                        message: format!(
-                            "Archive extraction exceeded maximum uncompressed limit of {} bytes",
-                            limits.max_total_uncompressed_bytes
-                        ),
-                    });
-                }
-                check_entry_compression_ratio(
-                    &raw_name,
-                    entry_bytes_written,
-                    compressed_size,
-                    limits,
-                )?;
-
-                out_file.write_all(&buf[..n])?;
-
-                send_progress(
-                    progress,
-                    OperationProgress {
-                        op_id,
-                        kind: OperationKind::ExtractArchive,
-                        current_item: raw_name.clone(),
-                        completed_items,
-                        total_items,
-                        bytes_copied: bytes_extracted,
-                        total_bytes: declared_total_bytes,
-                        finished: false,
-                        cancelled: false,
-                        error: None,
-                    },
-                );
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut worker_archive = match File::open(archive_path)
+                        .map_err(OnyxError::from)
+                        .and_then(|f| open_zip_from_file(f, archive_path))
+                    {
+                        Ok(zip) => zip,
+                        Err(err) => {
+                            abort.store(true, Ordering::Relaxed);
+                            let mut guard = first_error
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            return;
+                        }
+                    };
+                    let mut buf = vec![0u8; ARCHIVE_CHUNK_BYTES];
+                    loop {
+                        if cancel.is_cancelled() || abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let task_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = task_ref.get(task_idx) else {
+                            break;
+                        };
+                        if let Err(err) = extract_single_zip_task(
+                            &mut worker_archive,
+                            task,
+                            op_id,
+                            total_items,
+                            declared_total_bytes,
+                            limits,
+                            &bytes_extracted,
+                            &completed_items,
+                            &abort,
+                            &mut buf,
+                            progress,
+                            cancel,
+                        ) {
+                            abort.store(true, Ordering::Relaxed);
+                            let mut guard = first_error
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
             }
+        });
 
-            out_file.flush()?;
-            out_file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = extract_res {
-            let _ = fs::remove_file(&temp_extract_path);
+        if let Some(err) = first_error
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
+        {
             if matches!(err, OnyxError::Cancelled) {
                 send_progress(
                     progress,
                     OperationProgress {
                         op_id,
                         kind: OperationKind::ExtractArchive,
-                        current_item: raw_name,
-                        completed_items,
+                        current_item: String::new(),
+                        completed_items: completed_items.load(Ordering::Relaxed),
                         total_items,
-                        bytes_copied: bytes_extracted,
+                        bytes_copied: bytes_extracted.load(Ordering::Relaxed),
                         total_bytes: declared_total_bytes,
                         finished: true,
                         cancelled: true,
@@ -2238,30 +2378,71 @@ fn extract_zip_archive_blocking(
             }
             return Err(err);
         }
-
-        replace_file_atomically(&temp_extract_path, &target_path)?;
-
-        if recorded_succeeded.insert(target_path.clone()) {
-            report.succeeded.push(target_path);
+        if cancel.is_cancelled() {
+            send_progress(
+                progress,
+                OperationProgress {
+                    op_id,
+                    kind: OperationKind::ExtractArchive,
+                    current_item: String::new(),
+                    completed_items: completed_items.load(Ordering::Relaxed),
+                    total_items,
+                    bytes_copied: bytes_extracted.load(Ordering::Relaxed),
+                    total_bytes: declared_total_bytes,
+                    finished: true,
+                    cancelled: true,
+                    error: None,
+                },
+            );
+            return Err(OnyxError::Cancelled);
         }
-        completed_items += 1;
-
-        send_progress(
-            progress,
-            OperationProgress {
+    } else {
+        let mut buf = vec![0u8; ARCHIVE_CHUNK_BYTES];
+        for task in &file_tasks {
+            if let Err(err) = extract_single_zip_task(
+                &mut archive,
+                task,
                 op_id,
-                kind: OperationKind::ExtractArchive,
-                current_item: raw_name,
-                completed_items,
                 total_items,
-                bytes_copied: bytes_extracted,
-                total_bytes: declared_total_bytes,
-                finished: false,
-                cancelled: false,
-                error: None,
-            },
-        );
+                declared_total_bytes,
+                limits,
+                &bytes_extracted,
+                &completed_items,
+                &abort,
+                &mut buf,
+                progress,
+                cancel,
+            ) {
+                if matches!(err, OnyxError::Cancelled) {
+                    send_progress(
+                        progress,
+                        OperationProgress {
+                            op_id,
+                            kind: OperationKind::ExtractArchive,
+                            current_item: task.raw_name.clone(),
+                            completed_items: completed_items.load(Ordering::Relaxed),
+                            total_items,
+                            bytes_copied: bytes_extracted.load(Ordering::Relaxed),
+                            total_bytes: declared_total_bytes,
+                            finished: true,
+                            cancelled: true,
+                            error: None,
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        }
     }
+
+    for task in file_tasks {
+        if recorded_succeeded.insert(task.target_path.clone()) {
+            report.succeeded.push(task.target_path);
+        }
+    }
+
+    let final_completed = completed_items.load(Ordering::Relaxed);
+    let final_bytes = bytes_extracted.load(Ordering::Relaxed);
 
     if !report.succeeded.is_empty() {
         report.undo_action = Some(UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
@@ -2273,9 +2454,9 @@ fn extract_zip_archive_blocking(
             op_id,
             kind: OperationKind::ExtractArchive,
             current_item: String::new(),
-            completed_items,
+            completed_items: final_completed,
             total_items,
-            bytes_copied: bytes_extracted,
+            bytes_copied: final_bytes,
             total_bytes: declared_total_bytes,
             finished: true,
             cancelled: false,
@@ -2545,7 +2726,6 @@ fn extract_tar_gz_archive_blocking(
             }
 
             out_file.flush()?;
-            out_file.sync_all()?;
             Ok(())
         })();
 
@@ -2952,7 +3132,6 @@ fn extract_7z_archive_blocking(
             }
 
             out_file.flush()?;
-            out_file.sync_all()?;
             Ok(())
         })();
 

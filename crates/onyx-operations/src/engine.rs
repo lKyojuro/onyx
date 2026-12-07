@@ -1032,8 +1032,18 @@ fn transfer_file(
         });
     }
     let size = meta.len();
-    if onyx_windows::try_clone_file_refs(&file.src, &file.dst)? {
+    if size >= 64 * 1024 && onyx_windows::try_clone_file_refs(&file.src, &file.dst)? {
         progress.add_bytes(&file.src, size);
+        if options.verify_after_copy {
+            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
+        }
+        return Ok(());
+    }
+
+    if tiny_fast_path && size < 128 * 1024 {
+        let _ = fs::remove_file(&file.dst);
+        let done = copy_tiny_file(&file.src, &file.dst, &meta, cancel)?;
+        progress.add_bytes(&file.src, done);
         if options.verify_after_copy {
             verify_file_bytes(&file.src, &file.dst, options, cancel)?;
         }
@@ -1046,30 +1056,25 @@ fn transfer_file(
     let _ = fs::remove_file(&part_dst);
 
     let copy_result: OnyxResult<()> = (|| {
-        if tiny_fast_path && size < 128 * 1024 {
-            let done = copy_tiny_file(&file.src, &part_dst, &meta, cancel)?;
-            progress.add_bytes(&file.src, done);
-        } else {
-            let mut reported = 0;
-            onyx_windows::copy_file_fast(
-                &file.src,
-                &part_dst,
-                onyx_windows::CopyFileOptions {
-                    no_buffering: size >= 8 * 1024 * 1024,
-                    overwrite: false,
-                },
-                || cancel.is_cancelled(),
-                |done, _| {
-                    if done > reported {
-                        progress.add_bytes(&file.src, done - reported);
-                        reported = done;
-                    }
-                    let _ = options.wait_if_paused(cancel);
-                },
-            )?;
-            if size > reported {
-                progress.add_bytes(&file.src, size - reported);
-            }
+        let mut reported = 0;
+        onyx_windows::copy_file_fast(
+            &file.src,
+            &part_dst,
+            onyx_windows::CopyFileOptions {
+                no_buffering: size >= 8 * 1024 * 1024,
+                overwrite: false,
+            },
+            || cancel.is_cancelled(),
+            |done, _| {
+                if done > reported {
+                    progress.add_bytes(&file.src, done - reported);
+                    reported = done;
+                }
+                let _ = options.wait_if_paused(cancel);
+            },
+        )?;
+        if size > reported {
+            progress.add_bytes(&file.src, size - reported);
         }
         if options.verify_after_copy {
             verify_file_bytes(&file.src, &part_dst, options, cancel)?;
@@ -1150,10 +1155,21 @@ fn copy_tiny_file(
     let mut reader = File::open(src)?;
     let mut writer = File::create_new(dst)?;
     let result = (|| {
-        let preallocated =
-            meta.len() >= 64 * 1024 && onyx_windows::preallocate_file(&writer, meta.len()).is_ok();
-        let done = std::io::copy(&mut reader, &mut writer)?;
-        if preallocated && done < meta.len() {
+        let len = meta.len();
+        let preallocated = len >= 64 * 1024 && onyx_windows::preallocate_file(&writer, len).is_ok();
+        let mut buf = [0u8; 64 * 1024];
+        let mut done = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            std::io::Write::write_all(&mut writer, &buf[..n])?;
+            done = done.saturating_add(n as u64);
+        }
+        if preallocated && done < len {
             writer.set_len(done)?;
         }
         if let Ok(modified) = meta.modified() {
