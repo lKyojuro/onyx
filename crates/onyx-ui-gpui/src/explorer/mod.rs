@@ -93,12 +93,13 @@ use onyx_fs::{
     query_git_dir_status,
 };
 use onyx_operations::{
-    ArchiveEntry, BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo, ConflictPolicy,
-    ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress, OperationReport,
-    PauseGate, PermanentDeleteRequest, TransferOptions, UndoAction, UndoHistorySnapshot,
-    create_archive, extract_archive, extract_archive_member_to_temp, extract_archive_members,
-    is_supported_archive_path, list_archive_entries, list_archive_folder_entries,
-    preview_batch_rename,
+    ArchiveEntry, ArchiveFormat, BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo,
+    ConflictPolicy, ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress,
+    OperationReport, PauseGate, PermanentDeleteRequest, TransferOptions, UndoAction,
+    UndoHistorySnapshot, add_to_zip, create_archive, extract_archive_member_to_temp,
+    extract_archive_members, extract_archive_with_password, is_supported_archive_path,
+    list_archive_entries_with_password, list_archive_folder_entries, preview_batch_rename,
+    remove_from_zip, rename_in_zip,
 };
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_shell_thumbnail_supported,
@@ -159,6 +160,10 @@ pub(crate) enum PromptKind {
     Rename(PathBuf),
     PermanentDelete(Vec<PathBuf>),
     EmptyRecycleBin,
+    ArchivePassword {
+        archive_path: PathBuf,
+        extract_dest: Option<PathBuf>,
+    },
 }
 
 impl PromptKind {
@@ -600,6 +605,10 @@ pub struct OnyxExplorer {
     pub(crate) batch_rename: Option<BatchRenameState>,
     pub(crate) archive: Option<ArchiveViewState>,
     archive_listing_cache: HashMap<PathBuf, (u64, u64, Vec<ArchiveEntry>)>,
+    /// In-memory-only passwords entered for encrypted `.7z` archives (never written to disk).
+    archive_passwords: HashMap<PathBuf, String>,
+    /// Queued `(archive_path, optional_extract_dest)` awaiting a modal password prompt on next render.
+    pending_archive_password_prompt: Option<(PathBuf, Option<PathBuf>)>,
     archive_clipboard: Option<(PathBuf, Vec<String>)>,
     pub(crate) network_connect_dialog: Option<NetworkConnectDialogState>,
     network_connect_generation: GenerationId,
@@ -980,6 +989,8 @@ impl OnyxExplorer {
             batch_rename: None,
             archive: None,
             archive_listing_cache: HashMap::new(),
+            archive_passwords: HashMap::new(),
+            pending_archive_password_prompt: None,
             archive_clipboard: None,
             network_connect_dialog: None,
             network_connect_generation: GenerationId::new(0),
@@ -3064,6 +3075,7 @@ fn list_address_suggestions(parent: &Path, prefix: &str) -> Vec<String> {
 async fn load_archive_dir_async(
     vpath: ArchiveVirtualPath,
     cached: Option<(u64, u64, Vec<ArchiveEntry>)>,
+    password: Option<String>,
     cancel: CancellationToken,
 ) -> OnyxResult<(
     Vec<FileEntry>,
@@ -3086,7 +3098,8 @@ async fn load_archive_dir_async(
         return Ok((projected, None));
     }
 
-    let full_entries = list_archive_entries(vpath.archive_path.clone(), cancel).await?;
+    let full_entries =
+        list_archive_entries_with_password(vpath.archive_path.clone(), password, cancel).await?;
     let projected =
         list_archive_folder_entries(&vpath.archive_path, &vpath.inner_path, &full_entries);
     Ok((

@@ -639,9 +639,13 @@ impl OnyxExplorer {
         cx.notify();
 
         let bare_server = bare_unc_server(&path);
+        let archive_path_for_err = virtual_archive.as_ref().map(|vp| vp.archive_path.clone());
         let cached_archive = virtual_archive
             .as_ref()
             .and_then(|vp| self.archive_listing_cache.get(&vp.archive_path).cloned());
+        let archive_password = virtual_archive
+            .as_ref()
+            .and_then(|vp| self.archive_passwords.get(&vp.archive_path).cloned());
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -668,7 +672,7 @@ impl OnyxExplorer {
             });
         } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
-                let res = load_archive_dir_async(vpath, cached_archive, cancel)
+                let res = load_archive_dir_async(vpath, cached_archive, archive_password, cancel)
                     .await
                     .map(|(entries, cache_upd)| (entries, false, cache_upd));
                 let _ = tx.send(res);
@@ -755,11 +759,19 @@ impl OnyxExplorer {
                         explorer.update_preview(cx);
                     }
                     Err(err) => {
+                        let msg = err.to_string();
+                        if let Some(arch_path) = archive_path_for_err.as_ref()
+                            && (msg.contains("Password-protected")
+                                || msg.contains("Incorrect password"))
+                        {
+                            explorer.pending_archive_password_prompt =
+                                Some((arch_path.clone(), None));
+                        }
                         explorer.flatten_truncated = false;
                         explorer.all_entries.clear();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
-                        explorer.error_message = Some(err.to_string());
+                        explorer.error_message = Some(msg);
                     }
                 }
                 cx.notify();
@@ -1027,9 +1039,13 @@ impl OnyxExplorer {
         cx.notify();
 
         let bare_server = bare_unc_server(&path);
+        let archive_path_for_err = virtual_archive.as_ref().map(|vp| vp.archive_path.clone());
         let cached_archive = virtual_archive
             .as_ref()
             .and_then(|vp| self.archive_listing_cache.get(&vp.archive_path).cloned());
+        let archive_password = virtual_archive
+            .as_ref()
+            .and_then(|vp| self.archive_passwords.get(&vp.archive_path).cloned());
         let options = EnumerationOptions {
             show_hidden: self.show_hidden,
             show_system: self.config.show_system,
@@ -1053,7 +1069,8 @@ impl OnyxExplorer {
             });
         } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
-                let res = load_archive_dir_async(vpath, cached_archive, cancel).await;
+                let res =
+                    load_archive_dir_async(vpath, cached_archive, archive_password, cancel).await;
                 let _ = tx.send(res);
             });
         } else if let Some(server) = bare_server {
@@ -1118,10 +1135,18 @@ impl OnyxExplorer {
                         explorer.update_preview(cx);
                     }
                     Err(err) => {
+                        let msg = err.to_string();
+                        if let Some(arch_path) = archive_path_for_err.as_ref()
+                            && (msg.contains("Password-protected")
+                                || msg.contains("Incorrect password"))
+                        {
+                            explorer.pending_archive_password_prompt =
+                                Some((arch_path.clone(), None));
+                        }
                         explorer.secondary.all_entries.clear();
                         explorer.secondary.entries.clear();
                         explorer.secondary.tree_rows.clear();
-                        explorer.secondary.error_message = Some(err.to_string());
+                        explorer.secondary.error_message = Some(msg);
                     }
                 }
                 cx.notify();

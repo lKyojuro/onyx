@@ -27,10 +27,11 @@ impl OnyxExplorer {
         a11y::open_modal(self, ModalSurface::Archive, 1, window, cx);
         cx.notify();
 
+        let password = self.archive_passwords.get(&path).cloned();
         let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = oneshot::channel();
         runtime.spawn(async move {
-            let result = list_archive_entries(path, cancel).await;
+            let result = list_archive_entries_with_password(path, password, cancel).await;
             let _ = tx.send(result);
         });
 
@@ -85,10 +86,12 @@ impl OnyxExplorer {
         };
         self.archive = None;
         self.archive_cancel.cancel();
+        let password = self.archive_passwords.get(&archive_path).cloned();
         self.start_operation(
             FileOperation::ExtractArchive {
                 archive_path,
                 dest_dir: parent,
+                password,
             },
             cx,
         );
@@ -103,10 +106,12 @@ impl OnyxExplorer {
         let dest_dir = extract_folder_for(&archive_path);
         self.archive = None;
         self.archive_cancel.cancel();
+        let password = self.archive_passwords.get(&archive_path).cloned();
         self.start_operation(
             FileOperation::ExtractArchive {
                 archive_path,
                 dest_dir,
+                password,
             },
             cx,
         );
@@ -172,10 +177,12 @@ impl OnyxExplorer {
         }
         let archive_path = entry.path.clone();
         let dest_dir = self.active_directory();
+        let password = self.archive_passwords.get(&archive_path).cloned();
         self.start_operation(
             FileOperation::ExtractArchive {
                 archive_path,
                 dest_dir,
+                password,
             },
             cx,
         );
@@ -353,10 +360,12 @@ impl OnyxExplorer {
         }
         let archive_path = entry.path.clone();
         let dest_dir = extract_folder_for(&archive_path);
+        let password = self.archive_passwords.get(&archive_path).cloned();
         self.start_operation(
             FileOperation::ExtractArchive {
                 archive_path,
                 dest_dir,
+                password,
             },
             cx,
         );

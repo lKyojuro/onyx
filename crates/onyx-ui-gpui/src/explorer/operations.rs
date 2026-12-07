@@ -95,11 +95,26 @@ pub(super) enum FileOperation {
     ExtractArchive {
         archive_path: PathBuf,
         dest_dir: PathBuf,
+        password: Option<String>,
     },
     ExtractArchiveMembers {
         archive_path: PathBuf,
         inner_paths: Vec<String>,
         dest_dir: PathBuf,
+    },
+    ZipAdd {
+        archive_path: PathBuf,
+        target_inner_dir: String,
+        sources: Vec<PathBuf>,
+    },
+    ZipRename {
+        archive_path: PathBuf,
+        old_inner_path: String,
+        new_name: String,
+    },
+    ZipRemove {
+        archive_path: PathBuf,
+        inner_paths: Vec<String>,
     },
     RemoteDownload {
         sources: Vec<(RemoteVirtualPath, bool)>,
@@ -149,6 +164,9 @@ impl FileOperation {
             },
             Self::ExtractArchive { .. } => "Extract archive",
             Self::ExtractArchiveMembers { .. } => "Extract from archive",
+            Self::ZipAdd { .. } => "Add to ZIP",
+            Self::ZipRename { .. } => "Rename in ZIP",
+            Self::ZipRemove { .. } => "Remove from ZIP",
             Self::RemoteDownload { .. } => "Download remote items",
             Self::RemoteUpload { .. } => "Upload to remote",
             Self::RemoteCreateDir { .. } => "New remote folder",
@@ -175,6 +193,9 @@ impl FileOperation {
             Self::CreateArchive { .. } => "Compressing",
             Self::ExtractArchive { .. } => "Extracting",
             Self::ExtractArchiveMembers { .. } => "Extracting from archive",
+            Self::ZipAdd { .. } => "Adding to ZIP",
+            Self::ZipRename { .. } => "Renaming in ZIP",
+            Self::ZipRemove { .. } => "Removing from ZIP",
             Self::RemoteDownload { .. } => "Downloading remote items",
             Self::RemoteUpload { .. } => "Uploading to remote",
             Self::RemoteCreateDir { .. } => "Creating remote folder",
@@ -208,12 +229,35 @@ impl FileOperation {
             Self::ExtractArchive { .. } | Self::ExtractArchiveMembers { .. } => {
                 Some(OperationKind::ExtractArchive)
             }
+            Self::ZipAdd { .. } => Some(OperationKind::CreateArchive),
+            Self::ZipRename { .. } => Some(OperationKind::Rename),
+            Self::ZipRemove { .. } => Some(OperationKind::PermanentDelete),
             Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin | Self::Undo | Self::Redo => None,
         }
     }
 
     pub(super) const fn is_recycle_bin_operation(&self) -> bool {
         matches!(self, Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin)
+    }
+
+    pub(super) fn edited_archive_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::ZipAdd { archive_path, .. }
+            | Self::ZipRename { archive_path, .. }
+            | Self::ZipRemove { archive_path, .. } => Some(archive_path.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn extract_password_target(&self) -> Option<(PathBuf, PathBuf)> {
+        match self {
+            Self::ExtractArchive {
+                archive_path,
+                dest_dir,
+                ..
+            } => Some((archive_path.clone(), dest_dir.clone())),
+            _ => None,
+        }
     }
 
     pub(super) fn transfer_route_summary(&self) -> (String, String) {
@@ -287,6 +331,7 @@ impl FileOperation {
             Self::ExtractArchive {
                 archive_path,
                 dest_dir,
+                ..
             } => (
                 summarize_paths(std::slice::from_ref(archive_path)),
                 summarize_dest(dest_dir),
@@ -296,6 +341,23 @@ impl FileOperation {
                 current_dir,
                 ..
             } => (summarize_paths(sources), summarize_dest(current_dir)),
+            Self::ZipAdd {
+                archive_path,
+                sources,
+                ..
+            } => (summarize_paths(sources), summarize_dest(archive_path)),
+            Self::ZipRename {
+                archive_path,
+                old_inner_path,
+                ..
+            } => (old_inner_path.clone(), summarize_dest(archive_path)),
+            Self::ZipRemove {
+                archive_path,
+                inner_paths,
+            } => (
+                format!("{} archive item(s)", inner_paths.len()),
+                summarize_dest(archive_path),
+            ),
             _ => (String::new(), String::new()),
         }
     }
@@ -580,13 +642,15 @@ impl FileOperation {
             Self::ExtractArchive {
                 archive_path,
                 dest_dir,
+                password,
             } => {
                 affected.push(dest_dir.clone());
                 add_parent(affected, &dest_dir);
-                extract_archive(
+                extract_archive_with_password(
                     archive_path,
                     dest_dir,
                     ConflictPolicy::AutoRename,
+                    password,
                     Some(progress),
                     cancel,
                 )
@@ -608,6 +672,29 @@ impl FileOperation {
                     cancel,
                 )
                 .await
+            }
+            Self::ZipAdd {
+                archive_path,
+                target_inner_dir,
+                sources,
+            } => {
+                add_parent(affected, &archive_path);
+                add_to_zip(archive_path, target_inner_dir, sources, cancel).await
+            }
+            Self::ZipRename {
+                archive_path,
+                old_inner_path,
+                new_name,
+            } => {
+                add_parent(affected, &archive_path);
+                rename_in_zip(archive_path, old_inner_path, new_name, cancel).await
+            }
+            Self::ZipRemove {
+                archive_path,
+                inner_paths,
+            } => {
+                add_parent(affected, &archive_path);
+                remove_from_zip(archive_path, inner_paths, cancel).await
             }
             Self::RemoteDownload {
                 sources,
@@ -835,9 +922,14 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_in_recycle_bin("Renaming recycled items", cx)
-            || self.refuse_in_virtual_archive("Renaming items", cx)
+        if self.refuse_in_recycle_bin("Renaming recycled items", cx) {
+            return;
+        }
+        let active_dir = self.active_directory();
+        if let Some(vp) = ArchiveVirtualPath::parse(&active_dir)
+            && ArchiveFormat::from_path(&vp.archive_path) != Some(ArchiveFormat::Zip)
         {
+            self.refuse_in_virtual_archive("Renaming items", cx);
             return;
         }
         if self.active_operation.is_some() {
@@ -899,6 +991,32 @@ impl OnyxExplorer {
         self.focus_active_pane(window, cx);
         if new_name.is_empty() || new_name == rename.original_name {
             cx.notify();
+            return;
+        }
+        if let Some(avp) = ArchiveVirtualPath::parse(&rename.path) {
+            if ArchiveFormat::from_path(&avp.archive_path) != Some(ArchiveFormat::Zip) {
+                self.refuse_in_virtual_archive("Renaming items", cx);
+                return;
+            }
+            let parent_vp = ArchiveVirtualPath::new(
+                avp.archive_path.clone(),
+                avp.inner_path
+                    .rsplit_once('/')
+                    .map_or("", |(parent, _)| parent),
+            );
+            let renamed_path = parent_vp.join(&new_name).to_path_buf();
+            match rename.pane {
+                PaneId::Primary => self.pending_selection = Some(renamed_path),
+                PaneId::Secondary => self.secondary.pending_selection = Some(renamed_path),
+            }
+            self.start_operation(
+                FileOperation::ZipRename {
+                    archive_path: avp.archive_path,
+                    old_inner_path: avp.inner_path,
+                    new_name,
+                },
+                cx,
+            );
             return;
         }
         if let Some(rpath) = RemoteVirtualPath::parse(&rename.path) {
@@ -1086,7 +1204,17 @@ impl OnyxExplorer {
                 name: input_text,
             },
             PromptKind::Rename(source) => {
-                if let Some(rpath) = RemoteVirtualPath::parse(&source) {
+                if let Some(avp) = ArchiveVirtualPath::parse(&source) {
+                    if ArchiveFormat::from_path(&avp.archive_path) != Some(ArchiveFormat::Zip) {
+                        self.refuse_in_virtual_archive("Renaming items", cx);
+                        return;
+                    }
+                    FileOperation::ZipRename {
+                        archive_path: avp.archive_path,
+                        old_inner_path: avp.inner_path,
+                        new_name: input_text,
+                    }
+                } else if let Some(rpath) = RemoteVirtualPath::parse(&source) {
                     let creds = self.credentials_for_remote(&rpath);
                     FileOperation::RemoteRename {
                         source: rpath,
@@ -1118,6 +1246,33 @@ impl OnyxExplorer {
                 }
             }
             PromptKind::EmptyRecycleBin => FileOperation::EmptyRecycleBin,
+            PromptKind::ArchivePassword {
+                archive_path,
+                extract_dest,
+            } => {
+                if input_text.is_empty() {
+                    self.status_message = Some("Archive password cannot be empty.".to_string());
+                    cx.notify();
+                    return;
+                }
+                self.archive_passwords
+                    .insert(archive_path.clone(), input_text.clone());
+                self.archive_listing_cache.remove(&archive_path);
+                if let Some(dest_dir) = extract_dest {
+                    FileOperation::ExtractArchive {
+                        archive_path,
+                        dest_dir,
+                        password: Some(input_text),
+                    }
+                } else {
+                    let vroot = ArchiveVirtualPath::root(archive_path).to_path_buf();
+                    match self.active_pane {
+                        PaneId::Primary => self.load_directory(vroot, true, true, cx),
+                        PaneId::Secondary => self.load_secondary_directory(vroot, true, true, cx),
+                    }
+                    return;
+                }
+            }
         };
         self.start_operation(operation, cx);
     }
@@ -1217,8 +1372,58 @@ impl OnyxExplorer {
         if self.refuse_in_recycle_bin("Editing recycled items", cx) {
             return;
         }
-        if ArchiveVirtualPath::parse(&destination).is_some() {
-            self.refuse_in_virtual_archive("Pasting into an archive", cx);
+        if let Some(dest_avp) = ArchiveVirtualPath::parse(&destination) {
+            if ArchiveFormat::from_path(&dest_avp.archive_path) != Some(ArchiveFormat::Zip) {
+                self.refuse_in_virtual_archive("Pasting into an archive", cx);
+                return;
+            }
+            if self.remote_clipboard.is_some() || self.archive_clipboard.is_some() {
+                self.status_message = Some(
+                    "Only local files can be pasted directly into a .zip archive.".to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if self.active_operation.is_some()
+                || self.conflict_dialog.is_some()
+                || self.pending_conflict_check
+            {
+                self.status_message = Some("A file operation is already in progress.".to_string());
+                cx.notify();
+                return;
+            }
+            self.pending_conflict_check = true;
+            let clipboard = self.clipboard_tx.clone();
+            let runtime = Arc::clone(&self.runtime);
+            let (tx, rx) = oneshot::channel();
+            runtime.spawn(async move {
+                let (reply, answer) = oneshot::channel();
+                let _ = clipboard.send(ClipboardCommand::Read(reply));
+                let files = answer.await.ok().flatten().map(|(sources, _cut)| sources);
+                let _ = tx.send(files);
+            });
+            cx.spawn(async move |this, cx| {
+                let sources = rx.await.ok().flatten().unwrap_or_default();
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.pending_conflict_check = false;
+                    if sources.is_empty() {
+                        explorer.status_message = Some(
+                            "The clipboard has no local files to add to this ZIP.".to_string(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    explorer.start_operation(
+                        FileOperation::ZipAdd {
+                            archive_path: dest_avp.archive_path,
+                            target_inner_dir: dest_avp.inner_path,
+                            sources,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
             return;
         }
         if let Some(remote_items) = self.remote_clipboard.clone() {
@@ -1542,9 +1747,31 @@ impl OnyxExplorer {
         self.start_operation(FileOperation::Duplicate(entry.path), cx);
     }
 
-    /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete).
+    /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete),
+    /// or removes selected entries when browsing inside a `.zip` archive.
     pub fn recycle_selection(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_in_virtual_archive("Deleting items", cx) {
+        let active_dir = self.active_directory();
+        if let Some(vp) = ArchiveVirtualPath::parse(&active_dir) {
+            if ArchiveFormat::from_path(&vp.archive_path) != Some(ArchiveFormat::Zip) {
+                self.refuse_in_virtual_archive("Deleting items", cx);
+                return;
+            }
+            let inner_paths: Vec<String> = self
+                .selected_paths()
+                .into_iter()
+                .filter_map(|p| ArchiveVirtualPath::parse(&p).map(|avp| avp.inner_path))
+                .filter(|inner| !inner.is_empty())
+                .collect();
+            if inner_paths.is_empty() {
+                return;
+            }
+            self.start_operation(
+                FileOperation::ZipRemove {
+                    archive_path: vp.archive_path,
+                    inner_paths,
+                },
+                cx,
+            );
             return;
         }
         if self.is_remote_pane(self.active_pane) {
@@ -1683,7 +1910,12 @@ impl OnyxExplorer {
         let is_recycle_bin_op = operation.is_recycle_bin_operation();
         let allowed_while_browsing_archive = matches!(
             operation,
-            FileOperation::ExtractArchiveMembers { .. } | FileOperation::Undo | FileOperation::Redo
+            FileOperation::ExtractArchiveMembers { .. }
+                | FileOperation::ZipAdd { .. }
+                | FileOperation::ZipRename { .. }
+                | FileOperation::ZipRemove { .. }
+                | FileOperation::Undo
+                | FileOperation::Redo
         );
         if !is_recycle_bin_op && self.refuse_in_recycle_bin("Editing recycled items", cx) {
             return;
@@ -1708,6 +1940,8 @@ impl OnyxExplorer {
         let kind = operation.operation_kind();
         let (source_summary, destination_summary) = operation.transfer_route_summary();
         let mut retry_template = operation.clone_retry_template();
+        let edited_archive = operation.edited_archive_path();
+        let extract_password_target = operation.extract_password_target();
         let is_transfer = matches!(
             operation,
             FileOperation::CopyItems { .. } | FileOperation::MoveItems { .. }
@@ -1842,6 +2076,14 @@ impl OnyxExplorer {
                                         });
                                 }
                                 Err(err) if !matches!(err, OnyxError::Cancelled) => {
+                                    let msg = err.to_string();
+                                    if let Some((arch_path, dest_dir)) = &extract_password_target
+                                        && (msg.contains("Password-protected")
+                                            || msg.contains("Incorrect password"))
+                                    {
+                                        explorer.pending_archive_password_prompt =
+                                            Some((arch_path.clone(), Some(dest_dir.clone())));
+                                    }
                                     let label = if source_summary.is_empty() {
                                         title.to_string()
                                     } else {
@@ -1855,7 +2097,7 @@ impl OnyxExplorer {
                                             title,
                                             succeeded: 0,
                                             skipped: 0,
-                                            failures: vec![(PathBuf::from(label), err.to_string())],
+                                            failures: vec![(PathBuf::from(label), msg)],
                                             can_retry,
                                         });
                                 }
@@ -1863,6 +2105,23 @@ impl OnyxExplorer {
                             }
 
                             explorer.status_message = Some(operation_message(title, result));
+                            if let Some(arch_path) = &edited_archive {
+                                explorer.archive_listing_cache.remove(arch_path);
+                                let pri = explorer.current_path().to_path_buf();
+                                if ArchiveVirtualPath::parse(&pri)
+                                    .is_some_and(|vp| same_path(&vp.archive_path, arch_path))
+                                {
+                                    explorer.load_directory(pri, false, false, cx);
+                                }
+                                if explorer.dual_pane {
+                                    let sec = explorer.secondary.path.clone();
+                                    if ArchiveVirtualPath::parse(&sec)
+                                        .is_some_and(|vp| same_path(&vp.archive_path, arch_path))
+                                    {
+                                        explorer.load_secondary_directory(sec, false, false, cx);
+                                    }
+                                }
+                            }
                             if is_undo || is_redo {
                                 explorer.directories.clear();
                                 explorer.refresh(cx);

@@ -265,6 +265,28 @@ impl Render for OnyxExplorer {
         } else if let Some(report_toast) = overlays::render_operation_report_toast(self, cx) {
             root = root.child(report_toast);
         }
+        if self.prompt_state.is_none()
+            && self.active_operation.is_none()
+            && let Some((archive_path, extract_dest)) = self.pending_archive_password_prompt.take()
+        {
+            let name = archive_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive.7z")
+                .to_string();
+            self.open_prompt(
+                PromptKind::ArchivePassword {
+                    archive_path,
+                    extract_dest,
+                },
+                "Archive password required",
+                &format!("Enter the password for '{name}' (kept in memory only)."),
+                "",
+                "Unlock",
+                window,
+                cx,
+            );
+        }
         if let Some(prompt_dialog) = overlays::render_prompt_dialog(self, cx) {
             root = root.child(prompt_dialog);
         }

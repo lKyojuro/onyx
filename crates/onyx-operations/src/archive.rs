@@ -124,15 +124,39 @@ impl Default for ArchiveLimits {
     }
 }
 
-/// Asynchronously lists all entries in the ZIP archive at `archive_path` using default [`ArchiveLimits`].
+/// Asynchronously lists all entries in the archive at `archive_path` using default [`ArchiveLimits`].
 pub async fn list_archive_entries(
     archive_path: PathBuf,
     cancel: CancellationToken,
 ) -> OnyxResult<Vec<ArchiveEntry>> {
-    list_archive_entries_with_limits(archive_path, ArchiveLimits::default(), cancel).await
+    list_archive_entries_with_password(archive_path, None, cancel).await
 }
 
-/// Asynchronously lists all entries in the ZIP archive at `archive_path` enforcing `limits`.
+/// Asynchronously lists all entries in the archive at `archive_path`, supplying an optional password
+/// for encrypted `.7z` containers.
+pub async fn list_archive_entries_with_password(
+    archive_path: PathBuf,
+    password: Option<String>,
+    cancel: CancellationToken,
+) -> OnyxResult<Vec<ArchiveEntry>> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    tokio::task::spawn_blocking(move || {
+        list_archive_entries_blocking(
+            &archive_path,
+            ArchiveLimits::default(),
+            password.as_deref(),
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("Archive list task join failed: {err}"),
+    })?
+}
+
+/// Asynchronously lists all entries in the archive at `archive_path` enforcing `limits`.
 pub async fn list_archive_entries_with_limits(
     archive_path: PathBuf,
     limits: ArchiveLimits,
@@ -143,7 +167,7 @@ pub async fn list_archive_entries_with_limits(
     }
 
     tokio::task::spawn_blocking(move || {
-        list_archive_entries_blocking(&archive_path, limits, &cancel)
+        list_archive_entries_blocking(&archive_path, limits, None, &cancel)
     })
     .await
     .map_err(|err| OnyxError::OperationFailed {
@@ -151,7 +175,7 @@ pub async fn list_archive_entries_with_limits(
     })?
 }
 
-/// Asynchronously extracts the ZIP archive at `archive_path` into `dest_dir` with strict
+/// Asynchronously extracts the archive at `archive_path` into `dest_dir` with strict
 /// Zip-Slip traversal protection, default [`ArchiveLimits`], conflict resolution, and progress reporting.
 pub async fn extract_archive(
     archive_path: PathBuf,
@@ -160,18 +184,44 @@ pub async fn extract_archive(
     progress: Option<mpsc::Sender<OperationProgress>>,
     cancel: CancellationToken,
 ) -> OnyxResult<OperationReport> {
-    extract_archive_with_limits(
-        archive_path,
-        dest_dir,
-        policy,
-        ArchiveLimits::default(),
-        progress,
-        cancel,
-    )
-    .await
+    extract_archive_with_password(archive_path, dest_dir, policy, None, progress, cancel).await
 }
 
-/// Asynchronously extracts the ZIP archive at `archive_path` into `dest_dir` with custom [`ArchiveLimits`].
+/// Asynchronously extracts the archive at `archive_path` into `dest_dir`, supplying an optional
+/// password for encrypted `.7z` containers.
+pub async fn extract_archive_with_password(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    policy: ConflictPolicy,
+    password: Option<String>,
+    progress: Option<mpsc::Sender<OperationProgress>>,
+    cancel: CancellationToken,
+) -> OnyxResult<OperationReport> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+
+    let op_id = alloc_archive_op_id();
+    tokio::task::spawn_blocking(move || {
+        extract_archive_filtered_blocking(
+            op_id,
+            &archive_path,
+            &dest_dir,
+            policy,
+            ArchiveLimits::default(),
+            None,
+            password.as_deref(),
+            progress.as_ref(),
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("Archive extract task join failed: {err}"),
+    })?
+}
+
+/// Asynchronously extracts the archive at `archive_path` into `dest_dir` with custom [`ArchiveLimits`].
 pub async fn extract_archive_with_limits(
     archive_path: PathBuf,
     dest_dir: PathBuf,
@@ -192,6 +242,7 @@ pub async fn extract_archive_with_limits(
             &dest_dir,
             policy,
             limits,
+            None,
             None,
             progress.as_ref(),
             &cancel,
@@ -333,6 +384,7 @@ pub async fn extract_archive_members(
             policy,
             ArchiveLimits::default(),
             Some(&selection),
+            None,
             progress.as_ref(),
             &cancel,
         )
@@ -403,6 +455,7 @@ pub async fn extract_archive_member_to_temp(
             ConflictPolicy::Overwrite,
             limits,
             Some(&selection),
+            None,
             None,
             &cancel,
         )?;
@@ -857,13 +910,38 @@ const POSIX_FILE_TYPE_MASK: u32 = 0o170_000;
 const POSIX_SYMLINK_MODE: u32 = 0o120_000;
 
 fn map_7z_error(archive_path: &Path, err: sevenz_rust2::Error) -> OnyxError {
+    map_7z_error_with_password(archive_path, err, false)
+}
+
+fn looks_like_wrong_7z_password_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("crc")
+        || lower.contains("checksum")
+        || lower.contains("decrypt")
+        || lower.contains("corrupt")
+        || lower.contains("lzma")
+}
+
+fn map_7z_error_with_password(
+    archive_path: &Path,
+    err: sevenz_rust2::Error,
+    has_password: bool,
+) -> OnyxError {
     match err {
         sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
             OnyxError::OperationFailed {
-                message: format!(
-                    "Password-protected .7z archives are not supported: '{}'",
-                    archive_path.display()
-                ),
+                message: if has_password {
+                    format!(
+                        "Incorrect password for encrypted .7z archive '{}'",
+                        archive_path.display()
+                    )
+                } else {
+                    format!(
+                        "Password-protected .7z archives are not supported: '{}'",
+                        archive_path.display()
+                    )
+                },
             }
         }
         sevenz_rust2::Error::Io(io_err, _) | sevenz_rust2::Error::FileOpen(io_err, _) => {
@@ -874,20 +952,60 @@ fn map_7z_error(archive_path: &Path, err: sevenz_rust2::Error) -> OnyxError {
                 io::ErrorKind::PermissionDenied => OnyxError::PermissionDenied {
                     path: archive_path.to_path_buf(),
                 },
-                _ => OnyxError::OperationFailed {
-                    message: format!(
-                        "Invalid or corrupt .7z archive '{}': {io_err}",
-                        archive_path.display()
-                    ),
-                },
+                _ => {
+                    let detail = io_err.to_string();
+                    let message = if has_password && looks_like_wrong_7z_password_detail(&detail) {
+                        format!(
+                            "Incorrect password for encrypted .7z archive '{}': {detail}",
+                            archive_path.display()
+                        )
+                    } else {
+                        format!(
+                            "Invalid or corrupt .7z archive '{}': {detail}",
+                            archive_path.display()
+                        )
+                    };
+                    OnyxError::OperationFailed { message }
+                }
             }
         }
-        other => OnyxError::OperationFailed {
+        other => {
+            let detail = other.to_string();
+            let message = if has_password && looks_like_wrong_7z_password_detail(&detail) {
+                format!(
+                    "Incorrect password for encrypted .7z archive '{}': {detail}",
+                    archive_path.display()
+                )
+            } else {
+                format!(
+                    "Invalid or corrupt .7z archive '{}': {detail}",
+                    archive_path.display()
+                )
+            };
+            OnyxError::OperationFailed { message }
+        }
+    }
+}
+
+fn map_7z_data_read_error(
+    archive_path: &Path,
+    action: &str,
+    raw_name: &str,
+    has_password: bool,
+    has_encrypted_entry: bool,
+    err: io::Error,
+) -> OnyxError {
+    if has_password && has_encrypted_entry {
+        OnyxError::OperationFailed {
             message: format!(
-                "Invalid or corrupt .7z archive '{}': {other}",
+                "Incorrect password for encrypted .7z archive '{}': {err}",
                 archive_path.display()
             ),
-        },
+        }
+    } else {
+        OnyxError::OperationFailed {
+            message: format!("{action} '{raw_name}': {err}"),
+        }
     }
 }
 
@@ -955,6 +1073,7 @@ fn check_7z_stream_limits(
 fn list_archive_entries_blocking(
     archive_path: &Path,
     limits: ArchiveLimits,
+    password: Option<&str>,
     cancel: &CancellationToken,
 ) -> OnyxResult<Vec<ArchiveEntry>> {
     if cancel.is_cancelled() {
@@ -965,7 +1084,9 @@ fn list_archive_entries_blocking(
     match format {
         ArchiveFormat::Zip => list_zip_entries_blocking(file, archive_path, limits, cancel),
         ArchiveFormat::TarGz => list_tar_gz_entries_blocking(file, archive_path, limits, cancel),
-        ArchiveFormat::SevenZ => list_7z_entries_blocking(file, archive_path, limits, cancel),
+        ArchiveFormat::SevenZ => {
+            list_7z_entries_blocking(file, archive_path, limits, password, cancel)
+        }
         ArchiveFormat::Rar | ArchiveFormat::Iso => {
             drop(file);
             list_rar_entries_blocking(archive_path, limits, cancel)
@@ -1128,11 +1249,17 @@ fn list_7z_entries_blocking(
     file: File,
     archive_path: &Path,
     limits: ArchiveLimits,
+    password: Option<&str>,
     cancel: &CancellationToken,
 ) -> OnyxResult<Vec<ArchiveEntry>> {
     let archive_file_len = file.metadata()?.len();
-    let reader = ArchiveReader::new(file, Password::empty())
-        .map_err(|err| map_7z_error(archive_path, err))?;
+    let has_password = password.is_some_and(|pw| !pw.is_empty());
+    let sevenz_pw = match password {
+        Some(pw) if !pw.is_empty() => Password::new(pw),
+        _ => Password::empty(),
+    };
+    let reader = ArchiveReader::new(file, sevenz_pw)
+        .map_err(|err| map_7z_error_with_password(archive_path, err, has_password))?;
 
     let count = reader.archive().files.len();
     if count > limits.max_entries {
@@ -1189,6 +1316,7 @@ fn extract_archive_filtered_blocking(
     policy: ConflictPolicy,
     limits: ArchiveLimits,
     filter: Option<&MemberSelection>,
+    password: Option<&str>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
@@ -1230,6 +1358,7 @@ fn extract_archive_filtered_blocking(
             policy,
             limits,
             filter,
+            password,
             progress,
             cancel,
         ),
@@ -2498,12 +2627,18 @@ fn extract_7z_archive_blocking(
     policy: ConflictPolicy,
     limits: ArchiveLimits,
     filter: Option<&MemberSelection>,
+    password: Option<&str>,
     progress: Option<&mpsc::Sender<OperationProgress>>,
     cancel: &CancellationToken,
 ) -> OnyxResult<OperationReport> {
     let archive_file_len = file.metadata()?.len();
-    let mut reader = ArchiveReader::new(file, Password::empty())
-        .map_err(|err| map_7z_error(archive_path, err))?;
+    let has_password = password.is_some_and(|pw| !pw.is_empty());
+    let sevenz_pw = match password {
+        Some(pw) if !pw.is_empty() => Password::new(pw),
+        _ => Password::empty(),
+    };
+    let mut reader = ArchiveReader::new(file, sevenz_pw)
+        .map_err(|err| map_7z_error_with_password(archive_path, err, has_password))?;
 
     let total_items = reader.archive().files.len();
     if total_items > limits.max_entries {
@@ -2522,18 +2657,22 @@ fn extract_7z_archive_blocking(
     // path containment, entry count, declared uncompressed total, and archive-level ratio guard
     // BEFORE creating any entry directories or files inside `dest_dir`.
     let mut declared_total_bytes = 0u64;
+    let mut has_encrypted_entry = false;
     for (idx, entry) in reader.archive().files.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(OnyxError::Cancelled);
         }
 
         if reader.archive().is_file_encrypted(idx) {
-            return Err(OnyxError::OperationFailed {
-                message: format!(
-                    "Password-protected .7z archives are not supported: '{}'",
-                    archive_path.display()
-                ),
-            });
+            has_encrypted_entry = true;
+            if !has_password {
+                return Err(OnyxError::OperationFailed {
+                    message: format!(
+                        "Password-protected .7z archives are not supported: '{}'",
+                        archive_path.display()
+                    ),
+                });
+            }
         }
 
         check_7z_entry_not_symlink(entry)?;
@@ -2619,11 +2758,14 @@ fn extract_7z_archive_blocking(
                                 return Err(OnyxError::Cancelled);
                             }
                             let n = data_reader.read(&mut buf).map_err(|err| {
-                                OnyxError::OperationFailed {
-                                    message: format!(
-                                        "Failed draining unselected .7z entry '{raw_name}': {err}"
-                                    ),
-                                }
+                                map_7z_data_read_error(
+                                    archive_path,
+                                    "Failed draining unselected .7z entry",
+                                    &raw_name,
+                                    has_password,
+                                    has_encrypted_entry,
+                                    err,
+                                )
                             })?;
                             if n == 0 {
                                 break;
@@ -2692,11 +2834,14 @@ fn extract_7z_archive_blocking(
                             return Err(OnyxError::Cancelled);
                         }
                         let n = data_reader.read(&mut buf).map_err(|err| {
-                            OnyxError::OperationFailed {
-                                message: format!(
-                                    "Failed draining skipped .7z entry '{raw_name}': {err}"
-                                ),
-                            }
+                            map_7z_data_read_error(
+                                archive_path,
+                                "Failed draining skipped .7z entry",
+                                &raw_name,
+                                has_password,
+                                has_encrypted_entry,
+                                err,
+                            )
                         })?;
                         if n == 0 {
                             break;
@@ -2770,11 +2915,16 @@ fn extract_7z_archive_blocking(
                 if cancel.is_cancelled() {
                     return Err(OnyxError::Cancelled);
                 }
-                let n = data_reader
-                    .read(&mut buf)
-                    .map_err(|err| OnyxError::OperationFailed {
-                        message: format!("Failed reading compressed data for '{raw_name}': {err}"),
-                    })?;
+                let n = data_reader.read(&mut buf).map_err(|err| {
+                    map_7z_data_read_error(
+                        archive_path,
+                        "Failed reading compressed data for",
+                        &raw_name,
+                        has_password,
+                        has_encrypted_entry,
+                        err,
+                    )
+                })?;
                 if n == 0 {
                     break;
                 }
@@ -2847,7 +2997,7 @@ fn extract_7z_archive_blocking(
     if let Some(err) = abort_error {
         return Err(err);
     }
-    iter_res.map_err(|err| map_7z_error(archive_path, err))?;
+    iter_res.map_err(|err| map_7z_error_with_password(archive_path, err, has_password))?;
 
     if !report.succeeded.is_empty() {
         report.undo_action = Some(UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
@@ -5551,6 +5701,61 @@ mod tests {
                 if message.contains("Password-protected .7z archives are not supported")
         ));
         assert_eq!(fs::read_dir(&enc_content_out).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sevenz_encrypted_archive_lists_and_extracts_with_password() {
+        let temp = TempDir::new().unwrap();
+
+        for (name, encrypt_header) in [("enc_header.7z", true), ("enc_content.7z", false)] {
+            let path = temp.path().join(name);
+            write_test_7z(
+                &path,
+                vec![(
+                    sevenz_rust2::ArchiveEntry::new_file("secret.txt"),
+                    Some(b"secret payload".to_vec()),
+                )],
+                Some(("secret123", encrypt_header)),
+            );
+
+            let entries = list_archive_entries_with_password(
+                path.clone(),
+                Some("secret123".to_string()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(entries.iter().any(|e| e.name == "secret.txt"));
+
+            let wrong_out = temp.path().join(format!("{name}_wrong"));
+            let err = extract_archive_with_password(
+                path.clone(),
+                wrong_out,
+                ConflictPolicy::Overwrite,
+                Some("wrong".to_string()),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("Incorrect password"));
+
+            let ok_out = temp.path().join(format!("{name}_ok"));
+            extract_archive_with_password(
+                path,
+                ok_out.clone(),
+                ConflictPolicy::Overwrite,
+                Some("secret123".to_string()),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(ok_out.join("secret.txt")).unwrap(),
+                "secret payload"
+            );
+        }
     }
 
     #[tokio::test]
