@@ -6,6 +6,9 @@
   <?ifndef ExePath ?>
     <?define ExePath = "..\..\target\release\onyx.exe" ?>
   <?endif?>
+  <?ifndef LauncherExePath ?>
+    <?define LauncherExePath = "..\..\target\release\onyx-launch.exe" ?>
+  <?endif?>
   <?ifndef RepoRoot ?>
     <?define RepoRoot = "..\.." ?>
   <?endif?>
@@ -22,16 +25,20 @@
     InstallerVersion="500">
 
     <SummaryInformation Description="Onyx — Native Windows 11 File Explorer" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="OnyxIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="OnyxIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/IKyojuro/onyx" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/IKyojuro/onyx/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="Onyx">
         <Directory Id="AssetsFolder" Name="assets">
           <Directory Id="BrandingFolder" Name="branding" />
+          <Directory Id="ThemesFolder" Name="themes" />
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -49,6 +56,9 @@
       <Component Id="OnyxExecutableComponent" Directory="INSTALLFOLDER" Guid="7D9B41E0-3A2C-48B5-A1D7-9E4F6C2B8011">
         <File Id="OnyxExe" Source="$(var.ExePath)" KeyPath="yes" />
       </Component>
+      <Component Id="OnyxLauncherComponent" Directory="INSTALLFOLDER" Guid="8E4A1B2C-5D6F-47A9-9C01-2E3F4A5B6C12">
+        <File Id="OnyxLaunchExe" Source="$(var.LauncherExePath)" KeyPath="yes" />
+      </Component>
       <Component Id="OnyxDocsComponent" Directory="INSTALLFOLDER" Guid="3B6E2A94-8C1F-4D7E-B2A5-6F8C1D3E9402">
         <File Id="ReadmeFile" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
         <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" />
@@ -56,6 +66,11 @@
       <Component Id="OnyxBrandingComponent" Directory="BrandingFolder" Guid="A91C5D72-4E8B-40A6-93C1-2D7F8E4B6103">
         <File Id="OnyxIconFile" Source="$(var.IconPath)" KeyPath="yes" />
         <File Id="OnyxSvgFile" Source="$(var.RepoRoot)\assets\branding\onyx-icon.svg" />
+      </Component>
+      <Component Id="OnyxThemesComponent" Directory="ThemesFolder" Guid="C4D5E6F7-8A9B-4C0D-AE1F-2A3B4C5D6E13">
+        <File Id="OnyxDarkThemeFile" Source="$(var.RepoRoot)\assets\themes\onyx-dark.toml" KeyPath="yes" />
+        <File Id="OnyxLightThemeFile" Source="$(var.RepoRoot)\assets\themes\onyx-light.toml" />
+        <File Id="OnyxAuroraThemeFile" Source="$(var.RepoRoot)\assets\themes\onyx-aurora.png" />
       </Component>
     </ComponentGroup>
 
@@ -70,5 +85,16 @@
       <RemoveFolder Id="CleanUpStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\Onyx\Install" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
+
+    <CustomAction
+      Id="RestoreExplorerOnUninstall"
+      FileRef="OnyxExe"
+      ExeCommand="--uninstall-cleanup"
+      Execute="immediate"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RestoreExplorerOnUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
   </Package>
 </Wix>

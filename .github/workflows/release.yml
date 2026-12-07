@@ -51,8 +51,8 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked --workspace
 
-      - name: Build release binary
-        run: cargo build --locked --release --bin onyx
+      - name: Build release binaries
+        run: cargo build --locked --release --bin onyx --bin onyx-launch
 
       - name: Verify release binary (--version and --smoke-test)
         run: |
@@ -60,6 +60,38 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\target\release\onyx.exe --smoke-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign release binaries (when signing secret is configured)
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
+            Write-Host "WINDOWS_SIGN_PFX_BASE64 is not set; skipping Authenticode signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "onyx-sign.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+
+          $signToolCmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+          $signTool = if ($signToolCmd) { $signToolCmd.Source } else {
+            (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object { $v = $null; if ([version]::TryParse($_.Directory.Parent.Name, [ref]$v)) { $v } else { [version]"0.0.0.0" } } -Descending |
+              Select-Object -First 1).FullName
+          }
+          if (-not $signTool) {
+            throw "signtool.exe not found on Windows runner."
+          }
+
+          foreach ($bin in @(".\target\release\onyx.exe", ".\target\release\onyx-launch.exe")) {
+            $args = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/f", $pfxPath)
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_PASSWORD)) {
+              $args += @("/p", $env:WINDOWS_SIGN_PFX_PASSWORD)
+            }
+            $args += $bin
+            & $signTool @args
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin ($LASTEXITCODE)" }
+          }
 
       - name: Package portable ZIP
         run: .\scripts\package-portable.ps1 -SkipBuild
@@ -77,7 +109,43 @@ jobs:
         run: dotnet tool install --global wix --version 5.*
 
       - name: Build WiX MSI installer
-        run: .\scripts\package-wix.ps1 -SkipBuild -Require
+        env:
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "onyx-sign.pfx"
+          if (Test-Path $pfxPath) {
+            .\scripts\package-wix.ps1 -SkipBuild -Require -CertPath $pfxPath -CertPassword $env:WINDOWS_SIGN_PFX_PASSWORD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signToolCmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            $signTool = if ($signToolCmd) { $signToolCmd.Source } else {
+              (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+                Sort-Object { $v = $null; if ([version]::TryParse($_.Directory.Parent.Name, [ref]$v)) { $v } else { [version]"0.0.0.0" } } -Descending |
+                Select-Object -First 1).FullName
+            }
+            if (-not $signTool) { throw "signtool.exe not found for MSI verification." }
+            $msi = Get-ChildItem .\dist\*.msi | Select-Object -First 1
+            & $signTool verify /pa $msi.FullName
+            if ($LASTEXITCODE -ne 0) { throw "MSI signature verification failed ($LASTEXITCODE)" }
+          } else {
+            .\scripts\package-wix.ps1 -SkipBuild -Require
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          $lines = @()
+          foreach ($shaFile in @(".\dist\onyx-portable-win64.zip.sha256") + (Get-ChildItem .\dist\*.msi.sha256 | ForEach-Object { $_.FullName })) {
+            $lines += (Get-Content $shaFile -Raw).Trim()
+          }
+          $lines | Out-File -FilePath .\dist\SHA256SUMS.txt -Encoding ascii
+
+      - name: Clean up temporary signing certificate
+        if: always()
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "onyx-sign.pfx"
+          if (Test-Path $pfxPath) {
+            Remove-Item $pfxPath -Force
+          }
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -88,6 +156,7 @@ jobs:
             dist/onyx-portable-win64.zip.sha256
             dist/*.msi
             dist/*.msi.sha256
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -100,3 +169,4 @@ jobs:
             dist/onyx-portable-win64.zip.sha256
             dist/*.msi
             dist/*.msi.sha256
+            dist/SHA256SUMS.txt

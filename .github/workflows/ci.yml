@@ -37,8 +37,8 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked --workspace
 
-      - name: Build release binary
-        run: cargo build --locked --release --bin onyx
+      - name: Build release binaries
+        run: cargo build --locked --release --bin onyx --bin onyx-launch
 
       - name: Verify release binary (--version and --smoke-test)
         run: |

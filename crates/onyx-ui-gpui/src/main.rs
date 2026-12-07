@@ -44,6 +44,8 @@ struct WindowLaunch {
 enum Launch {
     Version,
     Smoke,
+    RestoreExplorerDefaults,
+    UninstallCleanup,
     ShellPassthrough(String),
     Window(WindowLaunch),
 }
@@ -60,6 +62,8 @@ fn launch_mode() -> AppResult<Launch> {
         match flag {
             "--version" | "-V" => mode = Some(Launch::Version),
             "--smoke-test" => mode = Some(Launch::Smoke),
+            "--restore-explorer-defaults" => mode = Some(Launch::RestoreExplorerDefaults),
+            "--uninstall-cleanup" => mode = Some(Launch::UninstallCleanup),
             "--new-window" => launch.new_window = true,
             "--background" => launch.background = true,
             "--" => {
@@ -73,7 +77,7 @@ fn launch_mode() -> AppResult<Launch> {
 
     if let Some(mode) = mode {
         if launch.explicit_path.is_some() || launch.new_window || launch.background {
-            return Err("--version and --smoke-test do not take a path or window flags".into());
+            return Err("standalone mode flags do not take a path or window flags".into());
         }
         return Ok(mode);
     }
@@ -138,6 +142,16 @@ fn main() -> AppResult<()> {
             Ok(())
         }
         Launch::Smoke => build_runtime()?.block_on(smoke_test()),
+        Launch::RestoreExplorerDefaults => {
+            onyx_windows::restore_windows_explorer_defaults()?;
+            println!("Restored previous Windows Explorer / Win+E defaults.");
+            Ok(())
+        }
+        Launch::UninstallCleanup => {
+            let _ = onyx_windows::restore_windows_explorer_defaults();
+            let _ = onyx_windows::set_launch_at_startup(false);
+            Ok(())
+        }
         Launch::ShellPassthrough(target) => {
             let _ = std::process::Command::new("explorer.exe")
                 .arg(target)

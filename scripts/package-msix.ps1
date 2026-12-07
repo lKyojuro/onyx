@@ -84,10 +84,10 @@ if ($null -eq $manifestXml.Package -or $null -eq $manifestXml.Package.Identity -
 Write-Host "AppxManifest.xml validation passed (Identity=$($manifestXml.Package.Identity.Name), Arch=$($manifestXml.Package.Identity.ProcessorArchitecture))." -ForegroundColor Green
 
 if (-not $SkipBuild) {
-    Write-Host "==> cargo build --release --bin onyx" -ForegroundColor Cyan
+    Write-Host "==> cargo build --release --bin onyx --bin onyx-launch" -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
-        cargo build --release --bin onyx
+        cargo build --release --bin onyx --bin onyx-launch
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -121,6 +121,10 @@ New-Item -ItemType Directory -Path $stageDir | Out-Null
 
 Write-Host "==> Staging MSIX layout in '$stageDir'" -ForegroundColor Cyan
 Copy-Item $exePath -Destination $stageDir
+$launcherPath = Join-Path (Split-Path -Parent $exePath) "onyx-launch.exe"
+if (Test-Path $launcherPath) {
+    Copy-Item $launcherPath -Destination $stageDir
+}
 Copy-Item (Join-Path $repoRoot "README.md") -Destination $stageDir
 Copy-Item (Join-Path $repoRoot "LICENSE") -Destination $stageDir
 

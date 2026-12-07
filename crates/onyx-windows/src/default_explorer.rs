@@ -21,6 +21,7 @@ const MANAGED_SHELL_ROOTS: [&str; 3] = [
 
 const WIN_E_CLSID_ROOT: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const WIN_E_COMMAND_SUBKEY: &str = r"shell\opennewwindow\command";
+const EXPLORER_BACKUP_ROOT: &str = r"Software\Onyx\ExplorerBackup";
 
 /// Formats the `Win+E` open-new-window command `"<exe>"` for `exe_path`.
 #[must_use]
@@ -45,6 +46,15 @@ pub fn format_shell_open_command(exe_path: &Path) -> String {
     format!("\"{}\" \"%1\"", exe_path.display())
 }
 
+fn extract_invoked_exe(command: &str) -> &str {
+    let trimmed = command.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+}
+
 /// Returns `true` when `command` invokes `exe_path` (matching quoted or unquoted executable path,
 /// ASCII case-insensitively on Windows).
 #[must_use]
@@ -53,11 +63,7 @@ pub fn command_matches_exe(command: &str, exe_path: &Path) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let invoked = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("")
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
+    let invoked = extract_invoked_exe(trimmed);
     let normalize = |raw: &str| {
         raw.trim()
             .strip_prefix(r"\\?\")
@@ -67,6 +73,21 @@ pub fn command_matches_exe(command: &str, exe_path: &Path) -> bool {
     };
     let expected = normalize(&exe_path.to_string_lossy());
     !expected.is_empty() && normalize(invoked) == expected
+}
+
+fn command_targets_onyx(command: &str, exe_path: &Path) -> bool {
+    if command_matches_exe(command, exe_path)
+        || sibling_launcher_exe(exe_path).is_some_and(|stub| command_matches_exe(command, &stub))
+    {
+        return true;
+    }
+    let invoked = extract_invoked_exe(command);
+    Path::new(invoked)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("onyx.exe") || name.eq_ignore_ascii_case("onyx-launch.exe")
+        })
 }
 
 fn read_hkcu_string(subkey: &str, value_name: Option<&str>) -> Option<String> {
@@ -170,10 +191,7 @@ fn delete_hkcu_tree_if_exists(subkey: &str) -> OnyxResult<()> {
     Ok(())
 }
 
-fn delete_hkcu_default_if_open(subkey: &str) -> OnyxResult<()> {
-    if read_hkcu_string(subkey, None).as_deref() != Some("open") {
-        return Ok(());
-    }
+fn delete_hkcu_value_if_exists(subkey: &str, value_name: Option<&str>) -> OnyxResult<()> {
     let subkey_w = to_wide_null(OsStr::new(subkey));
     let mut key = HKEY::default();
     // SAFETY: `subkey_w` is null-terminated UTF-16 and `key` receives the opened handle.
@@ -194,8 +212,12 @@ fn delete_hkcu_default_if_open(subkey: &str) -> OnyxResult<()> {
     })?;
     let _guard = RegKeyGuard(key);
 
-    // SAFETY: `key` is an open writable registry handle; `PCWSTR::null()` deletes the `(Default)` value.
-    let del_res = unsafe { RegDeleteValueW(key, PCWSTR::null()) };
+    let value_w = value_name.map(|v| to_wide_null(OsStr::new(v)));
+    let value_ptr = value_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+    // SAFETY: `key` is an open writable registry handle; `value_ptr` is null for `(Default)` or null-terminated UTF-16.
+    let del_res = unsafe { RegDeleteValueW(key, value_ptr) };
     if del_res == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
@@ -205,25 +227,119 @@ fn delete_hkcu_default_if_open(subkey: &str) -> OnyxResult<()> {
     Ok(())
 }
 
+fn delete_hkcu_default_if_open(subkey: &str) -> OnyxResult<()> {
+    if read_hkcu_string(subkey, None).as_deref() != Some("open") {
+        return Ok(());
+    }
+    delete_hkcu_value_if_exists(subkey, None)
+}
+
+fn snapshot_reg_value(
+    backup_key: &str,
+    flag_name: &str,
+    value_name: &str,
+    existing: Option<&str>,
+) -> OnyxResult<()> {
+    if let Some(val) = existing {
+        write_hkcu_string(backup_key, Some(flag_name), "1")?;
+        write_hkcu_string(backup_key, Some(value_name), val)?;
+    } else {
+        write_hkcu_string(backup_key, Some(flag_name), "0")?;
+    }
+    Ok(())
+}
+
+fn restore_reg_value(
+    backup_key: &str,
+    had_value: bool,
+    saved_name: &str,
+    target_key: &str,
+    target_value: Option<&str>,
+) -> OnyxResult<()> {
+    if had_value {
+        let saved = read_hkcu_string(backup_key, Some(saved_name)).unwrap_or_default();
+        write_hkcu_string(target_key, target_value, &saved)
+    } else {
+        delete_hkcu_value_if_exists(target_key, target_value)
+    }
+}
+
 fn set_default_file_manager_under_roots(
     roots: &[&str],
+    backup_root: &str,
     exe_path: &Path,
     enable: bool,
 ) -> OnyxResult<()> {
     if enable {
         let command = format_shell_open_command(exe_path);
-        for root in roots {
-            write_hkcu_string(root, None, "open")?;
+        for (idx, root) in roots.iter().enumerate() {
             let command_key = format!(r"{root}\open\command");
+            let backup_key = format!(r"{backup_root}\Shell_{idx}");
+            if read_hkcu_string(&backup_key, Some("HasBackup")).as_deref() != Some("1") {
+                let prev_cmd = read_hkcu_string(&command_key, None);
+                if prev_cmd
+                    .as_deref()
+                    .is_none_or(|c| !command_targets_onyx(c, exe_path))
+                {
+                    let prev_root_default = read_hkcu_string(root, None);
+                    let prev_delegate = read_hkcu_string(&command_key, Some("DelegateExecute"));
+                    write_hkcu_string(&backup_key, Some("HasBackup"), "1")?;
+                    snapshot_reg_value(
+                        &backup_key,
+                        "HadRootDefault",
+                        "RootDefault",
+                        prev_root_default.as_deref(),
+                    )?;
+                    snapshot_reg_value(&backup_key, "HadCommand", "Command", prev_cmd.as_deref())?;
+                    snapshot_reg_value(
+                        &backup_key,
+                        "HadDelegateExecute",
+                        "DelegateExecute",
+                        prev_delegate.as_deref(),
+                    )?;
+                }
+            }
+
+            write_hkcu_string(root, None, "open")?;
             write_hkcu_string(&command_key, None, &command)?;
             // Clear `DelegateExecute` so Windows Explorer's COM verb delegate does not override `command`.
             write_hkcu_string(&command_key, Some("DelegateExecute"), "")?;
         }
     } else {
-        for root in roots {
+        for (idx, root) in roots.iter().enumerate() {
             let open_key = format!(r"{root}\open");
-            delete_hkcu_tree_if_exists(&open_key)?;
-            delete_hkcu_default_if_open(root)?;
+            let command_key = format!(r"{root}\open\command");
+            let backup_key = format!(r"{backup_root}\Shell_{idx}");
+            if read_hkcu_string(&backup_key, Some("HasBackup")).as_deref() == Some("1") {
+                if read_hkcu_string(&backup_key, Some("HadRootDefault")).as_deref() == Some("1") {
+                    let saved_root =
+                        read_hkcu_string(&backup_key, Some("RootDefault")).unwrap_or_default();
+                    write_hkcu_string(root, None, &saved_root)?;
+                } else {
+                    delete_hkcu_default_if_open(root)?;
+                }
+
+                let had_cmd =
+                    read_hkcu_string(&backup_key, Some("HadCommand")).as_deref() == Some("1");
+                let had_del = read_hkcu_string(&backup_key, Some("HadDelegateExecute")).as_deref()
+                    == Some("1");
+                if had_cmd || had_del {
+                    restore_reg_value(&backup_key, had_cmd, "Command", &command_key, None)?;
+                    restore_reg_value(
+                        &backup_key,
+                        had_del,
+                        "DelegateExecute",
+                        &command_key,
+                        Some("DelegateExecute"),
+                    )?;
+                } else {
+                    delete_hkcu_tree_if_exists(&open_key)?;
+                }
+                delete_hkcu_tree_if_exists(&backup_key)?;
+            } else {
+                delete_hkcu_tree_if_exists(&open_key)?;
+                delete_hkcu_default_if_open(root)?;
+            }
         }
     }
     Ok(())
@@ -278,7 +394,7 @@ pub fn is_default_file_manager() -> bool {
 /// Administrator privileges.
 pub fn set_default_file_manager(enable: bool) -> OnyxResult<()> {
     let exe = preferred_launcher_exe(&current_exe_path()?);
-    set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe, enable)?;
+    set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, EXPLORER_BACKUP_ROOT, &exe, enable)?;
     notify_shell_associations_changed();
     Ok(())
 }
@@ -290,15 +406,57 @@ fn is_win_e_intercept_under_root(clsid_root: &str, exe_path: &Path) -> bool {
 
 fn set_win_e_intercept_under_root(
     clsid_root: &str,
+    backup_root: &str,
     exe_path: &Path,
     enable: bool,
 ) -> OnyxResult<()> {
+    let command_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+    let win_e_backup_key = format!(r"{backup_root}\WinE");
     if enable {
-        let command_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+        if read_hkcu_string(&win_e_backup_key, Some("HasBackup")).as_deref() != Some("1") {
+            let prev_cmd = read_hkcu_string(&command_key, None);
+            if prev_cmd
+                .as_deref()
+                .is_none_or(|c| !command_targets_onyx(c, exe_path))
+            {
+                let prev_delegate = read_hkcu_string(&command_key, Some("DelegateExecute"));
+                write_hkcu_string(&win_e_backup_key, Some("HasBackup"), "1")?;
+                snapshot_reg_value(
+                    &win_e_backup_key,
+                    "HadCommand",
+                    "Command",
+                    prev_cmd.as_deref(),
+                )?;
+                snapshot_reg_value(
+                    &win_e_backup_key,
+                    "HadDelegateExecute",
+                    "DelegateExecute",
+                    prev_delegate.as_deref(),
+                )?;
+            }
+        }
         let command = format_win_e_command(exe_path);
         write_hkcu_string(&command_key, None, &command)?;
         // Clear `DelegateExecute` so Explorer's default handler does not bypass `command`.
         write_hkcu_string(&command_key, Some("DelegateExecute"), "")?;
+    } else if read_hkcu_string(&win_e_backup_key, Some("HasBackup")).as_deref() == Some("1") {
+        let had_cmd =
+            read_hkcu_string(&win_e_backup_key, Some("HadCommand")).as_deref() == Some("1");
+        let had_del =
+            read_hkcu_string(&win_e_backup_key, Some("HadDelegateExecute")).as_deref() == Some("1");
+        if had_cmd || had_del {
+            restore_reg_value(&win_e_backup_key, had_cmd, "Command", &command_key, None)?;
+            restore_reg_value(
+                &win_e_backup_key,
+                had_del,
+                "DelegateExecute",
+                &command_key,
+                Some("DelegateExecute"),
+            )?;
+        } else {
+            delete_hkcu_tree_if_exists(clsid_root)?;
+        }
+        delete_hkcu_tree_if_exists(&win_e_backup_key)?;
     } else {
         delete_hkcu_tree_if_exists(clsid_root)?;
     }
@@ -327,7 +485,7 @@ pub fn is_win_e_intercept_enabled() -> bool {
 /// `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`.
 pub fn set_win_e_intercept(enable: bool) -> OnyxResult<()> {
     let exe = preferred_launcher_exe(&current_exe_path()?);
-    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe, enable)?;
+    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, EXPLORER_BACKUP_ROOT, &exe, enable)?;
     notify_shell_associations_changed();
     Ok(())
 }
@@ -336,8 +494,8 @@ pub fn set_win_e_intercept(enable: bool) -> OnyxResult<()> {
 /// and the `Win+E` hotkey override under `HKCU`.
 pub fn restore_windows_explorer_defaults() -> OnyxResult<()> {
     let exe = current_exe_path().unwrap_or_default();
-    set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, &exe, false)?;
-    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, &exe, false)?;
+    set_default_file_manager_under_roots(&MANAGED_SHELL_ROOTS, EXPLORER_BACKUP_ROOT, &exe, false)?;
+    set_win_e_intercept_under_root(WIN_E_CLSID_ROOT, EXPLORER_BACKUP_ROOT, &exe, false)?;
     notify_shell_associations_changed();
     Ok(())
 }
@@ -378,6 +536,7 @@ mod tests {
             std::process::id()
         );
         let _cleanup = IsolatedRegCleanup(base.clone());
+        let backup = format!(r"{base}\Backup");
         let roots = [
             format!(r"{base}\Directory\shell"),
             format!(r"{base}\Drive\shell"),
@@ -388,7 +547,7 @@ mod tests {
 
         assert!(!is_default_file_manager_under_roots(&root_refs, exe));
 
-        set_default_file_manager_under_roots(&root_refs, exe, true).unwrap();
+        set_default_file_manager_under_roots(&root_refs, &backup, exe, true).unwrap();
         assert!(is_default_file_manager_under_roots(&root_refs, exe));
         for root in &root_refs {
             assert_eq!(read_hkcu_string(root, None).as_deref(), Some("open"));
@@ -399,7 +558,7 @@ mod tests {
             );
         }
 
-        set_default_file_manager_under_roots(&root_refs, exe, false).unwrap();
+        set_default_file_manager_under_roots(&root_refs, &backup, exe, false).unwrap();
         assert!(!is_default_file_manager_under_roots(&root_refs, exe));
         for root in &root_refs {
             assert_eq!(read_hkcu_string(root, None), None);
@@ -410,12 +569,13 @@ mod tests {
     fn isolated_win_e_intercept_roundtrips_and_rolls_back() {
         let base = format!(r"Software\Onyx\TestWinEIntercept_{}", std::process::id());
         let _cleanup = IsolatedRegCleanup(base.clone());
+        let backup = format!(r"{base}\Backup");
         let clsid_root = format!(r"{base}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}");
         let exe = Path::new(r"D:\Onyx\target\release\onyx.exe");
 
         assert!(!is_win_e_intercept_under_root(&clsid_root, exe));
 
-        set_win_e_intercept_under_root(&clsid_root, exe, true).unwrap();
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe, true).unwrap();
         assert!(is_win_e_intercept_under_root(&clsid_root, exe));
         let cmd_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
         assert_eq!(
@@ -427,8 +587,84 @@ mod tests {
             Some("")
         );
 
-        set_win_e_intercept_under_root(&clsid_root, exe, false).unwrap();
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe, false).unwrap();
         assert!(!is_win_e_intercept_under_root(&clsid_root, exe));
         assert_eq!(read_hkcu_string(&cmd_key, None), None);
+    }
+
+    #[test]
+    fn win_e_snapshot_restores_previous_third_party_handler_and_preserves_backup_across_reapply() {
+        let base = format!(r"Software\Onyx\TestWinESnapshot_{}", std::process::id());
+        let _cleanup = IsolatedRegCleanup(base.clone());
+        let backup = format!(r"{base}\Backup");
+        let clsid_root = format!(r"{base}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}");
+        let cmd_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+        let prior_cmd = r#""C:\Tools\OtherFM.exe""#;
+        let prior_delegate = "{11111111-2222-3333-4444-555555555555}";
+
+        write_hkcu_string(&cmd_key, None, prior_cmd).unwrap();
+        write_hkcu_string(&cmd_key, Some("DelegateExecute"), prior_delegate).unwrap();
+
+        let exe_v1 = Path::new(r"C:\Program Files\Onyx\onyx-launch.exe");
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe_v1, true).unwrap();
+        assert!(is_win_e_intercept_under_root(&clsid_root, exe_v1));
+
+        // Re-apply after install path change / upgrade must keep the original non-Onyx snapshot.
+        let exe_v2 = Path::new(r"D:\Portable\Onyx\onyx.exe");
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe_v2, true).unwrap();
+        assert!(is_win_e_intercept_under_root(&clsid_root, exe_v2));
+
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe_v2, false).unwrap();
+        assert_eq!(read_hkcu_string(&cmd_key, None).as_deref(), Some(prior_cmd));
+        assert_eq!(
+            read_hkcu_string(&cmd_key, Some("DelegateExecute")).as_deref(),
+            Some(prior_delegate)
+        );
+        assert_eq!(
+            read_hkcu_string(&format!(r"{backup}\WinE"), Some("HasBackup")),
+            None
+        );
+    }
+
+    #[test]
+    fn default_file_manager_snapshot_restores_previous_shell_verbs() {
+        let base = format!(r"Software\Onyx\TestShellSnapshot_{}", std::process::id());
+        let _cleanup = IsolatedRegCleanup(base.clone());
+        let backup = format!(r"{base}\Backup");
+        let roots = [
+            format!(r"{base}\Directory\shell"),
+            format!(r"{base}\Drive\shell"),
+            format!(r"{base}\Folder\shell"),
+        ];
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let dir_cmd_key = format!(r"{}\open\command", roots[0]);
+        let prior_dir_cmd = r#""C:\Tools\OtherFM.exe" "%1""#;
+
+        write_hkcu_string(&roots[0], None, "custom_open").unwrap();
+        write_hkcu_string(&dir_cmd_key, None, prior_dir_cmd).unwrap();
+
+        let exe = Path::new(r"C:\Program Files\Onyx\onyx.exe");
+        set_default_file_manager_under_roots(&root_refs, &backup, exe, true).unwrap();
+        assert!(is_default_file_manager_under_roots(&root_refs, exe));
+
+        set_default_file_manager_under_roots(&root_refs, &backup, exe, false).unwrap();
+        assert_eq!(
+            read_hkcu_string(&roots[0], None).as_deref(),
+            Some("custom_open")
+        );
+        assert_eq!(
+            read_hkcu_string(&dir_cmd_key, None).as_deref(),
+            Some(prior_dir_cmd)
+        );
+        assert_eq!(read_hkcu_string(&roots[1], None), None);
+        assert_eq!(
+            read_hkcu_string(&format!(r"{}\open\command", roots[1]), None),
+            None
+        );
+        assert_eq!(read_hkcu_string(&roots[2], None), None);
+        assert_eq!(
+            read_hkcu_string(&format!(r"{}\open\command", roots[2]), None),
+            None
+        );
     }
 }
