@@ -216,10 +216,13 @@ pub(crate) struct ActiveOperation {
 #[derive(Debug, Clone)]
 pub(crate) struct OperationFailureSummary {
     pub title: &'static str,
+    pub source_summary: String,
+    pub destination_summary: String,
     pub succeeded: usize,
     pub skipped: usize,
     pub failures: Vec<(PathBuf, String)>,
     pub can_retry: bool,
+    pub cancelled: bool,
 }
 
 /// Identifies one of the two file panes in dual-pane mode (Stage 2D).
@@ -4117,5 +4120,110 @@ mod tests {
             vpath.parent().expect("parent"),
             PathBuf::from("sftp://deploy@Files.Example.com:2222/var")
         );
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn remote_upload_and_download_filter_for_failed_keeps_only_failed_items() {
+        let creds = onyx_fs::RemoteCredentials {
+            username: Some("deploy".to_string()),
+            password: None,
+            key_path: None,
+        };
+        let remote_dir = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            Some("deploy".to_string()),
+            "example.com",
+            None,
+            "/var/www",
+        )
+        .expect("valid remote dir");
+
+        let upload = operations::FileOperation::RemoteUpload {
+            sources: vec![
+                PathBuf::from(r"C:\proj\a.txt"),
+                PathBuf::from(r"C:\proj\b.txt"),
+                PathBuf::from(r"C:\proj\c.txt"),
+            ],
+            dest_dir: remote_dir.clone(),
+            creds: creds.clone(),
+        };
+        let filtered_upload = upload
+            .clone_retry_template()
+            .expect("retryable upload")
+            .filter_for_failed(&[PathBuf::from(r"C:\proj\b.txt")])
+            .expect("matching failed upload item");
+        match filtered_upload {
+            operations::FileOperation::RemoteUpload { sources, .. } => {
+                assert_eq!(sources, vec![PathBuf::from(r"C:\proj\b.txt")]);
+            }
+            _ => panic!("expected RemoteUpload"),
+        }
+        assert!(
+            upload
+                .filter_for_failed(&[PathBuf::from(r"C:\proj\missing.txt")])
+                .is_none()
+        );
+
+        let remote_a = remote_dir.join("a.txt");
+        let remote_b = remote_dir.join("b.txt");
+        let download = operations::FileOperation::RemoteDownload {
+            sources: vec![(remote_a, false), (remote_b.clone(), false)],
+            creds,
+            dest_dir: PathBuf::from(r"C:\proj\downloads"),
+        };
+        let filtered_download = download
+            .clone_retry_template()
+            .expect("retryable download")
+            .filter_for_failed(&[remote_b.to_path_buf()])
+            .expect("matching failed download item");
+        match filtered_download {
+            operations::FileOperation::RemoteDownload { sources, .. } => {
+                assert_eq!(sources, vec![(remote_b, false)]);
+            }
+            _ => panic!("expected RemoteDownload"),
+        }
+        assert!(
+            download
+                .filter_for_failed(&[remote_dir.join("other.txt").to_path_buf()])
+                .is_none()
+        );
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn remote_transfer_route_summary_formats_source_and_destination() {
+        let creds = onyx_fs::RemoteCredentials {
+            username: Some("deploy".to_string()),
+            password: None,
+            key_path: None,
+        };
+        let remote_dir = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            Some("deploy".to_string()),
+            "example.com",
+            None,
+            "/var/www",
+        )
+        .expect("valid remote dir");
+
+        let upload = operations::FileOperation::RemoteUpload {
+            sources: vec![PathBuf::from(r"C:\proj\index.html")],
+            dest_dir: remote_dir.clone(),
+            creds: creds.clone(),
+        };
+        let (up_src, up_dst) = upload.transfer_route_summary();
+        assert_eq!(up_src, "index.html");
+        assert_eq!(up_dst, "sftp://example.com/var/www");
+
+        let remote_file = remote_dir.join("archive.tar.gz");
+        let download = operations::FileOperation::RemoteDownload {
+            sources: vec![(remote_file, false)],
+            creds,
+            dest_dir: PathBuf::from(r"C:\proj\downloads"),
+        };
+        let (dl_src, dl_dst) = download.transfer_route_summary();
+        assert_eq!(dl_src, "sftp://example.com/var/www/archive.tar.gz");
+        assert_eq!(dl_dst, r"C:\proj\downloads");
     }
 }

@@ -542,23 +542,36 @@ pub(super) async fn run_remote_download_op(
 
         let target_base = dest_dir.join(sanitize_filename(&item_name));
         let dest_path = unique_local_path(&target_base);
-        if is_dir {
-            bytes_copied = bytes_copied.saturating_add(
-                download_remote_dir_recursive(
-                    vpath,
-                    dest_path.clone(),
-                    creds.clone(),
-                    0,
-                    cancel.clone(),
-                )
-                .await?,
-            );
+        let item_result = if is_dir {
+            download_remote_dir_recursive(
+                vpath.clone(),
+                dest_path.clone(),
+                creds.clone(),
+                0,
+                cancel.clone(),
+            )
+            .await
         } else {
-            let written =
-                RemoteClient::download_file(&vpath, &dest_path, &creds, cancel.clone()).await?;
-            bytes_copied = bytes_copied.saturating_add(written);
+            RemoteClient::download_file(&vpath, &dest_path, &creds, cancel.clone()).await
+        };
+        match item_result {
+            Ok(written) => {
+                bytes_copied = bytes_copied.saturating_add(written);
+                report.succeeded.push(dest_path);
+            }
+            Err(OnyxError::Cancelled) => {
+                if !is_dir {
+                    let _ = std::fs::remove_file(&dest_path);
+                }
+                return Err(OnyxError::Cancelled);
+            }
+            Err(err) => {
+                if !is_dir {
+                    let _ = std::fs::remove_file(&dest_path);
+                }
+                report.failed.push((vpath.to_path_buf(), err.to_string()));
+            }
         }
-        report.succeeded.push(dest_path);
     }
 
     let _ = progress.try_send(remote_progress(
@@ -651,14 +664,18 @@ pub(super) async fn run_remote_upload_op(
         if cancel.is_cancelled() {
             return Err(OnyxError::Cancelled);
         }
-        let name = src
+        let Some(name) = src
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| is_safe_child_name(n))
-            .ok_or_else(|| OnyxError::InvalidPath {
-                message: format!("Cannot upload invalid item path '{}'.", src.display()),
-            })?
-            .to_string();
+            .map(str::to_string)
+        else {
+            report.failed.push((
+                src.clone(),
+                format!("Cannot upload invalid item path '{}'.", src.display()),
+            ));
+            continue;
+        };
         let _ = progress.try_send(remote_progress(
             OperationKind::Copy,
             name.clone(),
@@ -670,23 +687,28 @@ pub(super) async fn run_remote_upload_op(
 
         let target_remote = dest_dir.join(&name);
         let is_dir = src.is_dir();
-        if is_dir {
-            bytes_copied = bytes_copied.saturating_add(
-                upload_local_dir_recursive(
-                    src,
-                    target_remote.clone(),
-                    creds.clone(),
-                    0,
-                    cancel.clone(),
-                )
-                .await?,
-            );
+        let item_result = if is_dir {
+            upload_local_dir_recursive(
+                src.clone(),
+                target_remote.clone(),
+                creds.clone(),
+                0,
+                cancel.clone(),
+            )
+            .await
         } else {
-            let sent =
-                RemoteClient::upload_file(&src, &target_remote, &creds, cancel.clone()).await?;
-            bytes_copied = bytes_copied.saturating_add(sent);
+            RemoteClient::upload_file(&src, &target_remote, &creds, cancel.clone()).await
+        };
+        match item_result {
+            Ok(sent) => {
+                bytes_copied = bytes_copied.saturating_add(sent);
+                report.succeeded.push(target_remote.to_path_buf());
+            }
+            Err(OnyxError::Cancelled) => return Err(OnyxError::Cancelled),
+            Err(err) => {
+                report.failed.push((src, err.to_string()));
+            }
         }
-        report.succeeded.push(target_remote.to_path_buf());
     }
 
     let _ = progress.try_send(remote_progress(

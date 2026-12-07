@@ -451,6 +451,36 @@ impl FileOperation {
                     from_cut_clipboard,
                 })
             }
+            Self::RemoteUpload {
+                sources,
+                dest_dir,
+                creds,
+            } => {
+                let filtered: Vec<PathBuf> = sources
+                    .into_iter()
+                    .filter(|s| failed_paths.iter().any(|f| same_path(s, f)))
+                    .collect();
+                (!filtered.is_empty()).then_some(Self::RemoteUpload {
+                    sources: filtered,
+                    dest_dir,
+                    creds,
+                })
+            }
+            Self::RemoteDownload {
+                sources,
+                creds,
+                dest_dir,
+            } => {
+                let filtered: Vec<(RemoteVirtualPath, bool)> = sources
+                    .into_iter()
+                    .filter(|(vp, _)| failed_paths.iter().any(|f| same_path(&vp.to_path_buf(), f)))
+                    .collect();
+                (!filtered.is_empty()).then_some(Self::RemoteDownload {
+                    sources: filtered,
+                    creds,
+                    dest_dir,
+                })
+            }
             other => Some(other),
         }
     }
@@ -1845,11 +1875,14 @@ impl OnyxExplorer {
     }
 
     #[must_use]
-    pub(crate) fn next_queued_summary(&self) -> Option<(&'static str, String, String)> {
-        self.queued_operations.front().map(|op| {
-            let (src, dst) = op.transfer_route_summary();
-            (op.title(), src, dst)
-        })
+    pub(crate) fn queued_operation_summaries(&self) -> Vec<(&'static str, String, String)> {
+        self.queued_operations
+            .iter()
+            .map(|op| {
+                let (src, dst) = op.transfer_route_summary();
+                (op.title(), src, dst)
+            })
+            .collect()
     }
 
     pub fn clear_operation_queue(&mut self, cx: &mut Context<Self>) {
@@ -2069,13 +2102,32 @@ impl OnyxExplorer {
                                     explorer.last_operation_report =
                                         Some(OperationFailureSummary {
                                             title,
+                                            source_summary: source_summary.clone(),
+                                            destination_summary: destination_summary.clone(),
                                             succeeded: report.succeeded.len(),
                                             skipped: report.skipped.len(),
                                             failures: report.failed.clone(),
                                             can_retry,
+                                            cancelled: false,
                                         });
                                 }
-                                Err(err) if !matches!(err, OnyxError::Cancelled) => {
+                                Err(OnyxError::Cancelled) => {
+                                    if let Some(retry_op) = retry_template.take() {
+                                        explorer.last_failed_retry_op = Some(retry_op);
+                                        explorer.last_operation_report =
+                                            Some(OperationFailureSummary {
+                                                title,
+                                                source_summary: source_summary.clone(),
+                                                destination_summary: destination_summary.clone(),
+                                                succeeded: 0,
+                                                skipped: 0,
+                                                failures: Vec::new(),
+                                                can_retry: true,
+                                                cancelled: true,
+                                            });
+                                    }
+                                }
+                                Err(err) => {
                                     let msg = err.to_string();
                                     if let Some((arch_path, dest_dir)) = &extract_password_target
                                         && (msg.contains("Password-protected")
@@ -2095,10 +2147,13 @@ impl OnyxExplorer {
                                     explorer.last_operation_report =
                                         Some(OperationFailureSummary {
                                             title,
+                                            source_summary: source_summary.clone(),
+                                            destination_summary: destination_summary.clone(),
                                             succeeded: 0,
                                             skipped: 0,
                                             failures: vec![(PathBuf::from(label), msg)],
                                             can_retry,
+                                            cancelled: false,
                                         });
                                 }
                                 _ => {}
