@@ -6,6 +6,30 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Native Inline Audio & Video Playback** (`onyx-windows::media_player`, `onyx-ui-gpui`):
+  - Media Foundation hardware-accelerated playback (`InlineMediaPlayer`) embedded directly inside the Onyx preview pane with seekbar, volume, play/pause, and transport controls for audio and video files.
+- **Reliable Transfer Engine, Pause/Resume & Per-File Failure Recovery** (`onyx-operations`, `onyx-ui-gpui`):
+  - Cooperative `PauseGate` pause/resume, atomic `.onyx.part` staging, optional byte-for-byte post-copy verification (`verify_after_copy`), multi-transfer queue panel displaying source -> destination routes, per-file failure reporting, 1-click **Retry Failed**, and **Restart Transfer** for cancelled operations.
+  - Opt-in real Windows Recycle Bin delete/restore reliability test (`tests/reliability_tests.rs`).
+- **Dual-Pane SFTP/SMB Workflow Presets & Diagnostics** (`onyx-fs`, `onyx-config`, `onyx-ui-gpui`):
+  - Saved Local <-> SFTP/SMB split workspace presets, actionable OpenSSH/SFTP error diagnostics, and per-file SFTP queue/retry handling.
+- **Everyday Archives: `.iso` Support, ZIP In-Place Editing & Password-Protected `.7z`** (`onyx-operations`, `onyx-ui-gpui`):
+  - Read/extract browsing for `.iso` images (`ArchiveFormat::Iso`), atomic ZIP in-place `add_to_zip` / `rename_in_zip` / `remove_from_zip` wired to `Ctrl+V` / `F2` / `Del`, and in-memory password prompting (`PromptKind::ArchivePassword`) for encrypted `.7z` archives.
+- **Clean Windows Release & Reversible `Win+E` Integration** (`onyx-windows::default_explorer`, `packaging/wix/onyx.wxs`, `scripts/package-wix.ps1`, `.github/workflows/release.yml`):
+  - Prior-handler registry snapshot under `HKCU\Software\Onyx\ExplorerBackup` for exact restoration via UI toggle, `--restore-explorer-defaults`, or `--uninstall-cleanup`.
+  - Complete WiX v4/v5 MSI installer including `onyx-launch.exe` and built-in themes, upgrade-safe `UPGRADINGPRODUCTCODE` uninstall guard, Authenticode signing support, and combined `SHA256SUMS.txt`.
+- **Preview & Thumbnail Handler Isolation** (`onyx-preview::thumbnails`):
+  - Dedicated Shell COM semaphore pool, metadata/raster/shell timeouts, immediate permit release on cancellation/timeout, and per-extension `ShellCircuitBreaker`.
+
+### Changed
+- **Performance & Benchmarks** (`onyx-search`, `onyx-operations`, `onyx-windows`, `docs/PERFORMANCE.md`):
+  - Unindexed live directory search reduced from `8.42 s` to `118 ms` (100k files) by reusing OS-provided directory metadata (`onyx-search::live`).
+  - Parallel SSD ZIP extraction without redundant per-member `sync_all()` (`30.73 s` -> `13.51 s` on 10k ZIP), cached per-drive volume clone probing, and fast tiny-file copy (`10.58 s` -> `7.30 s` on 10k files).
+  - Reproducible 100k-file RustyFiles comparison benchmark (`crates/onyx-ui-gpui/examples/onyx_bench.rs` and `scripts/bench-rustyfiles.ps1`).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

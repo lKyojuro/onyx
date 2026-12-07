@@ -5008,7 +5008,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onyx-cache"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "lru",
@@ -5021,7 +5021,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs 7.0.0",
  "onyx-core",
@@ -5035,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -5044,7 +5044,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "notify 9.0.0",
@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-launch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "onyx-windows",
  "winresource",
@@ -5068,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-operations"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-preview"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "lru",
@@ -5103,7 +5103,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-search"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "notify 9.0.0",
  "onyx-core",
@@ -5119,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-ui-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dirs 7.0.0",
@@ -5143,7 +5143,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "onyx-core",
  "tempfile",
