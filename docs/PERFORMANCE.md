@@ -11,6 +11,29 @@
 | Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
 | Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
 
+## Onyx vs. RustyFiles Benchmark Suite (100k Files / 10k Copy / 10k ZIP / Search)
+
+Reproduced locally via `.\scripts\bench-rustyfiles.ps1` (`cargo run --release -p onyx-ui-gpui --example onyx_bench`) inside an isolated `tempfile::TempDir` on the host machine below. Note that RustyFiles's published reference numbers come from different hardware (Windows 11, Ryzen 7 9800X3D + NVMe) and are included strictly as external target baselines alongside Windows File Explorer; for an apples-to-apples local run when `rustyfiles.exe` is installed, pass `-RustyFilesPath`.
+
+- **Host OS**: Microsoft Windows 11 (`10.0.26300`)
+- **CPU**: AMD Ryzen 7 5700X3D 8-Core Processor (`8C/16T`)
+- **RAM**: `31.93 GB`
+
+| Workload | Onyx (measured on 5700X3D) | RustyFiles (published 9800X3D) | Windows Explorer (ref) | Notes |
+|---|---:|---:|---:|---|
+| **Open 100,000 files** (`FsEngine`, cold enumerate + sort) | **`117.29 ms`** | ~281 ms | ~2,320 ms | Full sorted 100,000-entry listing |
+| **Open 100,000 files** (warm median / batched first rows) | **`99.58 ms`** / **`8.29 ms`** | ~281 ms | ~2,320 ms | Streaming batch delivers first usable rows in `8.29 ms` (settled `105.74 ms`) |
+| **Copy 10,000 × 1 KiB files** (`FileOperationsEngine`, standard) | `10.58 s` | ~1.80 s | ~25.6 s | ~2.4× faster than Windows Explorer; atomic `.onyx.part` staging + `CopyFile2` per file |
+| **Copy 10,000 × 1 KiB files** (byte-for-byte verified) | `10.98 s` | n/a | n/a | Only **`+3.8%`** (`+0.40 s`) overhead for full read-back verification |
+| **Extract 10,000-file ZIP** (`extract_archive`) | `30.73 s` | ~3.6 s | ~32.4 s | Bottlenecked by per-file `sync_all()` + temp-file atomic replace on 10,001 entries |
+| **Indexed search** (100,000 items, SQLite FTS5) | **`0.16 ms`** median (`20` hits) | ~380 ms (global ~3.6M) | — | Index build across 100,000 items took `13.29 s` |
+| **Unindexed live search** (100,000 items, `LiveSearchEngine`) | `7,411.18 ms` (`20` hits) | — | — | Live directory walk + metadata scan without prebuilt index |
+
+Key takeaways:
+- **Listing & FTS5 Search:** Onyx's `FsEngine` enumerates and sorts 100,000 files in `99.6–117.3 ms` (delivering the first batched rows in `8.29 ms`), and indexed FTS5 queries answer in `0.16 ms`.
+- **Transfer Safety Overhead:** Turning on byte-for-byte verification (`verify_after_copy`) adds only `0.40 s` across 10,000 small files (`10.58 s` -> `10.98 s`).
+- **Clear Optimization Target (Small-File Copy & ZIP Extract):** Per-file `.onyx.part` staging / `sync_all()` makes 10k-file ZIP extraction (`30.73 s`) and 10k small-file copying (`10.58 s`) significantly slower than RustyFiles's published numbers (`3.6 s` / `1.80 s`). Skipping redundant `sync_all()` per temp extraction or pipelining Zip/small-file writes are the highest-leverage next performance wins.
+
 ## Modularization & Cold-Start / Size Tuning (`target/release/onyx.exe`)
 
 Measured directly on the 2026-12-07 `release` build (`opt-level = "s"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`, with targeted `opt-level = 3` overrides on `onyx-core`, `onyx-fs`, `onyx-search`, and `onyx-operations`), two-phase sidebar bootstrap, lazy `IndexController`, and 14-module `explorer/` split:
