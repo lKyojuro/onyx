@@ -226,6 +226,57 @@ impl OnyxExplorer {
                 }
             };
 
+            let is_shell_doc = !is_video
+                && !is_audio
+                && is_shell_thumbnail_supported(&path)
+                && matches!(
+                    content,
+                    onyx_preview::PreviewContent::DocumentMetadata { .. }
+                        | onyx_preview::PreviewContent::BinaryMetadata { .. }
+                );
+
+            if is_shell_doc && !cancel.is_cancelled() {
+                let doc_path = path;
+                let render_image = tokio::task::spawn_blocking(move || {
+                    extract_shell_thumbnail_rgba(&doc_path, 1024)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| {
+                            crate::icons::rgba_pixels_to_render_image(t.width, t.height, &t.rgba)
+                        })
+                })
+                .await
+                .unwrap_or(None);
+
+                if cancel.is_cancelled() {
+                    let _ = tx.send(Err(OnyxError::Cancelled));
+                    return;
+                }
+
+                let (kind_label, summary_fields) = match content {
+                    onyx_preview::PreviewContent::DocumentMetadata {
+                        kind,
+                        summary_fields,
+                    } => (kind, summary_fields),
+                    onyx_preview::PreviewContent::BinaryMetadata { mime_guess, .. } => {
+                        let label = if ext.is_empty() {
+                            mime_guess
+                        } else {
+                            ext.to_ascii_uppercase()
+                        };
+                        (label, Vec::new())
+                    }
+                    _ => (ext.to_ascii_uppercase(), Vec::new()),
+                };
+
+                let _ = tx.send(Ok(DecodedPreview::Document {
+                    kind_label,
+                    render_image,
+                    summary_fields,
+                }));
+                return;
+            }
+
             if !(is_video || is_audio) || cancel.is_cancelled() {
                 let _ = tx.send(Ok(DecodedPreview::from_content(content)));
                 return;
@@ -233,7 +284,7 @@ impl OnyxExplorer {
 
             let media_path = path;
             let (render_image, media_meta) = tokio::task::spawn_blocking(move || {
-                let thumb = extract_shell_thumbnail_rgba(&media_path, 512)
+                let thumb = extract_shell_thumbnail_rgba(&media_path, 768)
                     .ok()
                     .flatten()
                     .and_then(|t| {

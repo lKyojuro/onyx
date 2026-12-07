@@ -101,7 +101,8 @@ use onyx_operations::{
     preview_batch_rename,
 };
 use onyx_preview::{
-    PreviewEngine, ThumbnailEngine, is_audio_extension, is_thumbnail_supported, is_video_extension,
+    PreviewEngine, ThumbnailEngine, is_audio_extension, is_shell_thumbnail_supported,
+    is_thumbnail_supported, is_video_extension,
 };
 use onyx_search::{IndexBackendMode, SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{

@@ -28,6 +28,7 @@ pub enum PreviewKind {
     None,
     Loading,
     Image,
+    Document,
     Video,
     Audio,
     Text,
@@ -57,6 +58,12 @@ pub enum DecodedPreview {
         media_title: Option<String>,
         summary: String,
         metadata_fields: Vec<(String, String)>,
+    },
+    /// Document, PDF, Office, SVG, or RAW preview rendered via native Windows Shell handler.
+    Document {
+        kind_label: String,
+        render_image: Option<Arc<RenderImage>>,
+        summary_fields: Vec<(String, String)>,
     },
 }
 
@@ -93,6 +100,16 @@ impl std::fmt::Debug for DecodedPreview {
                 .field("media_title", media_title)
                 .field("summary", summary)
                 .field("metadata_len", &metadata_fields.len())
+                .finish(),
+            Self::Document {
+                kind_label,
+                render_image,
+                summary_fields,
+            } => f
+                .debug_struct("Document")
+                .field("kind_label", kind_label)
+                .field("has_render_image", &render_image.is_some())
+                .field("summary_fields_len", &summary_fields.len())
                 .finish(),
         }
     }
@@ -237,6 +254,24 @@ impl PreviewState {
                 self.media_title = media_title;
                 self.summary = summary;
                 for (k, v) in metadata_fields {
+                    if !self.metadata.iter().any(|(ek, _)| ek == &k) {
+                        self.metadata.push((k, v));
+                    }
+                }
+            }
+            DecodedPreview::Document {
+                kind_label,
+                render_image,
+                summary_fields,
+            } => {
+                self.kind = PreviewKind::Document;
+                self.image = render_image;
+                self.language = kind_label.clone();
+                self.summary = kind_label.clone();
+                if !kind_label.is_empty() && !self.metadata.iter().any(|(k, _)| k == "Kind") {
+                    self.metadata.push(("Kind".to_string(), kind_label));
+                }
+                for (k, v) in summary_fields {
                     if !self.metadata.iter().any(|(ek, _)| ek == &k) {
                         self.metadata.push((k, v));
                     }
@@ -773,6 +808,108 @@ fn render_preview_surface(
                     ),
             )
             .into_any_element(),
+
+        PreviewKind::Document => {
+            let preview_surface = if let Some(render_img) = preview.image.clone() {
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .items_center()
+                    .justify_center()
+                    .p(px(8.0))
+                    .rounded(RADIUS_MD)
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.bg_code())
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Render(render_img))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded(RADIUS_MD)
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.bg_code())
+                    .child(render_glyph(OnyxGlyph::File, px(44.0), theme.file_tint()))
+                    .child(
+                        div()
+                            .text_size(FONT_SM)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary())
+                            .child(preview.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(FONT_XS)
+                            .text_color(theme.text_muted())
+                            .child("Visual preview unavailable — open in default app"),
+                    )
+                    .into_any_element()
+            };
+
+            let open_btn_id = if is_quick_look {
+                "ql-open-doc"
+            } else {
+                "preview-open-doc"
+            };
+            let caption_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_secondary())
+                        .child(if preview.summary.is_empty() {
+                            "Document Preview".to_string()
+                        } else {
+                            preview.summary.clone()
+                        }),
+                )
+                .child(fluent_button(
+                    FluentButtonProps {
+                        id: open_btn_id.into(),
+                        glyph: None,
+                        label: Some("Open"),
+                        active: false,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(54.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| explorer.open_preview_in_default_app(cx)),
+                ));
+
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(preview_surface)
+                .child(caption_row)
+                .into_any_element()
+        }
 
         PreviewKind::Image => {
             let content = if let Some(render_img) = preview.image.clone() {
@@ -1471,6 +1608,20 @@ mod tests {
         assert_eq!(
             state.metadata.iter().filter(|(k, _)| k == "Name").count(),
             1
+        );
+
+        state.apply_decoded(DecodedPreview::Document {
+            kind_label: "PDF Document".to_string(),
+            render_image: None,
+            summary_fields: vec![("Pages".to_string(), "12".to_string())],
+        });
+        assert_eq!(state.kind, PreviewKind::Document);
+        assert_eq!(state.summary, "PDF Document");
+        assert!(
+            state
+                .metadata
+                .iter()
+                .any(|(k, v)| k == "Pages" && v == "12")
         );
 
         state.reset_for_entry(None);
