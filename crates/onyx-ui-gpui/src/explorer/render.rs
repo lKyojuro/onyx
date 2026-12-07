@@ -262,6 +262,8 @@ impl Render for OnyxExplorer {
 
         if let Some(progress_toast) = overlays::render_operation_progress_toast(self, cx) {
             root = root.child(progress_toast);
+        } else if let Some(report_toast) = overlays::render_operation_report_toast(self, cx) {
+            root = root.child(report_toast);
         }
         if let Some(prompt_dialog) = overlays::render_prompt_dialog(self, cx) {
             root = root.child(prompt_dialog);

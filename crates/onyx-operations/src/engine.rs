@@ -1011,6 +1011,12 @@ fn execute_copy_plan(
         .collect())
 }
 
+fn staging_part_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".onyx.part");
+    PathBuf::from(os)
+}
+
 fn transfer_file(
     file: &PlannedFile,
     tiny_fast_path: bool,
@@ -1034,40 +1040,49 @@ fn transfer_file(
         return Ok(());
     }
 
-    if tiny_fast_path && size < 128 * 1024 {
-        let done = copy_tiny_file(&file.src, &file.dst, &meta, cancel)?;
-        progress.add_bytes(&file.src, done);
-        if options.verify_after_copy {
-            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
-        }
-        return Ok(());
-    }
+    // Stage into `<dst>.onyx.part` inside the target directory and atomically promote on success
+    // so interrupted or failed copies never leave partial files masquerading as complete.
+    let part_dst = staging_part_path(&file.dst);
+    let _ = fs::remove_file(&part_dst);
 
-    let mut reported = 0;
-    onyx_windows::copy_file_fast(
-        &file.src,
-        &file.dst,
-        onyx_windows::CopyFileOptions {
-            no_buffering: size >= 8 * 1024 * 1024,
-            // The planner already resolved overwrite. Protect files created after planning.
-            overwrite: false,
-        },
-        || cancel.is_cancelled(),
-        |done, _| {
-            if done > reported {
-                progress.add_bytes(&file.src, done - reported);
-                reported = done;
+    let copy_result: OnyxResult<()> = (|| {
+        if tiny_fast_path && size < 128 * 1024 {
+            let done = copy_tiny_file(&file.src, &part_dst, &meta, cancel)?;
+            progress.add_bytes(&file.src, done);
+        } else {
+            let mut reported = 0;
+            onyx_windows::copy_file_fast(
+                &file.src,
+                &part_dst,
+                onyx_windows::CopyFileOptions {
+                    no_buffering: size >= 8 * 1024 * 1024,
+                    overwrite: false,
+                },
+                || cancel.is_cancelled(),
+                |done, _| {
+                    if done > reported {
+                        progress.add_bytes(&file.src, done - reported);
+                        reported = done;
+                    }
+                    let _ = options.wait_if_paused(cancel);
+                },
+            )?;
+            if size > reported {
+                progress.add_bytes(&file.src, size - reported);
             }
-            let _ = options.wait_if_paused(cancel);
-        },
-    )?;
-    if size > reported {
-        progress.add_bytes(&file.src, size - reported);
+        }
+        if options.verify_after_copy {
+            verify_file_bytes(&file.src, &part_dst, options, cancel)?;
+        }
+        options.wait_if_paused(cancel)?;
+        fs::rename(&part_dst, &file.dst)?;
+        Ok(())
+    })();
+
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&part_dst);
     }
-    if options.verify_after_copy {
-        verify_file_bytes(&file.src, &file.dst, options, cancel)?;
-    }
-    Ok(())
+    copy_result
 }
 
 /// Streams `src` and `dst` in 256 KiB chunks to verify an exact byte-for-byte match.
@@ -2106,6 +2121,7 @@ mod tests {
 
         assert!(progress.bytes.load(Ordering::Relaxed) > 0);
         assert!(!destination.exists());
+        assert!(!staging_part_path(&destination).exists());
     }
 
     #[tokio::test]
@@ -3162,5 +3178,57 @@ mod tests {
         let err = verify_file_bytes(&src, &dst_bad, &opts, &cancel).unwrap_err();
         assert!(err.to_string().contains("verification failed"));
         assert!(!dst_bad.exists(), "corrupted destination should be removed");
+    }
+
+    #[tokio::test]
+    async fn staging_part_path_and_atomic_promotion_clean_up_on_failure() {
+        let work = TempDir::new().unwrap();
+        let (engine, _) = test_engine(&work);
+        let src = work.path().join("report.tar.gz");
+        let dst_dir = work.path().join("out");
+        fs::create_dir(&dst_dir).unwrap();
+        let data = vec![0x7Eu8; 192 * 1024];
+        fs::write(&src, &data).unwrap();
+
+        let expected_dst = dst_dir.join("report.tar.gz");
+        assert_eq!(
+            staging_part_path(&expected_dst),
+            dst_dir.join("report.tar.gz.onyx.part")
+        );
+
+        let report = engine
+            .copy_items(
+                std::slice::from_ref(&src),
+                &dst_dir,
+                ConflictPolicy::Fail,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.succeeded, std::slice::from_ref(&expected_dst));
+        assert!(expected_dst.exists());
+        assert!(!staging_part_path(&expected_dst).exists());
+
+        // Pre-existing stale .onyx.part file is cleanly replaced and removed on cancelled copy.
+        let cancelled_dir = work.path().join("cancelled");
+        fs::create_dir(&cancelled_dir).unwrap();
+        let cancelled_dst = cancelled_dir.join("report.tar.gz");
+        let stale_part = staging_part_path(&cancelled_dst);
+        fs::write(&stale_part, b"stale partial data").unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = engine
+            .copy_items(
+                &[src],
+                &cancelled_dir,
+                ConflictPolicy::Overwrite,
+                cancel,
+                None,
+            )
+            .await;
+        assert!(matches!(res, Err(OnyxError::Cancelled)));
+        assert!(!cancelled_dst.exists());
     }
 }

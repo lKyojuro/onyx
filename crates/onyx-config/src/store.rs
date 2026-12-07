@@ -557,6 +557,10 @@ excluded_index_dirs = ['C:\Windows']
                 sidebar_visible: false,
                 preview_visible: true,
                 preview_side: crate::model::PreviewSide::Left,
+                primary_path: Some(PathBuf::from(r"D:\Projects\Onyx")),
+                secondary_path: Some(PathBuf::from(
+                    "sftp://deploy@build.example.com:2222/srv/releases",
+                )),
             }],
             remote_connections: vec![crate::model::RemoteConnectionProfile {
                 name: "Build Box".to_string(),
@@ -573,6 +577,17 @@ excluded_index_dirs = ['C:\Windows']
         let custom_loaded = store.load_config();
         assert_eq!(custom_loaded.ui_density, crate::model::UiDensity::Compact);
         assert_eq!(custom_loaded.custom_theme.as_deref(), Some("nord-night"));
+        assert_eq!(custom_loaded.workspace_presets.len(), 1);
+        assert_eq!(
+            custom_loaded.workspace_presets[0].primary_path.as_deref(),
+            Some(Path::new(r"D:\Projects\Onyx"))
+        );
+        assert_eq!(
+            custom_loaded.workspace_presets[0].secondary_path.as_deref(),
+            Some(Path::new(
+                "sftp://deploy@build.example.com:2222/srv/releases"
+            ))
+        );
         assert_eq!(custom_loaded.workspace_presets.len(), 1);
         assert_eq!(custom_loaded.remote_connections.len(), 1);
         assert_eq!(

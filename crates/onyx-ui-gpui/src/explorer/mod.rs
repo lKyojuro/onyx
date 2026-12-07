@@ -191,6 +191,8 @@ struct ExternalDropIn {
 pub(crate) struct ActiveOperation {
     pub title: &'static str,
     pub kind: Option<OperationKind>,
+    pub source_summary: String,
+    pub destination_summary: String,
     pub current_item: String,
     pub completed_items: usize,
     pub total_items: usize,
@@ -202,6 +204,17 @@ pub(crate) struct ActiveOperation {
     pub verify_after_copy: bool,
     pub cancelling: bool,
     pub cancel: CancellationToken,
+}
+
+/// Summary of an operation that ended with per-file failures or an error,
+/// kept so the user can inspect exact failed files and click **Retry Failed**.
+#[derive(Debug, Clone)]
+pub(crate) struct OperationFailureSummary {
+    pub title: &'static str,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failures: Vec<(PathBuf, String)>,
+    pub can_retry: bool,
 }
 
 /// Identifies one of the two file panes in dual-pane mode (Stage 2D).
@@ -559,6 +572,8 @@ pub struct OnyxExplorer {
     pub(crate) prompt_focus_handle: FocusHandle,
     pub(crate) active_operation: Option<ActiveOperation>,
     queued_operations: VecDeque<FileOperation>,
+    pub(crate) last_operation_report: Option<OperationFailureSummary>,
+    last_failed_retry_op: Option<FileOperation>,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) dual_pane: bool,
     pub(crate) active_pane: PaneId,
@@ -937,6 +952,8 @@ impl OnyxExplorer {
             prompt_focus_handle,
             active_operation: None,
             queued_operations: VecDeque::new(),
+            last_operation_report: None,
+            last_failed_retry_op: None,
             context_menu: None,
             dual_pane: initial_dual_pane,
             active_pane: PaneId::Primary,

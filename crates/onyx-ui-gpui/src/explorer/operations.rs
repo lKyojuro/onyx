@@ -216,6 +216,183 @@ impl FileOperation {
         matches!(self, Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin)
     }
 
+    pub(super) fn transfer_route_summary(&self) -> (String, String) {
+        fn summarize_paths(paths: &[PathBuf]) -> String {
+            match paths {
+                [] => String::new(),
+                [single] => single
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| normalize_display_path(single)),
+                [first, ..] => {
+                    let first_name = first
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("items");
+                    format!("{first_name} (+{})", paths.len() - 1)
+                }
+            }
+        }
+        fn summarize_dest(path: &Path) -> String {
+            if let Some(remote) = RemoteVirtualPath::parse(path) {
+                return format!(
+                    "{}://{}{}",
+                    remote.protocol.scheme(),
+                    remote.host,
+                    remote.remote_path
+                );
+            }
+            normalize_display_path(path)
+        }
+        match self {
+            Self::CopyItems {
+                sources,
+                destination,
+                ..
+            }
+            | Self::MoveItems {
+                sources,
+                destination,
+                ..
+            } => (summarize_paths(sources), summarize_dest(destination)),
+            Self::RemoteUpload {
+                sources, dest_dir, ..
+            } => (
+                summarize_paths(sources),
+                format!(
+                    "{}://{}{}",
+                    dest_dir.protocol.scheme(),
+                    dest_dir.host,
+                    dest_dir.remote_path
+                ),
+            ),
+            Self::RemoteDownload {
+                sources, dest_dir, ..
+            } => {
+                let src_label = sources.first().map_or_else(String::new, |(vp, _)| {
+                    if sources.len() == 1 {
+                        format!("{}://{}{}", vp.protocol.scheme(), vp.host, vp.remote_path)
+                    } else {
+                        format!(
+                            "{}://{} ({} items)",
+                            vp.protocol.scheme(),
+                            vp.host,
+                            sources.len()
+                        )
+                    }
+                });
+                (src_label, summarize_dest(dest_dir))
+            }
+            Self::ExtractArchive {
+                archive_path,
+                dest_dir,
+            } => (
+                summarize_paths(std::slice::from_ref(archive_path)),
+                summarize_dest(dest_dir),
+            ),
+            Self::CreateArchive {
+                sources,
+                current_dir,
+                ..
+            } => (summarize_paths(sources), summarize_dest(current_dir)),
+            _ => (String::new(), String::new()),
+        }
+    }
+
+    pub(super) fn clone_retry_template(&self) -> Option<Self> {
+        match self {
+            Self::CopyItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+            } => Some(Self::CopyItems {
+                sources: sources.clone(),
+                destination: destination.clone(),
+                conflict: *conflict,
+                per_destination: per_destination.clone(),
+            }),
+            Self::MoveItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+                from_cut_clipboard,
+            } => Some(Self::MoveItems {
+                sources: sources.clone(),
+                destination: destination.clone(),
+                conflict: *conflict,
+                per_destination: per_destination.clone(),
+                from_cut_clipboard: *from_cut_clipboard,
+            }),
+            Self::RemoteUpload {
+                sources,
+                dest_dir,
+                creds,
+            } => Some(Self::RemoteUpload {
+                sources: sources.clone(),
+                dest_dir: dest_dir.clone(),
+                creds: creds.clone(),
+            }),
+            Self::RemoteDownload {
+                sources,
+                creds,
+                dest_dir,
+            } => Some(Self::RemoteDownload {
+                sources: sources.clone(),
+                creds: creds.clone(),
+                dest_dir: dest_dir.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn filter_for_failed(self, failed_paths: &[PathBuf]) -> Option<Self> {
+        if failed_paths.is_empty() {
+            return Some(self);
+        }
+        match self {
+            Self::CopyItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+            } => {
+                let filtered: Vec<PathBuf> = sources
+                    .into_iter()
+                    .filter(|s| failed_paths.iter().any(|f| same_path(s, f)))
+                    .collect();
+                (!filtered.is_empty()).then_some(Self::CopyItems {
+                    sources: filtered,
+                    destination,
+                    conflict,
+                    per_destination,
+                })
+            }
+            Self::MoveItems {
+                sources,
+                destination,
+                conflict,
+                per_destination,
+                from_cut_clipboard,
+            } => {
+                let filtered: Vec<PathBuf> = sources
+                    .into_iter()
+                    .filter(|s| failed_paths.iter().any(|f| same_path(s, f)))
+                    .collect();
+                (!filtered.is_empty()).then_some(Self::MoveItems {
+                    sources: filtered,
+                    destination,
+                    conflict,
+                    per_destination,
+                    from_cut_clipboard,
+                })
+            }
+            other => Some(other),
+        }
+    }
+
     pub(super) async fn run(
         self,
         engine: Arc<FileOperationsEngine>,
@@ -1440,6 +1617,39 @@ impl OnyxExplorer {
         self.queued_operations.len()
     }
 
+    #[must_use]
+    pub(crate) fn next_queued_summary(&self) -> Option<(&'static str, String, String)> {
+        self.queued_operations.front().map(|op| {
+            let (src, dst) = op.transfer_route_summary();
+            (op.title(), src, dst)
+        })
+    }
+
+    pub fn clear_operation_queue(&mut self, cx: &mut Context<Self>) {
+        if !self.queued_operations.is_empty() {
+            let cleared = self.queued_operations.len();
+            self.queued_operations.clear();
+            self.status_message = Some(format!("Cleared {cleared} queued operation(s)."));
+            cx.notify();
+        }
+    }
+
+    pub fn retry_failed_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.last_failed_retry_op.take() else {
+            return;
+        };
+        self.last_operation_report = None;
+        self.start_operation(op, cx);
+    }
+
+    pub fn dismiss_operation_report(&mut self, cx: &mut Context<Self>) {
+        if self.last_operation_report.is_some() || self.last_failed_retry_op.is_some() {
+            self.last_operation_report = None;
+            self.last_failed_retry_op = None;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_pause_operation(&mut self, cx: &mut Context<Self>) {
         if let Some(op) = &mut self.active_operation
             && !op.cancelling
@@ -1496,6 +1706,8 @@ impl OnyxExplorer {
         let title = operation.title();
         let progress_title = operation.progress_title();
         let kind = operation.operation_kind();
+        let (source_summary, destination_summary) = operation.transfer_route_summary();
+        let mut retry_template = operation.clone_retry_template();
         let is_transfer = matches!(
             operation,
             FileOperation::CopyItems { .. } | FileOperation::MoveItems { .. }
@@ -1512,9 +1724,13 @@ impl OnyxExplorer {
             verify_after_copy,
         };
         self.status_message = None;
+        self.last_operation_report = None;
+        self.last_failed_retry_op = None;
         self.active_operation = Some(ActiveOperation {
             title: progress_title,
             kind,
+            source_summary: source_summary.clone(),
+            destination_summary: destination_summary.clone(),
             current_item: String::new(),
             completed_items: 0,
             total_items: 0,
@@ -1606,6 +1822,46 @@ impl OnyxExplorer {
                             explorer.can_undo = can_undo;
                             explorer.can_redo = can_redo;
                             explorer.undo_history = undo_history;
+
+                            match &result {
+                                Ok(Some(report)) if !report.failed.is_empty() => {
+                                    let failed_paths: Vec<PathBuf> =
+                                        report.failed.iter().map(|(p, _)| p.clone()).collect();
+                                    let retry_op = retry_template
+                                        .take()
+                                        .and_then(|t| t.filter_for_failed(&failed_paths));
+                                    let can_retry = retry_op.is_some();
+                                    explorer.last_failed_retry_op = retry_op;
+                                    explorer.last_operation_report =
+                                        Some(OperationFailureSummary {
+                                            title,
+                                            succeeded: report.succeeded.len(),
+                                            skipped: report.skipped.len(),
+                                            failures: report.failed.clone(),
+                                            can_retry,
+                                        });
+                                }
+                                Err(err) if !matches!(err, OnyxError::Cancelled) => {
+                                    let label = if source_summary.is_empty() {
+                                        title.to_string()
+                                    } else {
+                                        source_summary.clone()
+                                    };
+                                    let retry_op = retry_template.take();
+                                    let can_retry = retry_op.is_some();
+                                    explorer.last_failed_retry_op = retry_op;
+                                    explorer.last_operation_report =
+                                        Some(OperationFailureSummary {
+                                            title,
+                                            succeeded: 0,
+                                            skipped: 0,
+                                            failures: vec![(PathBuf::from(label), err.to_string())],
+                                            can_retry,
+                                        });
+                                }
+                                _ => {}
+                            }
+
                             explorer.status_message = Some(operation_message(title, result));
                             if is_undo || is_redo {
                                 explorer.directories.clear();

@@ -278,7 +278,19 @@ impl OnyxExplorer {
             self.config.workspace_presets.remove(0);
         }
         let next_num = self.config.workspace_presets.len() + 1;
-        let name = format!("Layout {next_num}");
+        let primary_path = self.current_path().to_path_buf();
+        let secondary_path = self.dual_pane.then(|| self.secondary.path.clone());
+        let name = if let Some(sec) = &secondary_path {
+            let left = preset_path_label(&primary_path);
+            let right = preset_path_label(sec);
+            if left.is_empty() || right.is_empty() {
+                format!("Layout {next_num}")
+            } else {
+                format!("{left} ⇄ {right}")
+            }
+        } else {
+            format!("Layout {next_num}")
+        };
         self.config.workspace_presets.push(WorkspacePreset {
             name: name.clone(),
             dual_pane: self.dual_pane,
@@ -287,6 +299,8 @@ impl OnyxExplorer {
             sidebar_visible: self.sidebar_visible,
             preview_visible: self.preview_visible,
             preview_side: self.preview_side,
+            primary_path: Some(primary_path),
+            secondary_path,
         });
         self.persist_config();
         self.status_message = Some(format!("Saved workspace preset: {name}"));
@@ -305,6 +319,14 @@ impl OnyxExplorer {
         self.sidebar_visible = preset.sidebar_visible;
         self.preview_visible = preset.preview_visible;
         self.preview_side = preset.preview_side;
+        if let Some(primary) = preset.primary_path {
+            self.load_directory(primary, true, true, cx);
+        }
+        if self.dual_pane
+            && let Some(secondary) = preset.secondary_path
+        {
+            self.load_secondary_directory(secondary, true, true, cx);
+        }
         self.layout_touched = true;
         self.persist_session();
         self.status_message = Some(format!("Applied preset: {}", preset.name));
@@ -360,4 +382,17 @@ impl OnyxExplorer {
             PaneId::Secondary => self.load_secondary_directory(vroot, true, true, cx),
         }
     }
+}
+
+fn preset_path_label(path: &Path) -> String {
+    if let Some(remote) = RemoteVirtualPath::parse(path) {
+        return remote.host;
+    }
+    let normalized = normalize_display_path(path);
+    let trimmed = normalized.trim_end_matches(['\\', '/']);
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| trimmed.to_string(), str::to_string)
 }

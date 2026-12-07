@@ -1043,6 +1043,21 @@ pub fn render_operation_progress_toast(
         .gap(px(9.0))
         .child(header);
 
+    if !op.source_summary.is_empty() && !op.destination_summary.is_empty() {
+        content = content.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(FONT_XS)
+                .text_color(theme.text_muted())
+                .child(format!(
+                    "{} → {}",
+                    op.source_summary, op.destination_summary
+                )),
+        );
+    }
+
     if !op.current_item.is_empty() {
         content = content.child(
             div()
@@ -1052,6 +1067,52 @@ pub fn render_operation_progress_toast(
                 .text_size(FONT_XS)
                 .text_color(theme.text_secondary())
                 .child(op.current_item.clone()),
+        );
+    }
+
+    if let Some((next_title, next_src, next_dst)) = view.next_queued_summary() {
+        let route = if !next_src.is_empty() && !next_dst.is_empty() {
+            format!("Next: {next_title} ({next_src} → {next_dst})")
+        } else {
+            format!("Next: {next_title}")
+        };
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .child(route),
+                )
+                .child(
+                    fluent_action_button(
+                        ActionButtonProps {
+                            id: "op-toast-clear-queue".into(),
+                            glyph: None,
+                            trailing_glyph: None,
+                            label: Some("Clear queue"),
+                            active: false,
+                            primary: false,
+                            danger: false,
+                            enabled: true,
+                            compact: true,
+                            min_width: px(68.0),
+                        },
+                        theme,
+                        cx.listener(|explorer, _, _, cx| explorer.clear_operation_queue(cx)),
+                    )
+                    .aria_label("Clear queued operations"),
+                ),
         );
     }
 
@@ -1194,6 +1255,234 @@ pub fn render_operation_progress_toast(
                 .right(px(16.0))
                 .bottom(px(42.0))
                 .w(px(PROGRESS_CARD_WIDTH))
+                .rounded(RADIUS_LG)
+                .border_1()
+                .border_color(theme.border_strong())
+                .bg(theme.bg_elevated())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .h(px(1.0))
+                        .bg(theme.border_specular()),
+                )
+                .child(content),
+        )
+        .with_priority(25),
+    )
+}
+
+/// Renders a per-file failure summary card when an operation completes with errors,
+/// allowing the user to inspect affected files and retry failed items with 1 click.
+pub fn render_operation_report_toast(
+    view: &OnyxExplorer,
+    cx: &mut Context<OnyxExplorer>,
+) -> Option<impl IntoElement> {
+    let report = view.last_operation_report.as_ref()?;
+    let theme = view.theme;
+    let err_count = report.failures.len();
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(7.0))
+                .child(render_glyph(
+                    OnyxGlyph::Warning,
+                    px(15.0),
+                    theme.warning_text(),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_SM)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary())
+                        .child(format!(
+                            "{} failed ({err_count} item{})",
+                            report.title,
+                            if err_count == 1 { "" } else { "s" }
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(RADIUS_SM)
+                .bg(theme.warning_bg())
+                .text_size(FONT_XS)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.warning_text())
+                .child(format!(
+                    "{err_count} error{}",
+                    if err_count == 1 { "" } else { "s" }
+                )),
+        );
+
+    let mut list = div()
+        .id("op-failure-list")
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_h(px(140.0))
+        .p(px(8.0))
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_surface())
+        .overflow_y_scroll()
+        .gap(px(4.0));
+
+    for (path, reason) in report.failures.iter().take(8) {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| onyx_core::normalize_display_path(path));
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(FONT_XS)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted())
+                        .child(reason.clone()),
+                ),
+        );
+    }
+    if err_count > 8 {
+        list = list.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted())
+                .child(format!("… and {} more failed items", err_count - 8)),
+        );
+    }
+
+    let summary_text = format!(
+        "{} succeeded · {} skipped",
+        report.succeeded, report.skipped
+    );
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(6.0));
+    if report.can_retry {
+        actions = actions.child(
+            fluent_action_button(
+                ActionButtonProps {
+                    id: "op-report-retry".into(),
+                    glyph: None,
+                    trailing_glyph: None,
+                    label: Some("Retry Failed"),
+                    active: false,
+                    primary: true,
+                    danger: false,
+                    enabled: true,
+                    compact: true,
+                    min_width: px(84.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| explorer.retry_failed_operation(cx)),
+            )
+            .aria_label("Retry failed items"),
+        );
+    }
+    actions = actions.child(
+        fluent_action_button(
+            ActionButtonProps {
+                id: "op-report-dismiss".into(),
+                glyph: None,
+                trailing_glyph: None,
+                label: Some("Dismiss"),
+                active: false,
+                primary: false,
+                danger: false,
+                enabled: true,
+                compact: true,
+                min_width: px(60.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.dismiss_operation_report(cx)),
+        )
+        .aria_label("Dismiss operation failure report"),
+    );
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(FONT_XS)
+                .text_color(theme.text_muted())
+                .child(summary_text),
+        )
+        .child(actions);
+
+    let content = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .p(px(PROGRESS_CARD_PADDING))
+        .gap(px(9.0))
+        .child(header)
+        .child(list)
+        .child(footer);
+
+    Some(
+        deferred(
+            div()
+                .id("op-report-toast")
+                .role(Role::Status)
+                .aria_label("Operation failure report")
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(42.0))
+                .w(px(PROGRESS_CARD_WIDTH + 32.0))
                 .rounded(RADIUS_LG)
                 .border_1()
                 .border_color(theme.border_strong())

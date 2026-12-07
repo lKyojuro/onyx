@@ -450,6 +450,12 @@ pub struct WorkspacePreset {
     pub preview_visible: bool,
     #[serde(default)]
     pub preview_side: PreviewSide,
+    /// Optional primary pane path (local, UNC/SMB, or `sftp://` / `ftp://`) restored with the preset.
+    #[serde(default)]
+    pub primary_path: Option<PathBuf>,
+    /// Optional secondary pane path restored when `dual_pane` is enabled.
+    #[serde(default)]
+    pub secondary_path: Option<PathBuf>,
 }
 
 /// Clamps a sidebar width to `[MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH]`, falling back to
