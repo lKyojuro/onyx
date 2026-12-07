@@ -347,7 +347,7 @@ impl OnyxExplorer {
         };
         if !entry_is_archive(entry) {
             self.status_message =
-                Some("Select a .zip, .tar.gz, .tgz, .7z or .rar archive first.".to_string());
+                Some("Select a .zip, .tar.gz, .tgz, .7z, .rar or .iso archive first.".to_string());
             cx.notify();
             return;
         }
@@ -372,7 +372,7 @@ impl OnyxExplorer {
         };
         if !entry_is_archive(entry) {
             self.status_message =
-                Some("Select a .zip, .tar.gz, .tgz, .7z or .rar archive first.".to_string());
+                Some("Select a .zip, .tar.gz, .tgz, .7z, .rar or .iso archive first.".to_string());
             cx.notify();
             return;
         }

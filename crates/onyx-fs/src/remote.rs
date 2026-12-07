@@ -770,19 +770,43 @@ fn run_sftp_batch_blocking(
     let status = status?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        let trimmed = stderr.trim();
-        let hint = if trimmed.to_ascii_lowercase().contains("permission denied") {
-            "SFTP authentication failed — configure an SSH key path or load your key in Windows ssh-agent."
-                .to_string()
-        } else if trimmed.is_empty() {
-            format!("SFTP exited with status {status}")
-        } else {
-            format!("SFTP failed: {trimmed}")
-        };
+        let hint = classify_sftp_error(stderr.trim(), status.code());
         return Err(OnyxError::OperationFailed { message: hint });
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn classify_sftp_error(stderr: &str, exit_code: Option<i32>) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+    {
+        "SFTP host key check failed — connect once via Windows Terminal (`ssh host`) to trust the server fingerprint."
+            .to_string()
+    } else if lower.contains("bad permissions") || lower.contains("unprotected private key") {
+        "SSH private key permissions are too open — restrict file permissions to your Windows user only."
+            .to_string()
+    } else if lower.contains("permission denied") || lower.contains("authentication failed") {
+        "SFTP authentication failed — verify your username, private key path, or Windows ssh-agent key."
+            .to_string()
+    } else if lower.contains("connection refused") {
+        "SFTP connection refused — check that the SSH/SFTP service is running and the port is correct."
+            .to_string()
+    } else if lower.contains("timed out") {
+        "SFTP connection timed out — verify host reachability, VPN, or firewall rules.".to_string()
+    } else if lower.contains("could not resolve hostname") || lower.contains("no such host") {
+        "SFTP host could not be resolved — check the hostname or IP address.".to_string()
+    } else if lower.contains("no such file") || lower.contains("cannot stat") {
+        "Remote path not found on SFTP server.".to_string()
+    } else if stderr.is_empty() {
+        match exit_code {
+            Some(code) => format!("SFTP exited with status {code}"),
+            None => "SFTP command failed".to_string(),
+        }
+    } else {
+        format!("SFTP failed: {stderr}")
+    }
 }
 
 async fn sftp_list_dir(
@@ -1449,5 +1473,46 @@ mod tests {
         assert!(recorded.iter().any(|c| c == "DELE /hi.txt"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn classify_sftp_error_maps_common_openssh_failures() {
+        assert!(
+            classify_sftp_error("Host key verification failed.", Some(255))
+                .contains("host key check failed")
+        );
+        assert!(
+            classify_sftp_error(
+                "WARNING: UNPROTECTED PRIVATE KEY FILE! bad permissions",
+                Some(255)
+            )
+            .contains("permissions are too open")
+        );
+        assert!(
+            classify_sftp_error("Permission denied (publickey).", Some(255))
+                .contains("authentication failed")
+        );
+        assert!(
+            classify_sftp_error(
+                "ssh: connect to host example port 22: Connection refused",
+                Some(255)
+            )
+            .contains("connection refused")
+        );
+        assert!(
+            classify_sftp_error(
+                "ssh: connect to host example: Connection timed out",
+                Some(255)
+            )
+            .contains("timed out")
+        );
+        assert!(
+            classify_sftp_error("ssh: Could not resolve hostname bad.host", Some(255))
+                .contains("could not be resolved")
+        );
+        assert!(
+            classify_sftp_error("stat remote: No such file or directory", Some(1))
+                .contains("Remote path not found")
+        );
     }
 }

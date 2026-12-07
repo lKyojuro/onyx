@@ -1,7 +1,7 @@
 //! Safe archive listing, extraction (with strict path-traversal, symlink-escape,
 //! and decompression-bomb guards), and atomic archive creation off the UI thread.
 //!
-//! Supports `.zip`, `.tar.gz`, `.tgz`, `.7z`, and `.rar` (read/extract) archives.
+//! Supports `.zip`, `.tar.gz`, `.tgz`, `.7z`, `.rar`, and `.iso` (read/extract) archives.
 
 use crate::path_guard::{
     generate_auto_rename_path, is_reparse_or_symlink, is_same_normalized_path,
@@ -64,6 +64,8 @@ pub enum ArchiveFormat {
     SevenZ,
     /// RAR4 / RAR5 archive (`.rar`, read & extract via Windows built-in `bsdtar`).
     Rar,
+    /// ISO 9660 / UDF disk image (`.iso`, read & extract via Windows built-in `bsdtar`).
+    Iso,
 }
 
 impl ArchiveFormat {
@@ -79,13 +81,15 @@ impl ArchiveFormat {
             Some(Self::SevenZ)
         } else if file_name.ends_with(".rar") {
             Some(Self::Rar)
+        } else if file_name.ends_with(".iso") {
+            Some(Self::Iso)
         } else {
             None
         }
     }
 }
 
-/// Returns `true` if `path` has a supported archive extension (`.zip`, `.tar.gz`, `.tgz`, `.7z`, or `.rar`).
+/// Returns `true` if `path` has a supported archive extension (`.zip`, `.tar.gz`, `.tgz`, `.7z`, `.rar`, or `.iso`).
 #[must_use]
 pub fn is_supported_archive_path(path: &Path) -> bool {
     ArchiveFormat::from_path(path).is_some()
@@ -962,7 +966,7 @@ fn list_archive_entries_blocking(
         ArchiveFormat::Zip => list_zip_entries_blocking(file, archive_path, limits, cancel),
         ArchiveFormat::TarGz => list_tar_gz_entries_blocking(file, archive_path, limits, cancel),
         ArchiveFormat::SevenZ => list_7z_entries_blocking(file, archive_path, limits, cancel),
-        ArchiveFormat::Rar => {
+        ArchiveFormat::Rar | ArchiveFormat::Iso => {
             drop(file);
             list_rar_entries_blocking(archive_path, limits, cancel)
         }
@@ -1229,7 +1233,7 @@ fn extract_archive_filtered_blocking(
             progress,
             cancel,
         ),
-        ArchiveFormat::Rar => {
+        ArchiveFormat::Rar | ArchiveFormat::Iso => {
             drop(file);
             extract_rar_archive_blocking(
                 op_id,
@@ -3124,16 +3128,16 @@ fn create_archive_blocking(
     }
 
     let format = ArchiveFormat::from_path(dest_zip).unwrap_or(ArchiveFormat::Zip);
-    if format == ArchiveFormat::Rar {
+    if matches!(format, ArchiveFormat::Rar | ArchiveFormat::Iso) {
         return Err(OnyxError::OperationFailed {
-            message: "Creating .rar archives is not supported (read & extract only); use .zip or .7z instead."
+            message: "Creating .rar / .iso archives is not supported (read & extract only); use .zip or .7z instead."
                 .to_string(),
         });
     }
     let temp_ext = match format {
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::TarGz => "tar.gz",
-        ArchiveFormat::SevenZ | ArchiveFormat::Rar => "7z",
+        ArchiveFormat::SevenZ | ArchiveFormat::Rar | ArchiveFormat::Iso => "7z",
     };
     let temp_zip = parent_dir.join(format!(
         ".onyx_archive_tmp_{}_{}.{temp_ext}",
@@ -3192,7 +3196,7 @@ fn create_archive_blocking(
             progress,
             cancel,
         ),
-        ArchiveFormat::SevenZ | ArchiveFormat::Rar => write_7z_to_temp(
+        ArchiveFormat::SevenZ | ArchiveFormat::Rar | ArchiveFormat::Iso => write_7z_to_temp(
             op_id,
             &items,
             &temp_zip,
@@ -5923,5 +5927,561 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read_to_string(&temp_file).unwrap(), "deep rar");
+    }
+}
+
+fn normalize_zip_inner_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn zip_entry_matches_target(entry_name: &str, target: &str) -> bool {
+    let norm = normalize_zip_inner_path(entry_name);
+    norm == target || norm.starts_with(&format!("{target}/"))
+}
+
+fn zip_sibling_temp_path(archive_path: &Path) -> OnyxResult<PathBuf> {
+    let op_id = NEXT_ARCHIVE_OP_ID.fetch_add(1, Ordering::Relaxed);
+    let parent = archive_path
+        .parent()
+        .ok_or_else(|| OnyxError::InvalidPath {
+            message: format!(
+                "Archive path '{}' has no parent directory",
+                archive_path.display()
+            ),
+        })?;
+    let name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    Ok(parent.join(format!(
+        ".{name}.onyx.edit.{}.{op_id}.tmp",
+        std::process::id()
+    )))
+}
+
+fn ensure_zip_archive(archive_path: &Path) -> OnyxResult<()> {
+    if ArchiveFormat::from_path(archive_path) != Some(ArchiveFormat::Zip) {
+        return Err(OnyxError::OperationFailed {
+            message: "In-place editing is currently supported for .zip archives only.".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Removes one or more members (files or folders) from an existing `.zip` archive atomically.
+///
+/// If cancelled or if any I/O error occurs, the original `.zip` remains completely untouched.
+pub async fn remove_from_zip(
+    archive_path: PathBuf,
+    inner_paths: Vec<String>,
+    cancel: CancellationToken,
+) -> OnyxResult<OperationReport> {
+    tokio::task::spawn_blocking(move || {
+        remove_from_zip_blocking(&archive_path, &inner_paths, &cancel)
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("ZIP remove task join failed: {err}"),
+    })?
+}
+
+fn remove_from_zip_blocking(
+    archive_path: &Path,
+    inner_paths: &[String],
+    cancel: &CancellationToken,
+) -> OnyxResult<OperationReport> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    ensure_zip_archive(archive_path)?;
+    let targets: Vec<String> = inner_paths
+        .iter()
+        .map(|p| normalize_zip_inner_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Err(OnyxError::InvalidPath {
+            message: "No archive entries specified to remove".to_string(),
+        });
+    }
+
+    let temp_path = zip_sibling_temp_path(archive_path)?;
+    let write_res: OnyxResult<usize> = (|| {
+        let src_file = File::open(archive_path)?;
+        let mut reader = open_zip_from_file(src_file, archive_path)?;
+        let dst_file = File::create(&temp_path)?;
+        let mut writer = ZipWriter::new(dst_file);
+        let mut removed = 0usize;
+
+        for idx in 0..reader.len() {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+            let entry = reader
+                .by_index(idx)
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Failed to read ZIP entry #{idx}: {err}"),
+                })?;
+            let is_removed = targets
+                .iter()
+                .any(|t| zip_entry_matches_target(entry.name(), t));
+            if is_removed {
+                removed += 1;
+            } else {
+                writer
+                    .raw_copy_file(entry)
+                    .map_err(|err| OnyxError::OperationFailed {
+                        message: format!("Failed to copy ZIP entry: {err}"),
+                    })?;
+            }
+        }
+        if removed == 0 {
+            return Err(OnyxError::OperationFailed {
+                message: "None of the selected entries exist in the ZIP archive".to_string(),
+            });
+        }
+        writer.finish().map_err(|err| OnyxError::OperationFailed {
+            message: format!("Failed to finalize edited ZIP archive: {err}"),
+        })?;
+        drop(reader);
+        Ok(removed)
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    replace_file_atomically(&temp_path, archive_path)?;
+    Ok(OperationReport {
+        succeeded: vec![archive_path.to_path_buf()],
+        ..OperationReport::default()
+    })
+}
+
+/// Renames a single file or folder inside an existing `.zip` archive atomically.
+pub async fn rename_in_zip(
+    archive_path: PathBuf,
+    old_inner_path: String,
+    new_name: String,
+    cancel: CancellationToken,
+) -> OnyxResult<OperationReport> {
+    tokio::task::spawn_blocking(move || {
+        rename_in_zip_blocking(&archive_path, &old_inner_path, &new_name, &cancel)
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("ZIP rename task join failed: {err}"),
+    })?
+}
+
+fn rename_in_zip_blocking(
+    archive_path: &Path,
+    old_inner_path: &str,
+    new_name: &str,
+    cancel: &CancellationToken,
+) -> OnyxResult<OperationReport> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    ensure_zip_archive(archive_path)?;
+    let trimmed_new = new_name.trim();
+    validate_item_name(trimmed_new)?;
+    let old_norm = normalize_zip_inner_path(old_inner_path);
+    if old_norm.is_empty() {
+        return Err(OnyxError::InvalidPath {
+            message: "Source archive entry path cannot be empty".to_string(),
+        });
+    }
+    let new_norm = match old_norm.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{trimmed_new}"),
+        None => trimmed_new.to_string(),
+    };
+    if new_norm == old_norm {
+        return Ok(OperationReport {
+            skipped: vec![archive_path.to_path_buf()],
+            ..OperationReport::default()
+        });
+    }
+
+    let temp_path = zip_sibling_temp_path(archive_path)?;
+    let write_res: OnyxResult<()> = (|| {
+        let src_file = File::open(archive_path)?;
+        let mut reader = open_zip_from_file(src_file, archive_path)?;
+
+        // Check for target collision before writing.
+        for idx in 0..reader.len() {
+            let entry = reader
+                .by_index(idx)
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Failed to inspect ZIP entry #{idx}: {err}"),
+                })?;
+            let cur = normalize_zip_inner_path(entry.name());
+            if cur == new_norm || cur.starts_with(&format!("{new_norm}/")) {
+                return Err(OnyxError::OperationFailed {
+                    message: format!("An entry named '{new_norm}' already exists in this archive"),
+                });
+            }
+        }
+
+        let dst_file = File::create(&temp_path)?;
+        let mut writer = ZipWriter::new(dst_file);
+        let mut matched = false;
+        let old_prefix = format!("{old_norm}/");
+
+        for idx in 0..reader.len() {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+            let entry = reader
+                .by_index(idx)
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Failed to read ZIP entry #{idx}: {err}"),
+                })?;
+            let raw_name = entry.name().to_string();
+            let norm = normalize_zip_inner_path(&raw_name);
+            let is_dir_trailing = raw_name.ends_with('/');
+            if norm == old_norm {
+                matched = true;
+                let target = if is_dir_trailing {
+                    format!("{new_norm}/")
+                } else {
+                    new_norm.clone()
+                };
+                writer.raw_copy_file_rename(entry, &target).map_err(|err| {
+                    OnyxError::OperationFailed {
+                        message: format!("Failed to rename ZIP entry: {err}"),
+                    }
+                })?;
+            } else if let Some(rest) = norm.strip_prefix(&old_prefix) {
+                matched = true;
+                let target = if is_dir_trailing {
+                    format!("{new_norm}/{rest}/")
+                } else {
+                    format!("{new_norm}/{rest}")
+                };
+                writer.raw_copy_file_rename(entry, &target).map_err(|err| {
+                    OnyxError::OperationFailed {
+                        message: format!("Failed to rename nested ZIP entry: {err}"),
+                    }
+                })?;
+            } else {
+                writer
+                    .raw_copy_file(entry)
+                    .map_err(|err| OnyxError::OperationFailed {
+                        message: format!("Failed to copy ZIP entry: {err}"),
+                    })?;
+            }
+        }
+        if !matched {
+            return Err(OnyxError::OperationFailed {
+                message: format!("Archive entry '{old_norm}' was not found"),
+            });
+        }
+        writer.finish().map_err(|err| OnyxError::OperationFailed {
+            message: format!("Failed to finalize renamed ZIP archive: {err}"),
+        })?;
+        drop(reader);
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    replace_file_atomically(&temp_path, archive_path)?;
+    Ok(OperationReport {
+        succeeded: vec![archive_path.to_path_buf()],
+        ..OperationReport::default()
+    })
+}
+
+/// Adds local files/folders into an existing `.zip` archive under `target_inner_dir` atomically.
+pub async fn add_to_zip(
+    archive_path: PathBuf,
+    target_inner_dir: String,
+    sources: Vec<PathBuf>,
+    cancel: CancellationToken,
+) -> OnyxResult<OperationReport> {
+    tokio::task::spawn_blocking(move || {
+        add_to_zip_blocking(&archive_path, &target_inner_dir, &sources, &cancel)
+    })
+    .await
+    .map_err(|err| OnyxError::OperationFailed {
+        message: format!("ZIP add task join failed: {err}"),
+    })?
+}
+
+fn add_to_zip_blocking(
+    archive_path: &Path,
+    target_inner_dir: &str,
+    sources: &[PathBuf],
+    cancel: &CancellationToken,
+) -> OnyxResult<OperationReport> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+    ensure_zip_archive(archive_path)?;
+    if sources.is_empty() {
+        return Err(OnyxError::InvalidPath {
+            message: "No source files specified to add to archive".to_string(),
+        });
+    }
+    for src in sources {
+        if is_same_or_descendant(archive_path, src) {
+            return Err(OnyxError::RecursiveOperation {
+                source_path: src.clone(),
+                target_path: archive_path.to_path_buf(),
+            });
+        }
+    }
+
+    let temp_path = zip_sibling_temp_path(archive_path)?;
+    let prefix = normalize_zip_inner_path(target_inner_dir);
+    let mut visited_dirs = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut items = Vec::new();
+    for src in sources {
+        if cancel.is_cancelled() {
+            return Err(OnyxError::Cancelled);
+        }
+        let item_name = src
+            .file_name()
+            .ok_or_else(|| OnyxError::InvalidPath {
+                message: format!("Source path '{}' has no file name", src.display()),
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let rel = if prefix.is_empty() {
+            item_name
+        } else {
+            format!("{prefix}/{item_name}")
+        };
+        collect_archive_items(
+            src,
+            &rel,
+            archive_path,
+            &temp_path,
+            &mut visited_dirs,
+            &mut seen_names,
+            &mut items,
+            cancel,
+        )?;
+    }
+
+    let incoming_norm: HashSet<String> = items
+        .iter()
+        .map(|it| normalize_zip_inner_path(&it.archive_name))
+        .collect();
+    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+
+    let write_res: OnyxResult<()> = (|| {
+        let src_file = File::open(archive_path)?;
+        let mut reader = open_zip_from_file(src_file, archive_path)?;
+        let dst_file = File::create(&temp_path)?;
+        let mut writer = ZipWriter::new(dst_file);
+
+        for idx in 0..reader.len() {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+            let entry = reader
+                .by_index(idx)
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Failed to read ZIP entry #{idx}: {err}"),
+                })?;
+            let norm = normalize_zip_inner_path(entry.name());
+            if incoming_norm.contains(&norm) {
+                continue;
+            }
+            writer
+                .raw_copy_file(entry)
+                .map_err(|err| OnyxError::OperationFailed {
+                    message: format!("Failed to copy existing ZIP entry: {err}"),
+                })?;
+        }
+        drop(reader);
+
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(total_bytes > u64::from(u32::MAX));
+        let mut buf = vec![0u8; ARCHIVE_CHUNK_BYTES];
+        for item in &items {
+            if cancel.is_cancelled() {
+                return Err(OnyxError::Cancelled);
+            }
+            if item.is_dir {
+                writer
+                    .add_directory(&item.archive_name, options)
+                    .map_err(|err| OnyxError::OperationFailed {
+                        message: format!("Failed to add directory '{}': {err}", item.archive_name),
+                    })?;
+            } else {
+                writer
+                    .start_file(&item.archive_name, options)
+                    .map_err(|err| OnyxError::OperationFailed {
+                        message: format!("Failed to add file '{}': {err}", item.archive_name),
+                    })?;
+                let mut f = File::open(&item.disk_path)?;
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(OnyxError::Cancelled);
+                    }
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                }
+            }
+        }
+        writer.finish().map_err(|err| OnyxError::OperationFailed {
+            message: format!("Failed to finalize updated ZIP archive: {err}"),
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    replace_file_atomically(&temp_path, archive_path)?;
+    Ok(OperationReport {
+        succeeded: vec![archive_path.to_path_buf()],
+        ..OperationReport::default()
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod zip_edit_and_iso_tests {
+    use super::*;
+
+    #[test]
+    fn iso_format_detection_is_case_insensitive() {
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("ubuntu.iso")),
+            Some(ArchiveFormat::Iso)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("DISC.ISO")),
+            Some(ArchiveFormat::Iso)
+        );
+        assert!(is_supported_archive_path(Path::new("installer.iso")));
+    }
+
+    #[tokio::test]
+    async fn zip_in_place_add_rename_remove_roundtrip_and_cancel_preserves_original() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let src_dir = temp.path().join("seed");
+        fs::create_dir(&src_dir).unwrap();
+        let alpha = src_dir.join("alpha.txt");
+        let beta = src_dir.join("beta.txt");
+        fs::write(&alpha, b"alpha body").unwrap();
+        fs::write(&beta, b"beta body").unwrap();
+
+        let zip_path = temp.path().join("bundle.zip");
+        create_archive(
+            vec![alpha, beta],
+            zip_path.clone(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // Add gamma.txt inside docs/
+        let gamma = temp.path().join("gamma.txt");
+        fs::write(&gamma, b"gamma body").unwrap();
+        add_to_zip(
+            zip_path.clone(),
+            "docs".to_string(),
+            vec![gamma],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let entries = list_archive_entries(zip_path.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("docs/gamma.txt"))
+        );
+
+        // Rename alpha.txt -> renamed.txt
+        rename_in_zip(
+            zip_path.clone(),
+            "alpha.txt".to_string(),
+            "renamed.txt".to_string(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let entries = list_archive_entries(zip_path.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("alpha.txt"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("renamed.txt"))
+        );
+
+        // Remove beta.txt
+        remove_from_zip(
+            zip_path.clone(),
+            vec!["beta.txt".to_string()],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let entries = list_archive_entries(zip_path.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("beta.txt"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("renamed.txt"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.relative_path == Path::new("docs/gamma.txt"))
+        );
+
+        // Cancelled remove leaves original ZIP byte-for-byte intact and no temp files behind.
+        let before_bytes = fs::read(&zip_path).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = remove_from_zip(zip_path.clone(), vec!["renamed.txt".to_string()], cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OnyxError::Cancelled));
+        assert_eq!(fs::read(&zip_path).unwrap(), before_bytes);
+
+        let leftover_temps = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
     }
 }
