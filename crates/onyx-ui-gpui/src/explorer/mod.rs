@@ -107,18 +107,18 @@ use onyx_preview::{
 use onyx_search::{IndexBackendMode, SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
     ConnectShareRequest, DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind,
-    FolderApp, IpcCommand, NetworkConnection, RecycleBinItem, RemoteShareInfo, RgbaIcon,
-    SingleInstanceServer, TerminalProfile, TrayCommand, TrayIcon, VolumeHotplugWatcher,
-    connect_network_share, disconnect_network_share, discover_installed_folder_apps,
-    empty_recycle_bin, enumerate_drives, enumerate_known_folders, enumerate_network_connections,
-    enumerate_recycle_bin, enumerate_server_shares, extract_drive_icon_rgba,
-    extract_file_icon_rgba, extract_media_metadata, extract_path_icon_rgba,
-    extract_shell_thumbnail_rgba, get_clipboard_files, hide_window, launch_folder_in_app,
-    launch_terminal_with_profile, open_file, open_with_dialog, recycle_bin_icon_rgba,
-    restore_recycle_bin_items, restore_window, set_clipboard_files, set_desktop_wallpaper,
-    set_lock_screen_wallpaper, show_context_menu, show_properties_dialog, start_external_file_drag,
-    start_single_instance_server, start_tray_icon, start_volume_hotplug_watcher,
-    trim_process_working_set,
+    FolderApp, InlineMediaPlayer, IpcCommand, MediaPlaybackUpdate, NetworkConnection,
+    RecycleBinItem, RemoteShareInfo, RgbaIcon, SingleInstanceServer, TerminalProfile, TrayCommand,
+    TrayIcon, VolumeHotplugWatcher, connect_network_share, disconnect_network_share,
+    discover_installed_folder_apps, empty_recycle_bin, enumerate_drives, enumerate_known_folders,
+    enumerate_network_connections, enumerate_recycle_bin, enumerate_server_shares,
+    extract_drive_icon_rgba, extract_file_icon_rgba, extract_media_metadata,
+    extract_path_icon_rgba, extract_shell_thumbnail_rgba, format_media_time, get_clipboard_files,
+    hide_window, launch_folder_in_app, launch_terminal_with_profile, open_file, open_with_dialog,
+    recycle_bin_icon_rgba, restore_recycle_bin_items, restore_window, set_clipboard_files,
+    set_desktop_wallpaper, set_lock_screen_wallpaper, show_context_menu, show_properties_dialog,
+    start_external_file_drag, start_single_instance_server, start_tray_icon,
+    start_volume_hotplug_watcher, trim_process_working_set,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -449,6 +449,8 @@ pub struct OnyxExplorer {
     pub(crate) preview: PreviewState,
     pub(crate) preview_generation: GenerationId,
     pub(crate) preview_cancel: CancellationToken,
+    pub(crate) media_player: Option<InlineMediaPlayer>,
+    pub(crate) media_generation: GenerationId,
     pub(crate) view_mode: ViewMode,
     pub(crate) grid_size: GridSize,
     pub(crate) markdown_raw: bool,
@@ -645,6 +647,7 @@ pub struct OnyxExplorer {
 
 impl Drop for OnyxExplorer {
     fn drop(&mut self) {
+        self.media_player = None;
         self.shutdown_token.cancel();
     }
 }
@@ -843,6 +846,8 @@ impl OnyxExplorer {
             preview: PreviewState::default(),
             preview_generation: GenerationId::new(0),
             preview_cancel: CancellationToken::new(),
+            media_player: None,
+            media_generation: GenerationId::new(0),
             view_mode: initial_view_mode,
             grid_size: initial_grid_size,
             markdown_raw: false,

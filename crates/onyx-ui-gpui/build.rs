@@ -21,6 +21,9 @@ fn main() -> std::io::Result<()> {
             "propsys.dll",
             "mpr.dll",
             "netapi32.dll",
+            "mfplat.dll",
+            "mf.dll",
+            "windowscodecs.dll",
         ] {
             println!("cargo:rustc-link-arg-bin=onyx=/DELAYLOAD:{dll}");
         }

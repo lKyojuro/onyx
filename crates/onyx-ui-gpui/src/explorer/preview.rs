@@ -66,10 +66,153 @@ impl OnyxExplorer {
         let Some(path) = self.preview.path.clone() else {
             return;
         };
+        if self.preview.media_playing
+            && let Some(player) = &self.media_player
+        {
+            player.pause();
+            self.preview.media_playing = false;
+        }
         if let Err(err) = open_file(&path) {
             self.status_message = Some(format!("Could not open media: {err}"));
-            cx.notify();
         }
+        cx.notify();
+    }
+
+    pub(super) fn stop_media_playback(&mut self) {
+        self.media_player = None;
+        self.media_generation = self.media_generation.next();
+        self.preview.reset_playback();
+    }
+
+    /// Starts, pauses, or resumes inline Media Foundation playback for the active Audio/Video preview.
+    pub fn toggle_inline_media_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.media_player {
+            if self.preview.media_playing {
+                player.pause();
+                self.preview.media_playing = false;
+            } else {
+                player.play();
+                self.preview.media_playing = true;
+            }
+            cx.notify();
+            return;
+        }
+
+        if !matches!(self.preview.kind, PreviewKind::Video | PreviewKind::Audio) {
+            return;
+        }
+        let Some(path) = self.preview.path.clone() else {
+            return;
+        };
+        let is_video = self.preview.kind == PreviewKind::Video;
+        let max_dim = if self.quick_look_open { 960 } else { 640 };
+
+        self.media_generation = self.media_generation.next();
+        let generation = self.media_generation;
+        let (tx, mut rx) = mpsc::unbounded_channel::<MediaPlaybackUpdate>();
+
+        match InlineMediaPlayer::start(path, is_video, max_dim, move |update| {
+            let _ = tx.send(update);
+        }) {
+            Ok(player) => {
+                self.media_player = Some(player);
+                self.preview.media_active = true;
+                self.preview.media_playing = true;
+                self.preview.media_error = None;
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    while let Some(update) = rx.recv().await {
+                        let keep_going = this
+                            .update(cx, |explorer, cx| {
+                                if explorer.media_generation != generation {
+                                    return false;
+                                }
+                                match update {
+                                    MediaPlaybackUpdate::Frame(frame) => {
+                                        if let Some(img) = crate::icons::bgra_pixels_to_render_image(
+                                            frame.width,
+                                            frame.height,
+                                            frame.bgra,
+                                        ) {
+                                            explorer.preview.video_frame = Some(img);
+                                            cx.notify();
+                                        }
+                                    }
+                                    MediaPlaybackUpdate::Status(status) => {
+                                        explorer.preview.media_playing = status.playing;
+                                        explorer.preview.media_position_secs = status.position_secs;
+                                        if status.duration_secs > 0.0 {
+                                            explorer.preview.media_duration_secs =
+                                                status.duration_secs;
+                                            if explorer.preview.media_duration.is_none() {
+                                                explorer.preview.media_duration = Some(
+                                                    format_media_time(status.duration_secs),
+                                                );
+                                            }
+                                        }
+                                        explorer.preview.media_muted = status.muted;
+                                        if let Some(err) = status.error {
+                                            explorer.preview.media_error = Some(err);
+                                            explorer.preview.media_playing = false;
+                                        }
+                                        cx.notify();
+                                    }
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.preview.media_error = Some(err.to_string());
+                self.preview.media_playing = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn seek_inline_media_delta(&mut self, delta_secs: f64, cx: &mut Context<Self>) {
+        let Some(player) = &self.media_player else {
+            return;
+        };
+        let duration = self.preview.media_duration_secs;
+        let target = if duration > 0.0 {
+            (self.preview.media_position_secs + delta_secs).clamp(0.0, duration)
+        } else {
+            (self.preview.media_position_secs + delta_secs).max(0.0)
+        };
+        self.preview.media_position_secs = target;
+        player.seek(target);
+        cx.notify();
+    }
+
+    pub fn seek_inline_media_fraction(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        let Some(player) = &self.media_player else {
+            return;
+        };
+        let duration = self.preview.media_duration_secs;
+        if duration <= 0.0 {
+            return;
+        }
+        let target = fraction.clamp(0.0, 1.0) * duration;
+        self.preview.media_position_secs = target;
+        player.seek(target);
+        cx.notify();
+    }
+
+    pub fn toggle_inline_media_mute(&mut self, cx: &mut Context<Self>) {
+        let next_muted = !self.preview.media_muted;
+        self.preview.media_muted = next_muted;
+        if let Some(player) = &self.media_player {
+            player.set_muted(next_muted);
+        }
+        cx.notify();
     }
 
     pub(super) fn update_preview(&mut self, cx: &mut Context<Self>) {
@@ -86,12 +229,16 @@ impl OnyxExplorer {
         if next_path == self.preview.path.as_ref()
             && (next_path.is_none() || self.preview.kind != PreviewKind::None)
         {
-            if next_path.is_none() && self.quick_look_open {
-                self.quick_look_open = false;
+            if next_path.is_none() {
+                self.stop_media_playback();
+                if self.quick_look_open {
+                    self.quick_look_open = false;
+                }
             }
             return;
         }
 
+        self.stop_media_playback();
         self.preview_cancel.cancel();
         let cancel = CancellationToken::new();
         self.preview_cancel = cancel.clone();

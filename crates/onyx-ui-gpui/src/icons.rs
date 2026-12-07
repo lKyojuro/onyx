@@ -46,6 +46,9 @@ pub enum OnyxGlyph {
     Music,
     Video,
     Play,
+    Pause,
+    Volume,
+    VolumeMuted,
     WindowMinimize,
     WindowMaximize,
     WindowRestore,
@@ -126,6 +129,9 @@ impl OnyxGlyph {
             Self::Archive => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4.5" rx="1.2"/><path d="M4.5 8.5V19a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5V8.5"/><path d="M10 12h4"/></svg>"#,
             Self::GitBranch => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-3 5-12 5"/></svg>"#,
             Self::Play => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 5.5v13l10.5-6.5z"/></svg>"#,
+            Self::Pause => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></svg>"#,
+            Self::Volume => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9.5 9.5 0 0 1 0 14"/></svg>"#,
+            Self::VolumeMuted => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>"#,
         }
     }
 }
@@ -138,6 +144,27 @@ pub fn render_glyph(glyph: OnyxGlyph, size: Pixels, color: Hsla) -> impl IntoEle
         .w(size)
         .h(size)
         .text_color(color)
+}
+
+/// Wraps BGRA8 pixel bytes directly into a GPUI `RenderImage` without extra channel swizzling.
+#[must_use]
+pub fn bgra_pixels_to_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    let img_buf = RgbaImage::from_raw(width, height, bgra)?;
+    let frame = Frame::new(img_buf);
+    Some(Arc::new(RenderImage::new([frame])))
 }
 
 /// Converts straight RGBA8 pixel bytes into a GPUI `RenderImage` (BGRA pixel order).

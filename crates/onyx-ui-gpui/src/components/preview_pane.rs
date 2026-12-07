@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use onyx_core::{FileEntry, format_bytes, format_timestamp, normalize_display_path};
 use onyx_preview::PreviewContent;
+use onyx_windows::format_media_time;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -154,6 +155,13 @@ pub struct PreviewState {
     pub image: Option<Arc<RenderImage>>,
     pub media_duration: Option<String>,
     pub media_title: Option<String>,
+    pub media_active: bool,
+    pub media_playing: bool,
+    pub media_position_secs: f64,
+    pub media_duration_secs: f64,
+    pub media_muted: bool,
+    pub media_error: Option<String>,
+    pub video_frame: Option<Arc<RenderImage>>,
     pub metadata: Vec<(String, String)>,
 }
 
@@ -170,6 +178,17 @@ impl std::fmt::Debug for PreviewState {
 }
 
 impl PreviewState {
+    /// Clears active inline media playback fields without disturbing metadata.
+    pub fn reset_playback(&mut self) {
+        self.media_active = false;
+        self.media_playing = false;
+        self.media_position_secs = 0.0;
+        self.media_duration_secs = 0.0;
+        self.media_muted = false;
+        self.media_error = None;
+        self.video_frame = None;
+    }
+
     /// Resets the preview state for a newly selected entry (or clears it when `None`).
     pub fn reset_for_entry(&mut self, entry: Option<&FileEntry>) {
         self.language.clear();
@@ -180,6 +199,7 @@ impl PreviewState {
         self.image = None;
         self.media_duration = None;
         self.media_title = None;
+        self.reset_playback();
         self.metadata.clear();
 
         let Some(entry) = entry else {
@@ -1110,8 +1130,14 @@ fn render_preview_surface(
             } else {
                 "preview-video-play-btn"
             };
-            let poster_height = if is_quick_look { px(280.0) } else { px(196.0) };
+            let surface_id = if is_quick_look {
+                "ql-video-surface"
+            } else {
+                "preview-video-surface"
+            };
+            let poster_height = if is_quick_look { px(290.0) } else { px(196.0) };
             let mut poster_box = div()
+                .id(surface_id)
                 .relative()
                 .flex()
                 .items_center()
@@ -1122,11 +1148,18 @@ fn render_preview_surface(
                 .border_1()
                 .border_color(theme.border_subtle())
                 .bg(theme.preview_hero_fill())
-                .overflow_hidden();
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|explorer, _, _, cx| {
+                    explorer.toggle_inline_media_playback(cx);
+                }));
 
-            if let Some(poster) = &preview.image {
+            if let Some(frame) = preview.video_frame.as_ref().or(preview.image.as_ref()) {
                 poster_box = poster_box.child(
-                    img(ImageSource::Render(poster.clone()))
+                    img(ImageSource::Render(frame.clone()))
                         .w_full()
                         .h_full()
                         .object_fit(ObjectFit::Contain),
@@ -1139,42 +1172,44 @@ fn render_preview_surface(
                 ));
             }
 
-            let play_btn = with_tooltip(
-                div()
-                    .id(play_id)
-                    .role(Role::Button)
-                    .aria_label("Play video in default player")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(50.0))
-                    .h(px(50.0))
-                    .rounded(px(25.0))
-                    .bg(rgba(0x000000aa))
-                    .border_1()
-                    .border_color(rgba(0xffffff55))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(theme.accent_color())
-                            .border_color(theme.accent_bright())
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|explorer, _, _, cx| {
-                        explorer.open_preview_in_default_app(cx);
-                    }))
-                    .child(div().pl(px(2.0)).child(render_glyph(
-                        OnyxGlyph::Play,
-                        px(20.0),
-                        rgb(0xffffff).into(),
-                    ))),
-                "Play in default video player",
-                None,
-                theme,
-            );
+            if !preview.media_playing {
+                let play_btn = with_tooltip(
+                    div()
+                        .id(play_id)
+                        .role(Role::Button)
+                        .aria_label("Play video inline")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(50.0))
+                        .h(px(50.0))
+                        .rounded(px(25.0))
+                        .bg(rgba(0x000000aa))
+                        .border_1()
+                        .border_color(rgba(0xffffff55))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme.accent_color())
+                                .border_color(theme.accent_bright())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|explorer, _, _, cx| {
+                            explorer.toggle_inline_media_playback(cx);
+                        }))
+                        .child(div().pl(px(2.0)).child(render_glyph(
+                            OnyxGlyph::Play,
+                            px(20.0),
+                            rgb(0xffffff).into(),
+                        ))),
+                    "Play video inline",
+                    None,
+                    theme,
+                );
 
-            poster_box = poster_box.child(div().absolute().child(play_btn));
+                poster_box = poster_box.child(div().absolute().child(play_btn));
+            }
 
             if let Some(dur) = &preview.media_duration {
                 poster_box = poster_box.child(
@@ -1210,6 +1245,12 @@ fn render_preview_surface(
                 .p(px(14.0))
                 .gap(px(10.0))
                 .child(poster_box)
+                .child(render_media_transport_bar(
+                    preview,
+                    if is_quick_look { "ql-vid" } else { "pv-vid" },
+                    theme,
+                    cx,
+                ))
                 .child(
                     div()
                         .max_w_full()
@@ -1273,54 +1314,6 @@ fn render_preview_surface(
                 .unwrap_or(&preview.title)
                 .to_string();
 
-            let play_id = if is_quick_look {
-                "ql-audio-play-btn"
-            } else {
-                "preview-audio-play-btn"
-            };
-            let mut actions_row =
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(with_tooltip(
-                        fluent_button(
-                            FluentButtonProps {
-                                id: play_id.into(),
-                                glyph: Some(OnyxGlyph::Play),
-                                label: Some("Play"),
-                                active: true,
-                                enabled: true,
-                                compact: true,
-                                min_width: px(76.0),
-                            },
-                            theme,
-                            cx.listener(|explorer, _, _, cx| {
-                                explorer.open_preview_in_default_app(cx);
-                            }),
-                        )
-                        .aria_label("Play audio in default player"),
-                        "Open in default audio player",
-                        None,
-                        theme,
-                    ));
-
-            if let Some(dur) = &preview.media_duration {
-                actions_row = actions_row.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(RADIUS_SM)
-                        .bg(theme.bg_badge())
-                        .border_1()
-                        .border_color(theme.border_subtle())
-                        .text_size(FONT_XS)
-                        .text_color(theme.text_secondary())
-                        .child(dur.clone()),
-                );
-            }
-
             let mut container = div()
                 .flex()
                 .flex_col()
@@ -1354,7 +1347,14 @@ fn render_preview_surface(
                 );
             }
 
-            container.child(actions_row).into_any_element()
+            container
+                .child(render_media_transport_bar(
+                    preview,
+                    if is_quick_look { "ql-aud" } else { "pv-aud" },
+                    theme,
+                    cx,
+                ))
+                .into_any_element()
         }
 
         PreviewKind::Directory | PreviewKind::Binary => {
@@ -1515,6 +1515,201 @@ fn render_preview_surface(
     root
 }
 
+fn render_media_transport_bar(
+    preview: &PreviewState,
+    id_prefix: &'static str,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> AnyElement {
+    let fraction = if preview.media_duration_secs > 0.0 {
+        (preview.media_position_secs / preview.media_duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let pos_text = format_media_time(preview.media_position_secs);
+    let dur_text = if preview.media_duration_secs > 0.0 {
+        format_media_time(preview.media_duration_secs)
+    } else {
+        preview
+            .media_duration
+            .clone()
+            .unwrap_or_else(|| "0:00".to_string())
+    };
+
+    let mut segments = div().absolute().inset_0().flex().flex_row().items_stretch();
+    for seg in 0..10 {
+        let target_frac = (f64::from(seg) + 0.5) / 10.0;
+        segments = segments.child(
+            div()
+                .id(format!("{id_prefix}-seek-{seg}"))
+                .flex_1()
+                .h_full()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |explorer, _, _, cx| {
+                    explorer.seek_inline_media_fraction(target_frac, cx);
+                })),
+        );
+    }
+
+    let track = div()
+        .relative()
+        .w_full()
+        .h(px(6.0))
+        .rounded(px(3.0))
+        .bg(theme.bg_input())
+        .border_1()
+        .border_color(theme.border_subtle())
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded(px(3.0))
+                .bg(theme.accent_effective()),
+        )
+        .child(segments);
+
+    let controls_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(fluent_button(
+                    FluentButtonProps {
+                        id: format!("{id_prefix}-play").into(),
+                        glyph: Some(if preview.media_playing {
+                            OnyxGlyph::Pause
+                        } else {
+                            OnyxGlyph::Play
+                        }),
+                        label: Some(if preview.media_playing {
+                            "Pause"
+                        } else {
+                            "Play"
+                        }),
+                        active: preview.media_playing,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(66.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| explorer.toggle_inline_media_playback(cx)),
+                ))
+                .when(preview.media_active, |row| {
+                    row.child(fluent_button(
+                        FluentButtonProps {
+                            id: format!("{id_prefix}-back10").into(),
+                            glyph: None,
+                            label: Some("-10s"),
+                            active: false,
+                            enabled: true,
+                            compact: true,
+                            min_width: px(38.0),
+                        },
+                        theme,
+                        cx.listener(|explorer, _, _, cx| {
+                            explorer.seek_inline_media_delta(-10.0, cx);
+                        }),
+                    ))
+                    .child(fluent_button(
+                        FluentButtonProps {
+                            id: format!("{id_prefix}-fwd10").into(),
+                            glyph: None,
+                            label: Some("+10s"),
+                            active: false,
+                            enabled: true,
+                            compact: true,
+                            min_width: px(38.0),
+                        },
+                        theme,
+                        cx.listener(|explorer, _, _, cx| {
+                            explorer.seek_inline_media_delta(10.0, cx);
+                        }),
+                    ))
+                    .child(fluent_button(
+                        FluentButtonProps {
+                            id: format!("{id_prefix}-mute").into(),
+                            glyph: Some(if preview.media_muted {
+                                OnyxGlyph::VolumeMuted
+                            } else {
+                                OnyxGlyph::Volume
+                            }),
+                            label: None,
+                            active: preview.media_muted,
+                            enabled: true,
+                            compact: true,
+                            min_width: px(28.0),
+                        },
+                        theme,
+                        cx.listener(|explorer, _, _, cx| explorer.toggle_inline_media_mute(cx)),
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_secondary())
+                        .child(format!("{pos_text} / {dur_text}")),
+                )
+                .child(fluent_button(
+                    FluentButtonProps {
+                        id: format!("{id_prefix}-open-ext").into(),
+                        glyph: None,
+                        label: Some("Open"),
+                        active: false,
+                        enabled: true,
+                        compact: true,
+                        min_width: px(46.0),
+                    },
+                    theme,
+                    cx.listener(|explorer, _, _, cx| explorer.open_preview_in_default_app(cx)),
+                )),
+        );
+
+    let mut box_el = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .p(px(8.0))
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_surface())
+        .gap(px(8.0))
+        .child(track)
+        .child(controls_row);
+
+    if let Some(err) = &preview.media_error {
+        box_el = box_el.child(
+            div()
+                .w_full()
+                .text_size(FONT_XS)
+                .text_color(theme.warning_text())
+                .child(err.clone()),
+        );
+    }
+
+    box_el.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +1823,20 @@ mod tests {
         assert_eq!(state.kind, PreviewKind::None);
         assert!(state.path.is_none());
         assert!(state.media_duration.is_none());
+
+        state.media_active = true;
+        state.media_playing = true;
+        state.media_position_secs = 42.5;
+        state.media_duration_secs = 120.0;
+        state.media_muted = true;
+        state.media_error = Some("codec error".to_string());
+        state.reset_playback();
+        assert!(!state.media_active);
+        assert!(!state.media_playing);
+        assert_eq!(state.media_position_secs, 0.0);
+        assert_eq!(state.media_duration_secs, 0.0);
+        assert!(!state.media_muted);
+        assert!(state.media_error.is_none());
+        assert!(state.video_frame.is_none());
     }
 }

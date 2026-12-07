@@ -17,6 +17,7 @@ pub mod hotplug;
 pub mod icons;
 pub mod known_folders;
 pub mod media;
+pub mod media_player;
 pub mod mouse_nav;
 pub mod network;
 pub mod recycle_bin;
@@ -60,6 +61,9 @@ pub use icons::{
 };
 pub use known_folders::enumerate_known_folders;
 pub use media::{MediaMetadata, extract_media_metadata};
+pub use media_player::{
+    InlineMediaPlayer, MediaPlaybackStatus, MediaPlaybackUpdate, VideoFrame, format_media_time,
+};
 pub use mouse_nav::{
     MouseNavDirection, MouseNavHook, install_mouse_nav_hook, uninstall_mouse_nav_hook,
 };
