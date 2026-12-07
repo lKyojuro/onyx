@@ -23,6 +23,10 @@ zip.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 
+[[test]]
+name = "reliability_tests"
+path = "../../tests/reliability_tests.rs"
+
 [[bench]]
 name = "transfer_benchmarks"
 harness = false
