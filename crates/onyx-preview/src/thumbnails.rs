@@ -11,7 +11,7 @@ use std::io::{Cursor, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -123,6 +123,14 @@ pub struct ThumbnailConfig {
     pub max_source_file_bytes: u64,
     /// Maximum concurrent blocking decode workers (default: 4).
     pub max_concurrent_decodes: usize,
+    /// Timeout protecting Windows Shell COM thumbnail extraction (default: 4 s).
+    pub shell_timeout: Duration,
+    /// Timeout protecting in-process raster thumbnail decoding (default: 4 s).
+    pub raster_timeout: Duration,
+    /// Timeout protecting initial file metadata inspection on slow shares (default: 3 s).
+    pub metadata_timeout: Duration,
+    /// Cooldown duration after consecutive shell handler timeouts for an extension (default: 60 s).
+    pub shell_cooldown: Duration,
 }
 
 impl Default for ThumbnailConfig {
@@ -132,6 +140,10 @@ impl Default for ThumbnailConfig {
             max_cache_bytes: 32 * 1024 * 1024,
             max_source_file_bytes: 25 * 1024 * 1024,
             max_concurrent_decodes: 4,
+            shell_timeout: Duration::from_secs(4),
+            raster_timeout: Duration::from_secs(4),
+            metadata_timeout: Duration::from_secs(3),
+            shell_cooldown: Duration::from_secs(60),
         }
     }
 }
@@ -347,11 +359,51 @@ impl CacheState {
 }
 
 /// Clone-friendly async thumbnail loader and byte-bounded LRU cache.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExtensionBreakerState {
+    consecutive_timeouts: u32,
+    cooldown_until: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct ShellCircuitBreaker {
+    entries: HashMap<String, ExtensionBreakerState>,
+}
+
+impl ShellCircuitBreaker {
+    const CONSECUTIVE_TIMEOUT_THRESHOLD: u32 = 2;
+
+    fn is_open(&self, ext: &str, now: Instant) -> bool {
+        self.entries
+            .get(ext)
+            .and_then(|state| state.cooldown_until)
+            .is_some_and(|until| until > now)
+    }
+
+    fn record_timeout(&mut self, ext: &str, now: Instant, cooldown: Duration) -> bool {
+        let state = self.entries.entry(ext.to_string()).or_default();
+        state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
+        if state.consecutive_timeouts >= Self::CONSECUTIVE_TIMEOUT_THRESHOLD {
+            state.cooldown_until = Some(now + cooldown);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_success(&mut self, ext: &str) {
+        self.entries.remove(ext);
+    }
+}
+
+/// Async, cancellation-aware thumbnail loader and bounded in-memory LRU cache.
 #[derive(Debug, Clone)]
 pub struct ThumbnailEngine {
     config: ThumbnailConfig,
     cache: Arc<Mutex<CacheState>>,
     semaphore: Arc<Semaphore>,
+    shell_semaphore: Arc<Semaphore>,
+    shell_breaker: Arc<Mutex<ShellCircuitBreaker>>,
 }
 
 impl Default for ThumbnailEngine {
@@ -371,11 +423,14 @@ impl ThumbnailEngine {
     #[must_use]
     pub fn with_config(config: ThumbnailConfig) -> Self {
         let concurrency = config.max_concurrent_decodes.max(1);
+        let shell_concurrency = concurrency.clamp(1, 2);
         let cache = CacheState::new(config.max_cache_entries, config.max_cache_bytes);
         Self {
             config,
             cache: Arc::new(Mutex::new(cache)),
             semaphore: Arc::new(Semaphore::new(concurrency)),
+            shell_semaphore: Arc::new(Semaphore::new(shell_concurrency)),
+            shell_breaker: Arc::new(Mutex::new(ShellCircuitBreaker::default())),
         }
     }
 
@@ -457,7 +512,9 @@ impl ThumbnailEngine {
         }
 
         let ext_path = to_extended_length_path(&path);
-        let sig = read_file_signature(&path, &ext_path).await?;
+        let sig =
+            read_file_signature_isolated(&path, &ext_path, self.config.metadata_timeout, &cancel)
+                .await?;
 
         // The size budget and the placeholder guard protect the in-process `image` decoder only.
         // Videos and documents routed through the Shell are routinely larger than 25 MiB, and the
@@ -563,15 +620,14 @@ impl ThumbnailEngine {
     }
 
     async fn acquire_permit(&self, cancel: &CancellationToken) -> OnyxResult<OwnedSemaphorePermit> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(OnyxError::Cancelled),
-            res = Arc::clone(&self.semaphore).acquire_owned() => {
-                res.map_err(|_| OnyxError::Preview {
-                    message: "Thumbnail concurrency semaphore closed".to_string(),
-                })
-            }
-        }
+        acquire_permit_from(&self.semaphore, cancel).await
+    }
+
+    async fn acquire_shell_permit(
+        &self,
+        cancel: &CancellationToken,
+    ) -> OnyxResult<OwnedSemaphorePermit> {
+        acquire_permit_from(&self.shell_semaphore, cancel).await
     }
 
     /// Decodes a raster image on the blocking pool while holding `permit` for the decode's lifetime.
@@ -583,30 +639,28 @@ impl ThumbnailEngine {
         target_px: u32,
         cancel: CancellationToken,
     ) -> OnyxResult<ThumbnailImage> {
+        let _permit = permit;
         let max_source_bytes = self.config.max_source_file_bytes;
         let worker_cancel = cancel.clone();
 
-        let join_result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            decode_thumbnail_blocking(
-                &ext_path,
-                file_size,
-                max_source_bytes,
-                target_px,
-                &worker_cancel,
-            )
-        })
-        .await;
-
-        match join_result {
-            Ok(result) => result,
-            Err(join_err) => Err(OnyxError::Preview {
-                message: format!("Thumbnail worker task failed: {join_err}"),
-            }),
-        }
+        run_isolated_blocking(
+            self.config.raster_timeout,
+            &cancel,
+            "Raster thumbnail decode",
+            move || {
+                decode_thumbnail_blocking(
+                    &ext_path,
+                    file_size,
+                    max_source_bytes,
+                    target_px,
+                    &worker_cancel,
+                )
+            },
+        )
+        .await
     }
 
-    /// Extracts a thumbnail through the Windows Shell on the blocking pool, bounded by `permit`.
+    /// Extracts a thumbnail through the Windows Shell on a dedicated bounded pool with timeout & breaker protection.
     async fn shell_thumbnail(
         &self,
         path: &Path,
@@ -617,25 +671,109 @@ impl ThumbnailEngine {
             return Err(OnyxError::Cancelled);
         }
 
-        let permit = self.acquire_permit(cancel).await?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if !ext.is_empty() {
+            let breaker = self
+                .shell_breaker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if breaker.is_open(&ext, Instant::now()) {
+                return Err(OnyxError::Preview {
+                    message: format!(
+                        "Skipping shell thumbnail for '.{ext}' during handler cooldown"
+                    ),
+                });
+            }
+        }
+
+        let _permit = self.acquire_shell_permit(cancel).await?;
         let owned_path = path.to_path_buf();
 
-        let join_result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            extract_shell_thumbnail_image(&owned_path, target_px)
-        })
+        let res = run_isolated_blocking(
+            self.config.shell_timeout,
+            cancel,
+            "Shell thumbnail handler",
+            move || extract_shell_thumbnail_image(&owned_path, target_px),
+        )
         .await;
 
-        if cancel.is_cancelled() {
-            return Err(OnyxError::Cancelled);
+        if !ext.is_empty() {
+            let mut breaker = self
+                .shell_breaker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &res {
+                Ok(_) => breaker.record_success(&ext),
+                Err(OnyxError::Preview { message }) if message.contains("timed out after") => {
+                    breaker.record_timeout(&ext, Instant::now(), self.config.shell_cooldown);
+                }
+                Err(_) => {}
+            }
         }
 
-        match join_result {
-            Ok(result) => result,
+        res
+    }
+}
+
+async fn acquire_permit_from(
+    semaphore: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> OnyxResult<OwnedSemaphorePermit> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(OnyxError::Cancelled),
+        res = Arc::clone(semaphore).acquire_owned() => {
+            res.map_err(|_| OnyxError::Preview {
+                message: "Thumbnail concurrency semaphore closed".to_string(),
+            })
+        }
+    }
+}
+
+async fn run_isolated_blocking<T, F>(
+    timeout: Duration,
+    cancel: &CancellationToken,
+    label: &str,
+    work: F,
+) -> OnyxResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> OnyxResult<T> + Send + 'static,
+{
+    let mut handle = tokio::task::spawn_blocking(work);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(OnyxError::Cancelled),
+        () = tokio::time::sleep(timeout) => Err(OnyxError::Preview {
+            message: format!("{label} timed out after {} ms", timeout.as_millis()),
+        }),
+        join_res = &mut handle => match join_res {
+            Ok(inner) => inner,
             Err(join_err) => Err(OnyxError::Preview {
-                message: format!("Shell thumbnail worker task failed: {join_err}"),
+                message: format!("{label} worker task failed: {join_err}"),
             }),
         }
+    }
+}
+
+async fn read_file_signature_isolated(
+    original_path: &Path,
+    ext_path: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> OnyxResult<FileSignature> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(OnyxError::Cancelled),
+        () = tokio::time::sleep(timeout) => Err(OnyxError::Preview {
+            message: format!("Metadata lookup timed out after {} ms", timeout.as_millis()),
+        }),
+        sig = read_file_signature(original_path, ext_path) => sig,
     }
 }
 
@@ -1038,6 +1176,7 @@ mod tests {
             max_cache_bytes: 8192,
             max_source_file_bytes: 5 * 1024 * 1024,
             max_concurrent_decodes: 2,
+            ..ThumbnailConfig::default()
         };
         let engine = ThumbnailEngine::with_config(config);
 
@@ -1148,5 +1287,85 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(cancel_err, OnyxError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn isolated_blocking_times_out_and_releases_permit() {
+        let sem = Arc::new(Semaphore::new(1));
+        let cancel = CancellationToken::new();
+
+        let started = Instant::now();
+        let permit = acquire_permit_from(&sem, &cancel).await.unwrap();
+        let err = {
+            let _permit = permit;
+            run_isolated_blocking::<(), _>(
+                Duration::from_millis(30),
+                &cancel,
+                "Test shell handler",
+                || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err()
+        };
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(matches!(
+            err,
+            OnyxError::Preview { ref message } if message.contains("timed out after")
+        ));
+
+        let next_permit = tokio::time::timeout(
+            Duration::from_millis(100),
+            acquire_permit_from(&sem, &cancel),
+        )
+        .await
+        .expect("permit should be released after timeout")
+        .unwrap();
+        drop(next_permit);
+    }
+
+    #[tokio::test]
+    async fn isolated_blocking_cancels_immediately() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = run_isolated_blocking::<(), _>(
+            Duration::from_secs(2),
+            &cancel,
+            "Test shell handler",
+            || {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OnyxError::Cancelled));
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn shell_circuit_breaker_trips_after_consecutive_timeouts_and_resets() {
+        let mut breaker = ShellCircuitBreaker::default();
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(60);
+
+        assert!(!breaker.is_open("mkv", t0));
+        assert!(!breaker.record_timeout("mkv", t0, cooldown));
+        assert!(!breaker.is_open("mkv", t0));
+
+        assert!(breaker.record_timeout("mkv", t0, cooldown));
+        assert!(breaker.is_open("mkv", t0 + Duration::from_secs(10)));
+        assert!(!breaker.is_open("mkv", t0 + Duration::from_secs(61)));
+
+        breaker.record_success("mkv");
+        assert!(!breaker.is_open("mkv", t0 + Duration::from_secs(10)));
     }
 }
