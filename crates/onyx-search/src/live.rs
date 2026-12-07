@@ -172,8 +172,11 @@ fn walk_and_stream(
             };
 
             let entry_path = dir.join(dir_entry.file_name());
-            let entry_ext = to_extended_length_path(&entry_path);
-            let Ok(meta) = std::fs::symlink_metadata(&entry_ext) else {
+            // Windows read_dir already provides non-following metadata for each entry.
+            let Ok(meta) = dir_entry
+                .metadata()
+                .or_else(|_| std::fs::symlink_metadata(to_extended_length_path(&entry_path)))
+            else {
                 continue;
             };
 
