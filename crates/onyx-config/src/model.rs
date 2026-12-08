@@ -1,5 +1,7 @@
 use crate::keybindings::KeyBindingsConfig;
-use onyx_core::{FavoriteItem, GridSize, GroupByMode, SortSpec, ThemeMode, ViewMode};
+use onyx_core::{
+    FavoriteItem, FolderIconStyle, GridSize, GroupByMode, SortSpec, ThemeMode, ViewMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -102,6 +104,9 @@ pub struct CustomFolderApp {
 pub struct AppConfig {
     pub theme: ThemeMode,
     pub accent_hex: Option<String>,
+    /// Visual style for vector folder icons (`Warm`, `Obsidian`, `Classic`).
+    #[serde(default)]
+    pub folder_icon_style: FolderIconStyle,
     pub show_hidden: bool,
     pub show_system: bool,
     pub default_view: ViewMode,
@@ -162,6 +167,7 @@ impl Default for AppConfig {
         Self {
             theme: ThemeMode::default(),
             accent_hex: None,
+            folder_icon_style: FolderIconStyle::default(),
             show_hidden: false,
             show_system: false,
             default_view: ViewMode::default(),

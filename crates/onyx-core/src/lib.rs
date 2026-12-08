@@ -29,6 +29,7 @@ pub use tree::{
     ChildLoadState, DEFAULT_MAX_TREE_DEPTH, TreeRow, TreeState, TreeToggleAction, parent_row_index,
 };
 pub use types::{
-    DriveInfo, DriveKind, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag, GenerationId,
-    GridSize, KnownFolder, KnownFolderKind, PaneId, ThemeMode, ViewMode,
+    DriveInfo, DriveKind, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
+    FolderIconStyle, GenerationId, GridSize, KnownFolder, KnownFolderKind, PaneId, ThemeMode,
+    ViewMode,
 };

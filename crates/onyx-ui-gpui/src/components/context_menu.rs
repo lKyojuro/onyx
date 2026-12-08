@@ -4,7 +4,7 @@
 
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_SM};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, deferred, div, prelude::FluentBuilder, px,
@@ -653,6 +653,7 @@ pub fn render_context_menu_overlay(
         viewport_h,
     );
 
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let mut card = div()
         .id("onyx-context-menu-card")
         .role(Role::Menu)
@@ -664,11 +665,15 @@ pub fn render_context_menu_overlay(
         .w(px(MENU_WIDTH))
         .flex()
         .flex_col()
-        .p(px(5.0))
+        .p(px(6.0))
         .gap(px(1.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_LG)
         .border_1()
-        .border_color(theme.border_strong())
+        .border_color(if calm_dark {
+            theme.glass_pill_border()
+        } else {
+            theme.border_strong()
+        })
         .bg(theme.bg_elevated())
         .shadow_lg()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

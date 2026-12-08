@@ -26,7 +26,7 @@ pub mod toolbar;
 pub mod tooltip;
 
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_PILL};
 use gpui_kit::{
     App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement, Pixels, Role, Stateful, StatefulInteractiveElement, Styled, Toggled, Window,
@@ -61,13 +61,18 @@ pub fn fluent_button(
     theme: OnyxTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let height = if props.compact { px(26.0) } else { px(28.0) };
     let fg = if !props.enabled {
         theme.text_muted()
     } else if props.active {
-        theme.accent_bright()
+        if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        }
     } else {
-        theme.text_primary()
+        theme.text_secondary()
     };
 
     let px_pad = if props.label.is_some() {
@@ -87,18 +92,26 @@ pub fn fluent_button(
         .min_w(props.min_width)
         .px(px_pad)
         .gap(px(5.0))
-        .rounded(RADIUS_SM)
+        .rounded(RADIUS_MD)
         .role(Role::Button)
         .border_1()
         .border_color(if props.active {
-            theme.accent_border()
+            if calm_dark {
+                theme.glass_pill_border()
+            } else {
+                theme.accent_border()
+            }
         } else {
             gpui_kit::transparent_black()
         })
         .bg(if !props.enabled {
             gpui_kit::transparent_black()
         } else if props.active {
-            theme.accent_subtle()
+            if calm_dark {
+                theme.bg_selected()
+            } else {
+                theme.accent_subtle()
+            }
         } else {
             gpui_kit::transparent_black()
         });
@@ -137,6 +150,7 @@ pub fn fluent_button(
                 } else {
                     theme.bg_hover()
                 })
+                .text_color(theme.text_primary())
             })
             .active(move |s| s.bg(theme.bg_pressed()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -180,6 +194,7 @@ pub fn fluent_action_button(
     theme: OnyxTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let height = if props.compact { px(26.0) } else { px(30.0) };
     let fg = if !props.enabled {
         theme.text_muted()
@@ -190,9 +205,13 @@ pub fn fluent_action_button(
     } else if props.danger {
         theme.danger()
     } else if props.active {
-        theme.accent_bright()
+        if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        }
     } else {
-        theme.text_primary()
+        theme.text_secondary()
     };
 
     let bg = if !props.enabled {
@@ -202,7 +221,11 @@ pub fn fluent_action_button(
     } else if props.primary {
         theme.accent_effective()
     } else if props.active {
-        theme.accent_subtle()
+        if calm_dark {
+            theme.bg_selected()
+        } else {
+            theme.accent_subtle()
+        }
     } else {
         gpui_kit::transparent_black()
     };
@@ -211,8 +234,14 @@ pub fn fluent_action_button(
         gpui_kit::transparent_black()
     } else if props.primary && props.danger {
         theme.danger()
-    } else if props.primary || props.active {
+    } else if props.primary {
         theme.accent_border()
+    } else if props.active {
+        if calm_dark {
+            theme.glass_pill_border()
+        } else {
+            theme.accent_border()
+        }
     } else if props.danger && props.label.is_some() {
         theme.danger()
     } else {
@@ -236,7 +265,7 @@ pub fn fluent_action_button(
         .min_w(props.min_width)
         .px(px_pad)
         .gap(px(5.0))
-        .rounded(RADIUS_SM)
+        .rounded(RADIUS_MD)
         .role(Role::Button)
         .border_1()
         .border_color(border)
@@ -292,7 +321,7 @@ pub fn fluent_action_button(
             theme.bg_hover()
         };
         base.cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(hover_bg).text_color(theme.text_primary()))
             .active(move |s| s.bg(theme.bg_pressed()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -316,6 +345,7 @@ pub fn fluent_chip(
     theme: OnyxTheme,
     on_click: Option<ClickHandler>,
 ) -> Stateful<Div> {
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     // Toggle chips are buttons; read-only chips are plain labels, so a screen
     // reader does not offer an action that does not exist.
     let mut chip = div()
@@ -334,18 +364,28 @@ pub fn fluent_chip(
         .justify_center()
         .flex_shrink_0()
         .h(px(22.0))
-        .px(px(7.0))
-        .rounded(RADIUS_SM)
+        .px(px(9.0))
+        .rounded(RADIUS_PILL)
         .border_1()
         .border_color(if active {
-            theme.accent_border()
+            if calm_dark {
+                theme.glass_pill_border()
+            } else {
+                theme.accent_border()
+            }
+        } else if calm_dark {
+            gpui_kit::transparent_black()
         } else {
             theme.border_subtle()
         })
         .bg(if active {
-            theme.accent_subtle()
+            if calm_dark {
+                theme.glass_pill_active_fill()
+            } else {
+                gpui_kit::solid_background(theme.accent_subtle())
+            }
         } else {
-            theme.bg_badge()
+            gpui_kit::solid_background(theme.bg_badge())
         })
         .text_size(FONT_XS)
         .font_weight(if active {
@@ -354,7 +394,11 @@ pub fn fluent_chip(
             gpui_kit::FontWeight::MEDIUM
         })
         .text_color(if active {
-            theme.accent_bright()
+            if calm_dark {
+                theme.text_primary()
+            } else {
+                theme.accent_bright()
+            }
         } else {
             theme.text_secondary()
         })

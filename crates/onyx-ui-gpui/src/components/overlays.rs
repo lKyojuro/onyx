@@ -7,10 +7,13 @@ use crate::components::a11y;
 use crate::components::{ActionButtonProps, fluent_action_button};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_LG, FONT_MD, FONT_SM, FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::theme::{
+    FONT_LG, FONT_MD, FONT_SM, FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XL,
+};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Role, StatefulInteractiveElement, Styled, Toggled, component::input::Input, deferred, div, px,
+    Role, StatefulInteractiveElement, Styled, Toggled, component::input::Input, deferred, div,
+    linear_color_stop, linear_gradient, px, solid_background,
 };
 use onyx_core::{format_bytes, normalize_display_path};
 use onyx_operations::{ConflictPolicy, ConflictResolution, OperationKind};
@@ -81,16 +84,25 @@ pub(crate) fn format_operation_counter(
     }
 }
 
+/// Computes `(left_offset_px, width_px)` for a smooth sliding indeterminate loading bar
+/// given a normalized `0.0..=1.0` wall-clock phase.
+#[must_use]
+pub(crate) fn indeterminate_bar_geometry_phase(phase: f32, track_width: f32) -> (f32, f32) {
+    let safe_track = track_width.max(1.0);
+    let bar_width = (safe_track * 0.34).clamp(24.0, safe_track);
+    let clamped = phase.clamp(0.0, 1.0);
+    let eased = 0.5 - 0.5 * (clamped * std::f32::consts::PI).cos();
+    let offset = -bar_width + eased * (safe_track + bar_width);
+    (offset, bar_width)
+}
+
 /// Computes `(left_offset_px, width_px)` for a smooth sliding indeterminate loading bar.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn indeterminate_bar_geometry(anim_frame: usize, track_width: f32) -> (f32, f32) {
     const CYCLE_FRAMES: usize = 36;
-    let safe_track = track_width.max(1.0);
-    let bar_width = (safe_track * 0.34).clamp(24.0, safe_track);
     let phase = (anim_frame % CYCLE_FRAMES) as f32 / CYCLE_FRAMES as f32;
-    let eased = 0.5 - 0.5 * (phase * std::f32::consts::PI).cos();
-    let offset = -bar_width + eased * (safe_track + bar_width);
-    (offset, bar_width)
+    indeterminate_bar_geometry_phase(phase, track_width)
 }
 
 /// Maps an [`OperationKind`] to a concise title for the progress card header.
@@ -915,6 +927,12 @@ pub fn render_operation_progress_toast(
 ) -> Option<impl IntoElement> {
     let op = view.active_operation.as_ref()?;
     let theme = view.theme;
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
+    let enter_p = if cx.reduce_motion() {
+        1.0
+    } else {
+        view.ui_anim.transfer_progress(std::time::Instant::now())
+    };
 
     let title = if op.cancelling {
         "Cancelling…"
@@ -992,13 +1010,21 @@ pub fn render_operation_progress_toast(
     header_badges = header_badges.child(
         div()
             .flex_shrink_0()
-            .px(px(6.0))
-            .py(px(1.0))
-            .rounded(RADIUS_SM)
-            .bg(theme.accent_subtle())
+            .px(px(8.0))
+            .py(px(1.5))
+            .rounded(RADIUS_PILL)
+            .bg(if calm_dark {
+                theme.bg_badge()
+            } else {
+                theme.accent_subtle()
+            })
             .text_size(FONT_XS)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.accent_bright())
+            .text_color(if calm_dark {
+                theme.text_primary()
+            } else {
+                theme.accent_bright()
+            })
             .child(badge_text),
     );
 
@@ -1015,12 +1041,29 @@ pub fn render_operation_progress_toast(
                 .items_center()
                 .flex_1()
                 .min_w(px(0.0))
-                .gap(px(7.0))
-                .child(render_glyph(
-                    operation_glyph(op.kind),
-                    px(15.0),
-                    theme.accent_bright(),
-                ))
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme.glass_surface_bg())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .child(render_glyph(
+                            operation_glyph(op.kind),
+                            px(14.0),
+                            if calm_dark {
+                                theme.text_primary()
+                            } else {
+                                theme.accent_bright()
+                            },
+                        )),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1147,9 +1190,47 @@ pub fn render_operation_progress_toast(
         content = content.child(queue_list);
     }
 
+    let track_bg: gpui_kit::Hsla = if theme.dark_mode {
+        gpui_kit::rgba(0xffffff14).into()
+    } else {
+        theme.border_subtle()
+    };
+    let fill_bg = if calm_dark {
+        linear_gradient(
+            90.0,
+            linear_color_stop(gpui_kit::rgba(0xe4e4e7b8), 0.0),
+            linear_color_stop(gpui_kit::rgba(0xffffffff), 1.0),
+        )
+    } else {
+        solid_background(theme.accent_effective())
+    };
     let progress_track = match mode {
         ProgressMode::Determinate { fraction, .. } => {
-            let fill_width = px(PROGRESS_TRACK_WIDTH * fraction);
+            let fill_px = PROGRESS_TRACK_WIDTH * fraction;
+            let mut fill_bar = div()
+                .relative()
+                .h_full()
+                .w(px(fill_px))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(fill_bg);
+            if !op.paused && !cx.reduce_motion() && fill_px > 24.0 {
+                static SHIMMER_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                    std::sync::OnceLock::new();
+                let epoch = *SHIMMER_EPOCH.get_or_init(std::time::Instant::now);
+                let raw_phase = (epoch.elapsed().as_secs_f32() % 1.15) / 1.15;
+                let phase = crate::components::animations::ease_in_out_quad(raw_phase);
+                let shimmer_left = -64.0 + phase * (fill_px + 64.0);
+                fill_bar = fill_bar.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(shimmer_left))
+                        .w(px(64.0))
+                        .bg(gpui_kit::rgba(0xffffff44)),
+                );
+            }
             div()
                 .id("op-progress-bar")
                 .role(Role::ProgressIndicator)
@@ -1159,34 +1240,31 @@ pub fn render_operation_progress_toast(
                 .aria_max_numeric_value(100.0)
                 .relative()
                 .w_full()
-                .h(px(8.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(theme.border_subtle())
-                .bg(theme.bg_input())
+                .h(px(3.5))
+                .rounded_full()
+                .bg(track_bg)
                 .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(fill_width)
-                        .rounded(px(4.0))
-                        .bg(theme.accent_effective()),
-                )
+                .child(fill_bar)
         }
         ProgressMode::Indeterminate => {
-            let (offset, bar_width) =
-                indeterminate_bar_geometry(view.anim_frame, PROGRESS_TRACK_WIDTH);
+            let phase = if !op.paused && !cx.reduce_motion() {
+                static INDETERMINATE_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                    std::sync::OnceLock::new();
+                let epoch = *INDETERMINATE_EPOCH.get_or_init(std::time::Instant::now);
+                (epoch.elapsed().as_secs_f32() % 1.4) / 1.4
+            } else {
+                0.5
+            };
+            let (offset, bar_width) = indeterminate_bar_geometry_phase(phase, PROGRESS_TRACK_WIDTH);
             div()
                 .id("op-progress-bar")
                 .role(Role::ProgressIndicator)
                 .aria_label(title.to_string())
                 .relative()
                 .w_full()
-                .h(px(8.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(theme.border_subtle())
-                .bg(theme.bg_input())
+                .h(px(3.5))
+                .rounded_full()
+                .bg(track_bg)
                 .overflow_hidden()
                 .child(
                     div()
@@ -1195,8 +1273,8 @@ pub fn render_operation_progress_toast(
                         .bottom(px(0.0))
                         .left(px(offset))
                         .w(px(bar_width))
-                        .rounded(px(4.0))
-                        .bg(theme.accent_effective()),
+                        .rounded_full()
+                        .bg(fill_bg),
                 )
         }
     };
@@ -1284,12 +1362,18 @@ pub fn render_operation_progress_toast(
                 .aria_label(status_aria)
                 .absolute()
                 .right(px(16.0))
-                .bottom(px(42.0))
+                .bottom(px(42.0 - (1.0 - enter_p) * 10.0))
                 .w(px(PROGRESS_CARD_WIDTH))
-                .rounded(RADIUS_LG)
+                .rounded(RADIUS_XL)
                 .border_1()
-                .border_color(theme.border_strong())
+                .border_color(if calm_dark {
+                    theme.glass_pill_border()
+                } else {
+                    theme.border_strong()
+                })
                 .bg(theme.bg_elevated())
+                .opacity(0.15 + 0.85 * enter_p)
+                .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -1316,6 +1400,7 @@ pub fn render_operation_report_toast(
 ) -> Option<impl IntoElement> {
     let report = view.last_operation_report.as_ref()?;
     let theme = view.theme;
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let err_count = report.failures.len();
     let header_title = if report.cancelled {
         format!("{} cancelled", report.title)
@@ -1552,10 +1637,15 @@ pub fn render_operation_report_toast(
                 .right(px(16.0))
                 .bottom(px(42.0))
                 .w(px(PROGRESS_CARD_WIDTH + 32.0))
-                .rounded(RADIUS_LG)
+                .rounded(RADIUS_XL)
                 .border_1()
-                .border_color(theme.border_strong())
+                .border_color(if calm_dark {
+                    theme.glass_pill_border()
+                } else {
+                    theme.border_strong()
+                })
                 .bg(theme.bg_elevated())
+                .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })

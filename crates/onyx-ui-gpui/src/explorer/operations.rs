@@ -1994,6 +1994,7 @@ impl OnyxExplorer {
         self.status_message = None;
         self.last_operation_report = None;
         self.last_failed_retry_op = None;
+        self.ui_anim.trigger_transfer_open();
         self.active_operation = Some(ActiveOperation {
             title: progress_title,
             kind,
@@ -2209,6 +2210,9 @@ impl OnyxExplorer {
                                         "{verb} {succeeded_count} item{}",
                                         if succeeded_count == 1 { "" } else { "s" }
                                     ));
+                                    explorer.ui_anim.trigger_land_pop(affected.iter().cloned());
+                                } else if succeeded && !is_recycle_delete && !affected.is_empty() {
+                                    explorer.ui_anim.trigger_land_pop(affected.iter().cloned());
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
                             }

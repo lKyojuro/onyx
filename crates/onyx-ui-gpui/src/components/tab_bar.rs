@@ -2,10 +2,10 @@
 
 use crate::components::animations::{ClosingTabAnim, ease_out_cubic};
 use crate::components::tooltip::with_tooltip;
-use crate::components::{FluentButtonProps, fluent_button, vertical_divider};
+use crate::components::{FluentButtonProps, fluent_button};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_PILL};
 use gpui_kit::{
     Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Orientation, ParentElement, Role, StatefulInteractiveElement, Styled, Window,
@@ -105,6 +105,27 @@ pub fn render_tab_bar(
     let is_maximized = window.is_maximized();
     let anim_now = Instant::now();
 
+    let sidebar_toggle_btn = with_tooltip(
+        fluent_button(
+            FluentButtonProps {
+                id: "tabbar-sidebar-toggle".into(),
+                glyph: Some(OnyxGlyph::PanelLeft),
+                label: None,
+                active: view.sidebar_visible,
+                enabled: true,
+                compact: true,
+                min_width: px(28.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.toggle_sidebar(cx)),
+        )
+        .aria_label("Toggle sidebar")
+        .aria_keyshortcuts("Ctrl+B"),
+        "Toggle sidebar",
+        Some("Ctrl+B"),
+        theme,
+    );
+
     let mut tab_strip = div()
         .id("win11-tab-strip")
         .role(Role::TabList)
@@ -112,14 +133,35 @@ pub fn render_tab_bar(
         .aria_orientation(Orientation::Horizontal)
         .flex()
         .flex_row()
-        .items_end()
+        .items_center()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
-        .pl(px(8.0))
-        .gap(px(0.0));
+        .pl(px(10.0))
+        .gap(px(4.0))
+        .child(div().mr(px(4.0)).child(sidebar_toggle_btn));
 
     if view.dual_pane {
+        let dual_sidebar_toggle = with_tooltip(
+            fluent_button(
+                FluentButtonProps {
+                    id: "tabbar-sidebar-toggle".into(),
+                    glyph: Some(OnyxGlyph::PanelLeft),
+                    label: None,
+                    active: view.sidebar_visible,
+                    enabled: true,
+                    compact: true,
+                    min_width: px(28.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| explorer.toggle_sidebar(cx)),
+            )
+            .aria_label("Toggle sidebar")
+            .aria_keyshortcuts("Ctrl+B"),
+            "Toggle sidebar",
+            Some("Ctrl+B"),
+            theme,
+        );
         tab_strip = div()
             .id("win11-tab-strip")
             .role(Role::Toolbar)
@@ -132,22 +174,23 @@ pub fn render_tab_bar(
             .h_full()
             .pl(px(10.0))
             .gap(px(6.0))
+            .child(dual_sidebar_toggle)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(24.0))
-                    .px(px(8.0))
+                    .h(px(26.0))
+                    .px(px(10.0))
                     .gap(px(6.0))
-                    .rounded(RADIUS_SM)
-                    .bg(theme.accent_subtle())
+                    .rounded(RADIUS_PILL)
+                    .bg(theme.glass_pill_active_fill())
                     .border_1()
-                    .border_color(theme.accent_border())
+                    .border_color(theme.glass_pill_border())
                     .child(render_glyph(
                         OnyxGlyph::Columns,
                         px(12.0),
-                        theme.accent_bright(),
+                        theme.text_primary(),
                     ))
                     .child(
                         div()
@@ -216,7 +259,6 @@ pub fn render_tab_bar(
                 }
             }
             let is_active = idx == active_idx;
-            let next_is_active = idx + 1 == active_idx;
             let is_dragging = view.tab_drag.as_ref().is_some_and(|d| {
                 d.active && d.source_pane == PaneId::Primary && d.tab_id == tab.id
             });
@@ -245,18 +287,25 @@ pub fn render_tab_bar(
                 .flex_1()
                 .min_w(px(110.0))
                 .max_w(px(236.0))
-                .h(if is_active { px(34.0) } else { px(29.0) })
-                .mb(if is_active { px(0.0) } else { px(4.0) })
-                .mx(px(1.0))
-                .px(px(10.0))
+                .h(px(28.0))
+                .px(px(12.0))
                 .gap(px(6.0))
-                .cursor_pointer()
-                .bg(if is_dragging {
-                    theme.bg_elevated()
+                .rounded(RADIUS_PILL)
+                .border_1()
+                .border_color(if is_dragging {
+                    theme.accent_bright()
                 } else if is_active {
-                    theme.bg_chrome()
+                    theme.glass_pill_border()
                 } else {
                     gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .bg(if is_dragging {
+                    gpui_kit::solid_background(theme.bg_elevated())
+                } else if is_active {
+                    theme.glass_pill_active_fill()
+                } else {
+                    gpui_kit::solid_background(gpui_kit::transparent_black())
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -305,61 +354,10 @@ pub fn render_tab_bar(
                 );
 
             if is_dragging {
-                tab_card = tab_card.opacity(0.45);
-            }
-
-            if is_active {
+                tab_card = tab_card.opacity(0.45).shadow_sm();
+            } else if !is_active {
                 tab_card = tab_card
-                    .rounded_tl(px(8.0))
-                    .rounded_tr(px(8.0))
-                    .border_t_1()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(if is_dragging {
-                        theme.accent_bright()
-                    } else {
-                        theme.border_subtle()
-                    })
-                    // Top specular accent (vivid gradient bar on Celestial themes)
-                    .child(if theme.is_celestial() {
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(6.0))
-                            .right(px(6.0))
-                            .h(px(2.0))
-                            .rounded(px(1.0))
-                            .bg(theme.accent_bar_horizontal())
-                    } else {
-                        div()
-                            .absolute()
-                            .top(px(1.0))
-                            .left(px(10.0))
-                            .right(px(10.0))
-                            .h(px(1.0))
-                            .bg(theme.border_specular())
-                    })
-                    // Seamless bottom bridge over the 1px hairline so active tab merges into NavBar
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(-1.0))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .h(px(2.0))
-                            .bg(if is_dragging {
-                                theme.bg_elevated()
-                            } else {
-                                theme.bg_chrome()
-                            }),
-                    );
-                if is_dragging {
-                    tab_card = tab_card.shadow_sm();
-                }
-            } else {
-                tab_card = tab_card
-                    .rounded(px(6.0))
-                    .hover(move |s| s.bg(theme.bg_hover()));
+                    .hover(move |s| s.bg(theme.bg_hover()).text_color(theme.text_primary()));
             }
 
             if is_drop_hover {
@@ -369,6 +367,12 @@ pub fn render_tab_bar(
                     .border_1()
                     .border_color(theme.accent_bright());
             }
+
+            tab_card = tab_card.child(render_glyph(
+                OnyxGlyph::Folder,
+                px(13.0),
+                theme.sidebar_folder_tint(is_active),
+            ));
 
             let mut title_el = div()
                 .flex_1()
@@ -382,7 +386,7 @@ pub fn render_tab_bar(
                     theme.text_secondary()
                 });
             if is_active {
-                title_el = title_el.font_weight(FontWeight::SEMIBOLD);
+                title_el = title_el.font_weight(FontWeight::MEDIUM);
             }
             tab_card = tab_card.child(title_el.child(title.clone()));
 
@@ -395,10 +399,10 @@ pub fn render_tab_bar(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(RADIUS_SM)
-                    .opacity(if is_active { 1.0 } else { 0.6 })
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .opacity(if is_active { 0.85 } else { 0.55 })
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_pressed()).opacity(1.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -408,7 +412,7 @@ pub fn render_tab_bar(
                         cx.stop_propagation();
                         explorer.close_tab(Some(tab_id), cx);
                     }))
-                    .child(render_glyph(OnyxGlyph::Close, px(11.0), theme.text_muted())),
+                    .child(render_glyph(OnyxGlyph::Close, px(10.0), theme.text_muted())),
                 "Close tab",
                 Some("Ctrl+W"),
                 theme,
@@ -417,7 +421,7 @@ pub fn render_tab_bar(
             let mut tab_slot = div()
                 .flex()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .overflow_hidden()
                 .h_full();
             if let Some(open_f) = view.ui_anim.opening_factor(tab_id, anim_now) {
@@ -430,16 +434,6 @@ pub fn render_tab_bar(
             }
             tab_slot = tab_slot.child(tab_card);
 
-            if !is_active && !next_is_active && idx + 1 < tab_count {
-                tab_slot = tab_slot.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(34.0))
-                        .child(vertical_divider(theme, px(16.0))),
-                );
-            }
-
             tab_strip = tab_strip.child(tab_slot);
         }
 
@@ -449,30 +443,46 @@ pub fn render_tab_bar(
             }
         }
 
-        // New tab '+' button sitting cleanly right next to the last tab
+        // New tab '+' circular glass pill sitting right next to the last tab
         tab_strip = tab_strip
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(34.0))
-                    .pl(px(4.0))
-                    .pb(px(2.0))
+                    .h_full()
+                    .pl(px(2.0))
                     .child(with_tooltip(
-                        fluent_button(
-                            FluentButtonProps {
-                                id: "new-tab-btn".into(),
-                                glyph: Some(OnyxGlyph::Plus),
-                                label: None,
-                                active: false,
-                                enabled: true,
-                                compact: true,
-                                min_width: px(28.0),
-                            },
-                            theme,
-                            cx.listener(|explorer, _, _, cx| explorer.new_tab(cx)),
-                        )
-                        .aria_label("New tab"),
+                        div()
+                            .id("new-tab-btn")
+                            .role(Role::Button)
+                            .aria_label("New tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border_subtle())
+                            .bg(theme.glass_surface_bg())
+                            .text_color(theme.text_secondary())
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(theme.bg_hover())
+                                    .border_color(theme.border_strong())
+                                    .text_color(theme.text_primary())
+                            })
+                            .active(move |s| s.bg(theme.bg_pressed()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|explorer, _, _, cx| explorer.new_tab(cx)))
+                            .child(render_glyph(
+                                OnyxGlyph::Plus,
+                                px(13.0),
+                                theme.text_secondary(),
+                            )),
                         "New tab",
                         Some("Ctrl+T"),
                         theme,
@@ -581,10 +591,10 @@ pub fn render_tab_bar(
         .flex_row()
         .items_center()
         .w_full()
-        .h(px(40.0))
+        .h(px(44.0))
         .flex_shrink_0()
         .bg(theme.bg_tab_strip_fill())
-        // Bottom hairline separating inactive tab strip from NavBar below
+        // Bottom hairline separating tab bar from NavBar below
         .child(
             div()
                 .absolute()
@@ -647,16 +657,16 @@ fn render_closing_tab_slot(
     let width = (180.0 * (1.0 - eased)).max(0.0);
     let opacity = (1.0 - eased).max(0.0);
     let card_bg = if anim.is_active {
-        theme.bg_chrome()
+        theme.glass_pill_active_fill()
     } else {
-        theme.bg_tab_strip()
+        gpui_kit::solid_background(theme.bg_tab_strip())
     };
 
     div()
         .id(("win11-tab-closing", anim.tab_id))
         .flex()
         .flex_row()
-        .items_end()
+        .items_center()
         .w(px(width))
         .h_full()
         .flex_shrink_0()
@@ -668,15 +678,13 @@ fn render_closing_tab_slot(
                 .flex_row()
                 .items_center()
                 .w_full()
-                .h(px(34.0))
-                .px(px(10.0))
-                .rounded_t(px(8.0))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(RADIUS_PILL)
                 .bg(card_bg)
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
+                .border_1()
                 .border_color(if anim.is_active {
-                    theme.border_subtle()
+                    theme.glass_pill_border()
                 } else {
                     gpui_kit::transparent_black()
                 })
@@ -718,15 +726,15 @@ pub fn render_tab_drag_ghost(view: &OnyxExplorer) -> Option<impl IntoElement> {
         .px(px(10.0))
         .py(px(5.0))
         .max_w(px(220.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_PILL)
         .bg(theme.bg_elevated())
         .border_1()
-        .border_color(theme.accent_bright())
+        .border_color(theme.glass_pill_border())
         .shadow_md()
         .child(render_glyph(
             OnyxGlyph::Folder,
             px(13.0),
-            theme.accent_bright(),
+            theme.sidebar_folder_tint(true),
         ))
         .child(
             div()
@@ -746,7 +754,7 @@ pub fn render_tab_drag_ghost(view: &OnyxExplorer) -> Option<impl IntoElement> {
                 .flex_shrink_0()
                 .px(px(6.0))
                 .py(px(1.5))
-                .rounded(RADIUS_SM)
+                .rounded(RADIUS_PILL)
                 .bg(theme.accent_subtle())
                 .text_size(FONT_XS)
                 .font_weight(FontWeight::SEMIBOLD)

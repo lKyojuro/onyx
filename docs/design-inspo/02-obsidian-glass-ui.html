@@ -1,0 +1,2949 @@
+<!DOCTYPE html>
+<html lang="de" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plasma — File Explorer</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+        }
+      }
+    };
+  </script>
+
+  <style>
+    :root {
+      --bg-base: #0a0a0c;
+      --bg-window: rgba(16, 16, 19, 0.84);
+      --border-subtle: rgba(255, 255, 255, 0.065);
+      --border-hover: rgba(255, 255, 255, 0.13);
+      --pill-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.035) 100%);
+      --accent-soft: rgba(255, 255, 255, 0.11);
+      --text-primary: #ececef;
+      --text-secondary: #9898a2;
+      --text-muted: #5c5c66;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    input, textarea {
+      user-select: text;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      font-family: 'Inter', system-ui, sans-serif;
+      overflow: hidden;
+    }
+
+    /* Sehr ruhiger, edler dunkler Hintergrund mit dezentem Seiden-Lichtschimmer */
+    .ambient-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      background:
+        radial-gradient(60% 45% at 72% 18%, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 65%),
+        radial-gradient(45% 40% at 20% 88%, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0) 70%),
+        radial-gradient(35% 30% at 50% 50%, rgba(160, 175, 210, 0.025) 0%, rgba(0, 0, 0, 0) 75%),
+        #09090b;
+      pointer-events: none;
+    }
+
+    /* Dezente, monochrome Lichtwelle wie im Referenz-Screenshot */
+    .ambient-wave {
+      position: fixed;
+      inset: -10%;
+      z-index: 0;
+      pointer-events: none;
+      opacity: 0.42;
+      background:
+        radial-gradient(ellipse 55% 18% at 62% 24%, rgba(255, 255, 255, 0.07) 0%, transparent 72%),
+        radial-gradient(ellipse 48% 14% at 32% 84%, rgba(255, 255, 255, 0.05) 0%, transparent 70%);
+      transform: rotate(-8deg);
+      filter: blur(26px);
+    }
+
+    /* Hauptfenster im ruhigen Obsidian-Glas-Look */
+    .plasma-window {
+      position: relative;
+      z-index: 1;
+      background: var(--bg-window);
+      backdrop-filter: blur(28px) saturate(120%);
+      -webkit-backdrop-filter: blur(28px) saturate(120%);
+      border: 1px solid rgba(255, 255, 255, 0.085);
+      box-shadow:
+        0 32px 80px -20px rgba(0, 0, 0, 0.85),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    /* Taktile, ruhige Glas-Pill (wie der aktive "Projects"-Eintrag im Screenshot) */
+    .glass-pill-active {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.105) 0%, rgba(255, 255, 255, 0.045) 100%);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.12),
+        0 4px 14px -4px rgba(0, 0, 0, 0.65);
+      color: #f4f4f6;
+    }
+
+    .glass-surface {
+      background: rgba(255, 255, 255, 0.032);
+      border: 1px solid var(--border-subtle);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    }
+
+    /* Sidebar Einträge */
+    .sidebar-item {
+      border: 1px solid transparent;
+      transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+    }
+    .sidebar-item:hover:not(.glass-pill-active) {
+      background: rgba(255, 255, 255, 0.045);
+      color: #ececef;
+    }
+
+    /* Ruhige Ordner-Farbe für Sidebar (dezentes Rauch-Lavendel/Silber wie im Screenshot) */
+    .sidebar-folder-icon {
+      color: #a79bc8;
+      opacity: 0.82;
+      transition: opacity 0.16s ease, color 0.16s ease;
+    }
+    .sidebar-item:hover .sidebar-folder-icon,
+    .sidebar-item.glass-pill-active .sidebar-folder-icon {
+      color: #c4b8e6;
+      opacity: 1;
+    }
+
+    /* Tabs im ruhigen Stil */
+    .tab-pill {
+      background: transparent;
+      border: 1px solid transparent;
+      color: #8e8e98;
+      transition: all 0.16s ease;
+    }
+    .tab-pill:hover {
+      background: rgba(255, 255, 255, 0.04);
+      color: #d4d4dc;
+    }
+    .tab-pill.active {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.04) 100%);
+      border-color: rgba(255, 255, 255, 0.11);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      color: #f4f4f6;
+    }
+
+    /* Ruhige Toolbar Buttons */
+    .tool-btn {
+      color: #9e9ea8;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+    }
+    .tool-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.065);
+      color: #f4f4f6;
+    }
+    .tool-btn.active {
+      background: rgba(255, 255, 255, 0.095);
+      border-color: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+    }
+    .tool-btn:disabled {
+      opacity: 0.32;
+      cursor: not-allowed;
+    }
+
+    /* File Grid Items */
+    .file-card {
+      border: 1px solid transparent;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .file-card:hover {
+      background: rgba(255, 255, 255, 0.042);
+      border-color: rgba(255, 255, 255, 0.075);
+    }
+    .file-card.selected {
+      background: rgba(255, 255, 255, 0.085);
+      border-color: rgba(255, 255, 255, 0.18);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    }
+
+    /* Ruhige Listen-Zeilen wie im Referenz-Screenshot */
+    .list-row {
+      border-bottom: 1px solid rgba(255, 255, 255, 0.032);
+      transition: background 0.13s ease;
+      position: relative;
+    }
+    .list-row:hover {
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .list-row.selected {
+      background: rgba(255, 255, 255, 0.085);
+    }
+    .list-row.selected::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 6px;
+      bottom: 6px;
+      width: 2.5px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.72);
+    }
+    .list-row .row-actions {
+      opacity: 0;
+      transition: opacity 0.14s ease;
+    }
+    .list-row:hover .row-actions,
+    .list-row.selected .row-actions {
+      opacity: 1;
+    }
+
+    /* Ruhige Drop-Zone Highlights (Silber-Glas statt Neon-Blau) */
+    .drop-target-active {
+      background: rgba(255, 255, 255, 0.11) !important;
+      border-color: rgba(255, 255, 255, 0.32) !important;
+      box-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.18),
+        0 8px 24px -8px rgba(0, 0, 0, 0.7) !important;
+    }
+
+    .pane-drop-active {
+      box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.28), inset 0 0 42px rgba(255, 255, 255, 0.045) !important;
+      background: rgba(255, 255, 255, 0.025) !important;
+    }
+
+    .drop-absorb-pulse {
+      animation: absorbPulse 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes absorbPulse {
+      0% { transform: scale(1); }
+      40% { transform: scale(1.06); box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25); }
+      100% { transform: scale(1); }
+    }
+
+    @keyframes landPop {
+      0% { opacity: 0; transform: scale(0.92) translateY(4px); }
+      100% { opacity: 1; transform: scale(1) translateY(0); }
+    }
+    .item-land-pop {
+      animation: landPop 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    /* Tree-View Pfeil & sanfte Aufklapp-Animation */
+    .tree-chevron {
+      transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), color 0.15s ease, background 0.15s ease;
+    }
+    .tree-chevron.expanded {
+      transform: rotate(90deg);
+      color: #e4e4e7;
+    }
+    @keyframes treeSlideIn {
+      0% { opacity: 0; transform: translateY(-3px); }
+      100% { opacity: 1; transform: translateY(0); }
+    }
+    .tree-child-row {
+      animation: treeSlideIn 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    /* Zentrierter Drag-Ghost */
+    #drag-ghost {
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 9999;
+      pointer-events: none;
+      opacity: 0;
+      will-change: transform, opacity;
+      transition: opacity 0.14s ease;
+    }
+    #drag-ghost.visible {
+      opacity: 1;
+    }
+    #drag-ghost.absorbing {
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+    }
+
+    /* Ruhige Marquee-Auswahl */
+    #marquee-box {
+      position: fixed;
+      z-index: 50;
+      pointer-events: none;
+      border: 1px solid rgba(255, 255, 255, 0.32);
+      background: rgba(255, 255, 255, 0.07);
+      border-radius: 6px;
+      backdrop-filter: blur(2px);
+      display: none;
+    }
+
+    /* Dezente Scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.11);
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.22);
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .dragging-source {
+      opacity: 0.32;
+      transform: scale(0.96);
+    }
+
+    /* Cleane, ruhige Loading- / Transfer-Bar */
+    @keyframes transferIn {
+      0% { opacity: 0; transform: translateY(10px) scale(0.97); }
+      100% { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes progressShimmer {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(220%); }
+    }
+    .transfer-card {
+      background: rgba(20, 20, 24, 0.92);
+      backdrop-filter: blur(22px) saturate(120%);
+      -webkit-backdrop-filter: blur(22px) saturate(120%);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      box-shadow:
+        0 18px 44px -12px rgba(0, 0, 0, 0.8),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      animation: transferIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+    .transfer-bar-fill {
+      background: linear-gradient(90deg, rgba(228, 228, 231, 0.72) 0%, rgba(255, 255, 255, 0.96) 100%);
+      position: relative;
+      overflow: hidden;
+    }
+    .transfer-bar-fill::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 45%;
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.65), transparent);
+      animation: progressShimmer 1.15s ease-in-out infinite;
+    }
+    .transfer-bar-fill.done::after {
+      display: none;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex items-center justify-center p-0 sm:p-3 lg:p-4 overflow-hidden">
+  <!-- Ruhiger Hintergrund -->
+  <div class="ambient-backdrop"></div>
+  <div class="ambient-wave"></div>
+
+  <!-- Hauptfenster -->
+  <div class="plasma-window w-full h-full sm:rounded-2xl flex flex-col overflow-hidden">
+
+    <!-- 1. TOP TAB BAR (wie im Referenz-Screenshot) -->
+    <header class="h-11 px-3 flex items-center justify-between border-b border-white/[0.06] shrink-0">
+      <div class="flex items-center gap-1.5 min-w-0 flex-1">
+        <!-- Sidebar Toggle -->
+        <button onclick="toggleSidebar()" title="Sidebar ein-/ausblenden" class="tool-btn w-8 h-7 rounded-lg flex items-center justify-center shrink-0">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+            <path d="M9 4v16"></path>
+          </svg>
+        </button>
+
+        <!-- Tabs -->
+        <div id="tabs-container" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1"></div>
+
+        <!-- Neuer Tab -->
+        <button onclick="addTab()" title="Neuer Tab" class="tool-btn w-7 h-7 rounded-full flex items-center justify-center shrink-0 border border-white/[0.08] bg-white/[0.03]">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-linecap="round"></path></svg>
+        </button>
+      </div>
+
+      <!-- Rechts: Settings & Window Controls -->
+      <div class="flex items-center gap-1 shrink-0 ml-2 text-zinc-400">
+        <button onclick="openSettingsInfo()" title="Einstellungen" class="w-8 h-7 rounded-lg hover:bg-white/[0.06] hover:text-zinc-200 flex items-center justify-center transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33h.01a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v.01a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+        </button>
+        <div class="hidden md:flex items-center gap-0.5">
+          <button onclick="showToast('Minimiert')" class="w-8 h-7 rounded-lg hover:bg-white/[0.06] flex items-center justify-center transition">
+            <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M5 12h14" stroke-linecap="round"></path></svg>
+          </button>
+          <button onclick="showToast('Maximiert')" class="w-8 h-7 rounded-lg hover:bg-white/[0.06] flex items-center justify-center transition">
+            <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>
+          </button>
+          <button onclick="showToast('Fenster schließen')" class="w-8 h-7 rounded-lg hover:bg-red-500/20 hover:text-red-300 flex items-center justify-center transition">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round"></path></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 2. NAVIGATION & ADRESSLEISTE -->
+    <div class="px-3 py-2 flex items-center gap-2 border-b border-white/[0.055] shrink-0">
+      <!-- Navigationspfeile -->
+      <div class="flex items-center gap-0.5 shrink-0">
+        <button id="btn-back" onclick="navigateBack()" title="Zurück (Alt+←)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+        <button id="btn-forward" onclick="navigateForward()" title="Vorwärts (Alt+→)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+        <button id="btn-up" onclick="navigateUp()" title="Eine Ebene höher (Backspace)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+        <button onclick="refreshView()" title="Aktualisieren (F5)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.1 5.4M20 4v7h-7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+      </div>
+
+      <!-- Adressleiste (Einfachklick oder Ctrl+L zum Bearbeiten) -->
+      <div class="relative flex-1 min-w-0">
+        <div id="address-shell" onclick="handleAddressShellClick(event)"
+          class="glass-surface h-9 rounded-full px-3 flex items-center justify-between gap-2 cursor-text hover:border-white/[0.12] transition-colors">
+          <div class="flex items-center gap-1.5 min-w-0 flex-1">
+            <button onclick="event.stopPropagation(); navigateTo('C:\\Users\\zkxkx');" title="Home" class="text-zinc-400 hover:text-zinc-100 transition shrink-0">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
+                <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6.5h-5V21H4a1 1 0 01-1-1v-9.5z" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <div id="breadcrumb-bar" class="flex items-center min-w-0 overflow-x-auto no-scrollbar text-[12.5px]"></div>
+            <input id="address-input" type="text" placeholder="Pfad eingeben (z. B. C:\Users\zkxkx\Downloads)..."
+              class="hidden w-full bg-transparent text-[12.5px] font-mono text-zinc-100 placeholder-zinc-500 outline-none" />
+          </div>
+
+          <div class="flex items-center gap-1 shrink-0">
+            <button onclick="event.stopPropagation(); enterAddressEditMode();" title="Pfad bearbeiten (Ctrl+L)" class="w-6 h-6 rounded-full hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-200 flex items-center justify-center transition">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4L16.5 3.5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+            <button id="fav-btn" onclick="event.stopPropagation(); toggleFavoriteCurrent();" title="Als Favorit speichern" class="w-6 h-6 rounded-full hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-200 flex items-center justify-center transition">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.27 5.82.85-4.21 4.1.99 5.8L12 16.77l-5.2 2.75.99-5.8-4.21-4.1 5.82-.85L12 3.5z" stroke-linejoin="round"></path></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Autocomplete Dropdown für Pfad-Eingabe -->
+        <div id="path-suggestions" class="hidden absolute left-0 right-0 top-10 z-50 rounded-xl bg-[#141417]/95 backdrop-blur-xl border border-white/[0.11] shadow-2xl py-1.5 max-h-60 overflow-y-auto"></div>
+      </div>
+
+      <!-- Ordner-Filter + Spotlight -->
+      <div class="hidden md:flex items-center gap-1.5 shrink-0">
+        <div class="glass-surface h-9 rounded-full px-3 flex items-center gap-2 w-48 lg:w-56 focus-within:border-white/[0.18] transition-colors">
+          <svg class="w-3.5 h-3.5 text-zinc-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5" stroke-linecap="round"></path></svg>
+          <input id="filter-input" type="text" oninput="setSearchQuery(this.value)" placeholder="Filter folder..." class="w-full bg-transparent text-[12.5px] text-zinc-200 placeholder-zinc-500 outline-none" />
+          <button id="clear-filter-btn" onclick="clearSearchQuery()" class="hidden text-zinc-500 hover:text-zinc-200 text-xs">✕</button>
+        </div>
+
+        <button onclick="openSpotlight()" title="Plasma Index / Spotlight (Ctrl+K)" class="tool-btn h-9 px-2.5 rounded-full glass-surface text-[11.5px] font-medium flex items-center gap-1.5">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6" stroke-linecap="round"></path></svg>
+          <span class="hidden xl:inline">Index</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 3. HAUPTBEREICH: SIDEBAR + CONTENT -->
+    <div class="flex-1 flex min-h-0 overflow-hidden">
+
+      <!-- LINKE SIDEBAR (ruhig, mit Ordner-Icons für Desktop, Downloads, Documents usw.) -->
+      <aside id="sidebar" class="w-56 shrink-0 border-r border-white/[0.055] flex flex-col justify-between bg-black/[0.14] transition-all duration-200 overflow-hidden">
+        <div class="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+          <!-- Home -->
+          <div class="space-y-0.5">
+            <button data-drop-path="C:\Users\zkxkx" onclick="navigateTo('C:\\Users\\zkxkx')" id="nav-home"
+              class="sidebar-item w-full flex items-center gap-2.5 px-3 py-2 rounded-full text-[13px] text-zinc-300">
+              <svg class="w-4 h-4 text-[#a79bc8] shrink-0" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
+                <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6.5h-5V21H4a1 1 0 01-1-1v-9.5z" stroke-linejoin="round"></path>
+              </svg>
+              <span class="truncate font-medium">Home</span>
+            </button>
+          </div>
+
+          <!-- Pinned / Quick Access mit Ordner-Icons -->
+          <div>
+            <div class="px-3 mb-1.5 text-[11px] font-medium text-zinc-500 tracking-wide">Pinned</div>
+            <div id="sec-quick" class="space-y-0.5"></div>
+          </div>
+
+          <!-- Favoriten (einklappbar) -->
+          <div class="pt-1 border-t border-white/[0.045]">
+            <button onclick="toggleSidebarSection('favorites')" class="w-full px-3 py-1 flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+              <span>Favorites</span>
+              <span id="chev-favorites" class="text-[10px] transition-transform">▸</span>
+            </button>
+            <div id="sec-favorites" class="hidden mt-1 space-y-0.5"></div>
+          </div>
+
+          <!-- Papierkorb -->
+          <div class="pt-1 border-t border-white/[0.045]">
+            <button data-drop-trash="true" onclick="navigateTo('Recycle Bin')" id="nav-trash"
+              class="sidebar-item w-full flex items-center justify-between px-3 py-2 rounded-full text-[13px] text-zinc-400">
+              <span class="flex items-center gap-2.5 min-w-0">
+                <svg class="w-4 h-4 text-zinc-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24">
+                  <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a1.5 1.5 0 001.5 1.4h7A1.5 1.5 0 0017 20l1-13M9 7V4.5A1.5 1.5 0 0110.5 3h3A1.5 1.5 0 0115 4.5V7" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span class="truncate">Recycle Bin</span>
+              </span>
+              <span id="trash-count" class="text-[11px] text-zinc-500 tabular-nums"></span>
+            </button>
+          </div>
+
+          <!-- Sehr dezente Laufwerke -->
+          <div class="pt-1 border-t border-white/[0.045]">
+            <div class="px-3 mb-1.5 text-[11px] font-medium text-zinc-500 tracking-wide">Drives</div>
+            <div class="space-y-1">
+              <button data-drop-path="C:\Users\zkxkx" onclick="navigateTo('C:\\Users\\zkxkx')"
+                class="sidebar-item w-full px-3 py-1.5 rounded-xl text-left">
+                <div class="flex items-center justify-between text-[12px] text-zinc-300">
+                  <span class="flex items-center gap-2 truncate">
+                    <svg class="w-3.5 h-3.5 text-zinc-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2.5"></rect><path d="M7 14h2" stroke-linecap="round"></path></svg>
+                    <span class="truncate">Local Disk (C:)</span>
+                  </span>
+                  <span class="text-[10px] text-zinc-500">NTFS</span>
+                </div>
+                <div class="mt-1.5 h-[2px] w-full rounded-full bg-white/[0.08] overflow-hidden">
+                  <div class="h-full rounded-full bg-zinc-300/70" style="width: 81%"></div>
+                </div>
+                <div class="mt-1 flex items-center justify-between text-[10px] text-zinc-500 tabular-nums">
+                  <span>85.1 GB frei</span>
+                  <span>464 GB</span>
+                </div>
+              </button>
+
+              <button data-drop-path="D:\Projects\Plasma" onclick="navigateTo('D:\\Projects\\Plasma')"
+                class="sidebar-item w-full px-3 py-1.5 rounded-xl text-left">
+                <div class="flex items-center justify-between text-[12px] text-zinc-300">
+                  <span class="flex items-center gap-2 truncate">
+                    <svg class="w-3.5 h-3.5 text-zinc-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2.5"></rect><path d="M7 14h2" stroke-linecap="round"></path></svg>
+                    <span class="truncate">SATA SSD (D:)</span>
+                  </span>
+                  <span class="text-[10px] text-zinc-500">NTFS</span>
+                </div>
+                <div class="mt-1.5 h-[2px] w-full rounded-full bg-white/[0.08] overflow-hidden">
+                  <div class="h-full rounded-full bg-zinc-400/65" style="width: 89%"></div>
+                </div>
+                <div class="mt-1 flex items-center justify-between text-[10px] text-zinc-500 tabular-nums">
+                  <span>97.9 GB frei</span>
+                  <span>931 GB</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Ruhige, einklappbare Power-User-Sektionen (Network, Remote, Tags, Cloud, Linux) -->
+          <div class="pt-1 border-t border-white/[0.045] space-y-0.5">
+            <div>
+              <button onclick="toggleSidebarSection('network')" class="w-full px-3 py-1.5 rounded-lg hover:bg-white/[0.03] flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+                <span class="flex items-center gap-1.5"><span id="chev-network" class="text-[10px] transition-transform">▸</span> Network</span>
+                <span class="text-zinc-600">+</span>
+              </button>
+              <div id="sec-network" class="hidden pl-2 mt-0.5 space-y-0.5">
+                <button onclick="navigateTo('\\\\NAS-Home\\Media')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"></rect><rect x="3" y="14" width="18" height="6" rx="1.5"></rect></svg>
+                  <span class="truncate">NAS-Home</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <button onclick="toggleSidebarSection('remote')" class="w-full px-3 py-1.5 rounded-lg hover:bg-white/[0.03] flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+                <span class="flex items-center gap-1.5"><span id="chev-remote" class="text-[10px] transition-transform">▸</span> Remote</span>
+                <span class="text-zinc-600">+</span>
+              </button>
+              <div id="sec-remote" class="hidden pl-2 mt-0.5 space-y-0.5">
+                <button onclick="navigateTo('sftp://hetzner-dev/srv')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"></path></svg>
+                  <span class="truncate">hetzner-dev (SFTP)</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <button onclick="toggleSidebarSection('tags')" class="w-full px-3 py-1.5 rounded-lg hover:bg-white/[0.03] flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+                <span class="flex items-center gap-1.5"><span id="chev-tags" class="text-[10px] transition-transform">▸</span> Tags</span>
+              </button>
+              <div id="sec-tags" class="hidden pl-2 mt-0.5 space-y-0.5">
+                <button onclick="setExtFilter('.json')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <span class="w-2 h-2 rounded-full bg-amber-300/70"></span><span>Configs</span>
+                </button>
+                <button onclick="setExtFilter('.mp4')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <span class="w-2 h-2 rounded-full bg-zinc-300/70"></span><span>Media</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <button onclick="toggleSidebarSection('cloud')" class="w-full px-3 py-1.5 rounded-lg hover:bg-white/[0.03] flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+                <span class="flex items-center gap-1.5"><span id="chev-cloud" class="text-[10px] transition-transform">▸</span> Cloud Storage</span>
+              </button>
+              <div id="sec-cloud" class="hidden pl-2 mt-0.5 space-y-0.5">
+                <button onclick="navigateTo('Cloud:\\OneDrive')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6.5 19h11a4 4 0 00.8-7.92A5.5 5.5 0 007.6 9.2 3.5 3.5 0 006.5 19z" stroke-linejoin="round"></path></svg>
+                  <span class="truncate">OneDrive</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <button onclick="toggleSidebarSection('linux')" class="w-full px-3 py-1.5 rounded-lg hover:bg-white/[0.03] flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 tracking-wide transition">
+                <span class="flex items-center gap-1.5"><span id="chev-linux" class="text-[10px] transition-transform">▸</span> Linux</span>
+              </button>
+              <div id="sec-linux" class="hidden pl-2 mt-0.5 space-y-0.5">
+                <button onclick="navigateTo('\\\\wsl$\\Ubuntu\\home\\zkxkx')" class="sidebar-item w-full flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-zinc-400">
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><path d="M4 17l6-5-6-5M12 19h8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                  <span class="truncate">Ubuntu (WSL)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Settings ganz unten wie im Referenz-Screenshot -->
+        <div class="p-2.5 border-t border-white/[0.05]">
+          <button onclick="toggleFolderStyle()" title="Ordner-Stil wechseln (Warm / Obsidian)"
+            class="sidebar-item w-full flex items-center justify-between px-3 py-2 rounded-full text-[13px] text-zinc-400 hover:text-zinc-200">
+            <span class="flex items-center gap-2.5">
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33h.01a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v.01a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span>Settings</span>
+            </span>
+            <span id="folder-style-label" class="text-[10px] text-zinc-500">Warm</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- RECHTER HAUPTBEREICH -->
+      <main class="flex-1 flex flex-col min-w-0 overflow-hidden">
+
+        <!-- RUHIGE COMMAND TOOLBAR (1:1 Funktionsumfang im ruhigen Obsidian-Stil) -->
+        <div class="px-4 py-2 flex items-center justify-between gap-2 border-b border-white/[0.05] shrink-0">
+          <!-- Linke Aktionen + Inline-Sortierung -->
+          <div class="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
+            <button onclick="openNewItemModal('folder')" class="tool-btn h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-200 shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v8M8 12h8" stroke-linecap="round"></path></svg>
+              <span>New</span>
+            </button>
+            <button onclick="openNewItemModal('file')" title="Neue Datei erstellen" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z" stroke-linejoin="round"></path><path d="M14 3v5h5M12 11v6M9 14h6" stroke-linecap="round"></path></svg>
+            </button>
+
+            <div class="w-px h-4 bg-white/[0.08] mx-1 shrink-0"></div>
+
+            <button id="btn-cut" onclick="clipboardAction('cut')" title="Ausschneiden (Ctrl+X)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.5"></circle><circle cx="18" cy="18" r="2.5"></circle><path d="M7.8 16.2L17 5M16.2 16.2L7 5" stroke-linecap="round"></path></svg>
+            </button>
+            <button id="btn-copy" onclick="clipboardAction('copy')" title="Kopieren (Ctrl+C)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1" stroke-linecap="round"></path></svg>
+            </button>
+            <button id="btn-paste" onclick="pasteClipboard()" title="Einfügen (Ctrl+V)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2"></rect><path d="M9 5V4a1 1 0 011-1h4a1 1 0 011 1v1" stroke-linecap="round"></path></svg>
+            </button>
+            <button id="btn-rename" onclick="renameSelected()" title="Umbenennen (F2)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4L16.5 3.5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+
+            <div class="w-px h-4 bg-white/[0.08] mx-1 shrink-0"></div>
+
+            <button id="btn-undo" onclick="undoLastAction()" title="Rückgängig (Ctrl+Z)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+            <button id="btn-redo" onclick="redoLastAction()" title="Wiederholen (Ctrl+Y)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 000 12h3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+
+            <!-- History Popover -->
+            <div class="relative shrink-0">
+              <button id="btn-history" onclick="event.stopPropagation(); toggleHistoryPopover();" title="Verlauf" class="tool-btn h-8 px-2 rounded-lg text-[12px] flex items-center gap-1.5">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                <span class="hidden 2xl:inline">History</span>
+              </button>
+              <div id="history-popover" class="hidden fixed sm:absolute left-4 sm:left-0 top-24 sm:top-9 z-[80] w-64 rounded-xl bg-[#151519]/95 backdrop-blur-xl border border-white/[0.11] shadow-2xl p-1.5">
+                <div class="px-2.5 py-1 text-[10.5px] font-medium text-zinc-500 uppercase tracking-wider">Zuletzt besucht</div>
+                <div id="history-list" class="max-h-52 overflow-y-auto space-y-0.5 mt-0.5"></div>
+              </div>
+            </div>
+
+            <button id="btn-delete" onclick="deleteSelected()" title="Löschen (Entf)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a1.5 1.5 0 001.5 1.4h7A1.5 1.5 0 0017 20l1-13M9 7V4.5A1.5 1.5 0 0110.5 3h3A1.5 1.5 0 0115 4.5V7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+            <button id="btn-extract" onclick="exportOrExtractSelected()" title="Entpacken / Exportieren" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+
+            <div class="hidden xl:block w-px h-4 bg-white/[0.08] mx-1 shrink-0"></div>
+
+            <!-- Direkte Inline-Sortierung (Name / Date / Type / Size) -->
+            <div class="hidden xl:flex items-center gap-0.5 shrink-0">
+              <button onclick="setSort('name')" data-sort-btn="name" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1">
+                <span>Name</span><span data-sort-mark="name" class="text-[10px] text-zinc-400"></span>
+              </button>
+              <button onclick="setSort('date')" data-sort-btn="date" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1">
+                <span>Date</span><span data-sort-mark="date" class="text-[10px] text-zinc-400"></span>
+              </button>
+              <button onclick="setSort('type')" data-sort-btn="type" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1">
+                <span>Type</span><span data-sort-mark="type" class="text-[10px] text-zinc-400"></span>
+              </button>
+              <button onclick="setSort('size')" data-sort-btn="size" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1">
+                <span>Size</span><span data-sort-mark="size" class="text-[10px] text-zinc-400"></span>
+              </button>
+            </div>
+
+            <!-- Kompaktes Sort-Menü für schmalere Fenster -->
+            <div class="relative xl:hidden shrink-0">
+              <button id="btn-sort" onclick="event.stopPropagation(); toggleSortPopover();" title="Sortieren" class="tool-btn h-8 px-2 rounded-lg text-[12px] flex items-center gap-1">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M7 4v16M7 4l-3 3M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                <span id="sort-btn-label" class="hidden sm:inline">Name</span>
+              </button>
+              <div id="sort-popover" class="hidden fixed sm:absolute left-4 sm:left-0 top-24 sm:top-9 z-[80] w-40 rounded-xl bg-[#151519]/95 backdrop-blur-xl border border-white/[0.11] shadow-2xl p-1 text-[12px]">
+                <button onclick="setSort('name'); closePopovers();" class="w-full px-2.5 py-1.5 rounded-lg text-left text-zinc-300 hover:bg-white/[0.07] flex justify-between"><span>Name</span><span data-sort-mark="name" class="text-zinc-500"></span></button>
+                <button onclick="setSort('date'); closePopovers();" class="w-full px-2.5 py-1.5 rounded-lg text-left text-zinc-300 hover:bg-white/[0.07] flex justify-between"><span>Date</span><span data-sort-mark="date" class="text-zinc-500"></span></button>
+                <button onclick="setSort('type'); closePopovers();" class="w-full px-2.5 py-1.5 rounded-lg text-left text-zinc-300 hover:bg-white/[0.07] flex justify-between"><span>Type</span><span data-sort-mark="type" class="text-zinc-500"></span></button>
+                <button onclick="setSort('size'); closePopovers();" class="w-full px-2.5 py-1.5 rounded-lg text-left text-zinc-300 hover:bg-white/[0.07] flex justify-between"><span>Size</span><span data-sort-mark="size" class="text-zinc-500"></span></button>
+              </div>
+            </div>
+
+            <!-- Group Toggle -->
+            <button id="btn-group" onclick="toggleGroup()" title="Nach Typ gruppieren" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5 shrink-0">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h14" stroke-linecap="round"></path></svg>
+              <span class="hidden lg:inline">Group</span>
+            </button>
+          </div>
+
+          <!-- Rechte View-, Panel- & Utility-Controls -->
+          <div class="flex items-center gap-1 shrink-0">
+            <!-- Details / Grid Toggle -->
+            <button id="btn-view-mode" onclick="toggleViewMode()" title="Ansicht wechseln (Details / Grid)" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5">
+              <svg id="view-mode-icon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"></svg>
+              <span id="view-mode-label" class="hidden sm:inline">Details</span>
+            </button>
+
+            <!-- Grid-Größe (S / M / L / XL im Grid-Modus) -->
+            <div id="grid-size-group" class="hidden items-center bg-white/[0.03] border border-white/[0.06] rounded-lg p-0.5 text-[11px]">
+              <button onclick="setGridSize('S')" data-size="S" class="size-btn px-1.5 py-0.5 rounded text-zinc-400 hover:text-white">S</button>
+              <button onclick="setGridSize('M')" data-size="M" class="size-btn px-1.5 py-0.5 rounded text-zinc-400 hover:text-white">M</button>
+              <button onclick="setGridSize('L')" data-size="L" class="size-btn px-1.5 py-0.5 rounded text-zinc-400 hover:text-white">L</button>
+              <button onclick="setGridSize('XL')" data-size="XL" class="size-btn px-1.5 py-0.5 rounded text-zinc-400 hover:text-white">XL</button>
+            </div>
+
+            <button id="btn-hidden" onclick="toggleHidden()" title="Versteckte Dateien (Dotfiles)" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+              <span class="hidden lg:inline">Hidden</span>
+            </button>
+
+            <button id="btn-sidebar" onclick="toggleSidebar()" title="Sidebar ein-/ausblenden" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg>
+              <span class="hidden lg:inline">Sidebar</span>
+            </button>
+
+            <button id="btn-preview" onclick="togglePreview()" title="Vorschau-Inspektor (Space)" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16"></path></svg>
+              <span class="hidden xl:inline">Preview</span>
+            </button>
+
+            <button id="btn-dual" onclick="toggleDual()" title="Dual-Pane umschalten" class="tool-btn h-8 px-2.5 rounded-lg text-[12px] flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M12 4v16"></path></svg>
+              <span class="hidden lg:inline">Dual</span>
+            </button>
+
+            <div class="hidden sm:block w-px h-4 bg-white/[0.08] mx-0.5"></div>
+
+            <!-- 3 rechte Utility-Icons: Galerie, Datei-Info (i), Ordner-Stil/Theme -->
+            <button id="btn-gallery" onclick="toggleGalleryMode()" title="Medien-Galerie (XL Grid)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="8.5" cy="9.5" r="1.5"></circle><path d="M21 16l-5-5-4 4-2.5-2.5L3 19" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+            <button id="btn-info" onclick="togglePreview()" title="Eigenschaften & Datei-Info" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 16v-4M12 8h.01" stroke-linecap="round"></path></svg>
+            </button>
+            <button id="btn-theme-quick" onclick="toggleFolderStyle()" title="Ordner-Stil wechseln (Warm / Obsidian)" class="tool-btn w-8 h-8 rounded-lg flex items-center justify-center">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke-linecap="round"></path></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- DEZENTE EXTENSION-FILTER-LEISTE -->
+        <div id="extension-filter-bar" class="px-4 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-white/[0.04] shrink-0"></div>
+
+        <!-- FILE CANVAS + DUAL PANE + INSPECTOR -->
+        <div class="flex-1 flex min-h-0 overflow-hidden relative">
+
+          <!-- PRIMÄRES PANE -->
+          <section id="primary-pane" data-pane-drop="primary" class="flex-1 flex flex-col min-w-0 overflow-hidden transition-all duration-200">
+            <div id="file-canvas" class="flex-1 overflow-y-auto px-3 sm:px-4 py-2 relative"></div>
+          </section>
+
+          <!-- DUAL PANE (optional, symmetrisches Drag & Drop) -->
+          <section id="dual-pane" data-pane-drop="dual" class="hidden w-[42%] max-w-lg border-l border-white/[0.06] bg-black/[0.16] flex-col min-w-0 overflow-hidden transition-all duration-200">
+            <div class="px-3.5 py-2 border-b border-white/[0.05] flex items-center justify-between shrink-0">
+              <div class="flex items-center gap-2 min-w-0">
+                <svg class="w-3.5 h-3.5 text-zinc-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"></path></svg>
+                <span class="text-[12px] font-medium text-zinc-200 truncate">D:\Projects\Plasma</span>
+              </div>
+              <button onclick="toggleDual()" class="text-zinc-500 hover:text-zinc-200 text-xs px-1.5 py-0.5 rounded hover:bg-white/[0.06]">✕</button>
+            </div>
+            <div id="dual-canvas" class="flex-1 overflow-y-auto p-3 space-y-1"></div>
+          </section>
+
+          <!-- VORSCHAU-INSPEKTOR -->
+          <aside id="inspector" class="hidden w-72 shrink-0 border-l border-white/[0.06] bg-black/[0.2] flex-col overflow-y-auto p-4">
+            <div id="inspector-content" class="space-y-4"></div>
+          </aside>
+        </div>
+
+        <!-- RUHIGE STATUSBAR -->
+        <footer class="h-8 px-4 border-t border-white/[0.055] flex items-center justify-between text-[11.5px] text-zinc-500 shrink-0">
+          <div class="flex items-center gap-3 min-w-0">
+            <span id="status-count" class="tabular-nums text-zinc-400">0 items</span>
+            <span id="status-selected" class="hidden text-zinc-300 tabular-nums"></span>
+            <span id="status-path" class="hidden md:inline truncate font-mono text-[11px] text-zinc-500"></span>
+          </div>
+          <div class="flex items-center gap-3 shrink-0">
+            <span id="status-message" class="hidden sm:inline text-[11px] text-zinc-500 truncate max-w-[260px]">Drag & Drop · Space Vorschau · Ctrl+K</span>
+            <span id="status-ready" class="flex items-center gap-1.5 text-zinc-400">
+              <svg class="w-3.5 h-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 9h4M7 13h10M7 17h6" stroke-linecap="round"></path></svg>
+              <span id="status-ready-label">Ready</span>
+            </span>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <!-- ZENTRIERTER DRAG-GHOST -->
+  <div id="drag-ghost"></div>
+
+  <!-- MARQUEE AUSWAHLRAHMEN -->
+  <div id="marquee-box"></div>
+
+  <!-- KONTEXTMENÜ -->
+  <div id="context-menu" class="hidden fixed z-[900] w-48 rounded-xl bg-[#16161a]/95 backdrop-blur-xl border border-white/[0.11] shadow-2xl py-1.5 text-[12.5px] text-zinc-200">
+    <button onclick="ctxAction('open')" class="w-full px-3 py-1.5 text-left hover:bg-white/[0.07] flex items-center justify-between">
+      <span>Öffnen</span><span class="text-[10px] text-zinc-500">Enter</span>
+    </button>
+    <button onclick="ctxAction('preview')" class="w-full px-3 py-1.5 text-left hover:bg-white/[0.07] flex items-center justify-between">
+      <span>Vorschau</span><span class="text-[10px] text-zinc-500">Space</span>
+    </button>
+    <div class="my-1 border-t border-white/[0.06]"></div>
+    <button onclick="ctxAction('copy')" class="w-full px-3 py-1.5 text-left hover:bg-white/[0.07] flex items-center justify-between">
+      <span>Kopieren</span><span class="text-[10px] text-zinc-500">Ctrl+C</span>
+    </button>
+    <button onclick="ctxAction('cut')" class="w-full px-3 py-1.5 text-left hover:bg-white/[0.07] flex items-center justify-between">
+      <span>Ausschneiden</span><span class="text-[10px] text-zinc-500">Ctrl+X</span>
+    </button>
+    <button onclick="ctxAction('rename')" class="w-full px-3 py-1.5 text-left hover:bg-white/[0.07] flex items-center justify-between">
+      <span>Umbenennen</span><span class="text-[10px] text-zinc-500">F2</span>
+    </button>
+    <div class="my-1 border-t border-white/[0.06]"></div>
+    <button onclick="ctxAction('delete')" class="w-full px-3 py-1.5 text-left hover:bg-red-500/15 text-red-300 flex items-center justify-between">
+      <span>Löschen</span><span class="text-[10px] text-red-400/70">Entf</span>
+    </button>
+  </div>
+
+  <!-- SPOTLIGHT MODAL (Ctrl+K) -->
+  <div id="spotlight-modal" class="hidden fixed inset-0 z-[950] bg-black/60 backdrop-blur-sm flex items-start justify-center pt-[14vh] px-4">
+    <div class="w-full max-w-xl rounded-2xl bg-[#141418]/95 border border-white/[0.12] shadow-2xl overflow-hidden">
+      <div class="px-4 py-3 flex items-center gap-3 border-b border-white/[0.07]">
+        <svg class="w-4 h-4 text-zinc-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5" stroke-linecap="round"></path></svg>
+        <input id="spotlight-input" type="text" oninput="renderSpotlightResults(this.value)" placeholder="Dateien, Ordner oder Pfade in Plasma durchsuchen..." class="flex-1 bg-transparent text-[14px] text-zinc-100 placeholder-zinc-500 outline-none" />
+        <span class="text-[11px] text-zinc-500 px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.07]">ESC</span>
+      </div>
+      <div id="spotlight-results" class="max-h-72 overflow-y-auto p-2 space-y-0.5"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: NEUER ORDNER / NEUE DATEI / UMBENENNEN -->
+  <div id="input-modal" class="hidden fixed inset-0 z-[960] bg-black/60 backdrop-blur-sm flex items-center justify-center px-4">
+    <div class="w-full max-w-sm rounded-2xl bg-[#151519] border border-white/[0.12] shadow-2xl p-5 space-y-4">
+      <h3 id="input-modal-title" class="text-[14px] font-medium text-zinc-100">Neuer Ordner</h3>
+      <input id="input-modal-field" type="text" class="w-full h-10 px-3 rounded-xl bg-white/[0.04] border border-white/[0.12] text-[13px] text-zinc-100 outline-none focus:border-white/[0.28]" />
+      <div class="flex items-center justify-end gap-2">
+        <button onclick="closeInputModal()" class="px-3.5 py-1.5 rounded-lg text-[12.5px] text-zinc-400 hover:bg-white/[0.06]">Abbrechen</button>
+        <button onclick="confirmInputModal()" class="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-white/[0.13] hover:bg-white/[0.2] text-white border border-white/[0.14]">Speichern</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TRANSFER / TOAST DOCK -->
+  <div id="toast-dock" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-[980] pointer-events-none flex flex-col items-center gap-2"></div>
+
+  <!-- CLEANES LOADING / TRANSFER DOCK (unten rechts über der Statusbar) -->
+  <div id="transfer-dock" class="fixed bottom-11 right-4 sm:right-6 z-[975] w-[calc(100vw-2rem)] max-w-[320px] flex flex-col gap-2 pointer-events-none"></div>
+
+  <script>
+    // =========================================================================
+    // 1. REALISTISCHE DATEN & MEDIEN-VORSCHAUEN (SVG-Data-Thumbnails ohne externe URLs)
+    // =========================================================================
+    function createMediaThumb(kind, accentA, accentB, title) {
+      const svg = `
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200">
+          <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="${accentA}"/>
+              <stop offset="100%" stop-color="${accentB}"/>
+            </linearGradient>
+          </defs>
+          <rect width="320" height="200" fill="#111115"/>
+          <rect width="320" height="200" fill="url(#g)" opacity="0.52"/>
+          <circle cx="245" cy="54" r="68" fill="${accentB}" opacity="0.22"/>
+          <path d="M0 155 Q85 110 170 142 T320 120 L320 200 L0 200 Z" fill="#09090b" opacity="0.58"/>
+          <text x="18" y="182" fill="rgba(255,255,255,0.72)" font-family="Inter, sans-serif" font-size="13" font-weight="500">${title}</text>
+        </svg>`;
+      return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    }
+
+    const THUMBS = {
+      cover: createMediaThumb('img', '#27272a', '#6366f1', 'cover-art.png'),
+      trailer: createMediaThumb('vid', '#18181b', '#38bdf8', 'launch-trailer.mp4'),
+      setup: createMediaThumb('img', '#1f2937', '#a78bfa', 'desk-setup.webp'),
+      reel: createMediaThumb('vid', '#1c1917', '#f59e0b', 'plasma-demo.mp4'),
+      wallpaper: createMediaThumb('img', '#18181b', '#94a3b8', 'obsidian-wave.png'),
+    };
+
+    const INITIAL_FS = {
+      'C:\\Users\\zkxkx': {
+        label: 'zkxkx',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'Users', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' }
+        ],
+        items: [
+          { name: 'Desktop', type: 'folder', sizeBytes: 6660000000, sizeLabel: '6.66 GB', modified: '2 h ago', kind: 'File folder' },
+          { name: 'Documents', type: 'folder', sizeBytes: 39700000000, sizeLabel: '39.7 GB', modified: '5 d ago', kind: 'File folder' },
+          { name: 'Downloads', type: 'folder', sizeBytes: 1760000000, sizeLabel: '1.76 GB', modified: '1 h ago', kind: 'File folder' },
+          { name: 'Pictures', type: 'folder', sizeBytes: 401000000, sizeLabel: '401 MB', modified: '3 d ago', kind: 'File folder' },
+          { name: 'Music', type: 'folder', sizeBytes: 853000000, sizeLabel: '853 MB', modified: '14 d ago', kind: 'File folder' },
+          { name: 'Videos', type: 'folder', sizeBytes: 973000000, sizeLabel: '973 MB', modified: '2 d ago', kind: 'File folder' },
+          { name: 'ZCodeProject', type: 'folder', sizeBytes: 763000000, sizeLabel: '763 MB', modified: '18 m ago', kind: 'File folder' },
+          { name: 'AppData', type: 'folder', hidden: true, sizeBytes: 161000000000, sizeLabel: '161 GB', modified: 'Today', kind: 'System folder' },
+          { name: '.config', type: 'folder', hidden: true, sizeBytes: 296000000, sizeLabel: '296 MB', modified: '4 d ago', kind: 'Config folder' },
+          { name: '.vscode', type: 'folder', hidden: true, sizeBytes: 946000000, sizeLabel: '946 MB', modified: 'Yesterday', kind: 'Config folder' },
+          { name: '.ssh', type: 'folder', hidden: true, sizeBytes: 7600, sizeLabel: '7.60 KB', modified: '30.09.2026', kind: 'Config folder' },
+          { name: 'cover-art.png', type: 'file', ext: '.png', media: 'image', thumb: THUMBS.cover, sizeBytes: 20600000, sizeLabel: '20.6 MB', modified: '4 d ago', kind: 'PNG Image' },
+          { name: 'launch-trailer.mp4', type: 'file', ext: '.mp4', media: 'video', duration: '01:24', thumb: THUMBS.trailer, sizeBytes: 44000000, sizeLabel: '44.0 MB', modified: '7 h ago', kind: 'MP4 Video' },
+          { name: 'obsidian-wave.png', type: 'file', ext: '.png', media: 'image', thumb: THUMBS.wallpaper, sizeBytes: 8400000, sizeLabel: '8.40 MB', modified: 'Yesterday', kind: 'PNG Image' },
+          { name: 'plasma.config.json', type: 'file', ext: '.json', sizeBytes: 4200, sizeLabel: '4.20 KB', modified: '12 m ago', kind: 'JSON File', snippet: '{\n  "theme": "obsidian-calm",\n  "accent": "monochrome",\n  "plasmaOrb": true,\n  "dualPane": false\n}' },
+          { name: 'roadmap.md', type: 'file', ext: '.md', sizeBytes: 6100, sizeLabel: '6.10 KB', modified: '14 h ago', kind: 'Markdown', snippet: '# Plasma v1.0 Roadmap\n\n- Calm obsidian glass aesthetic\n- Smooth centered drag & drop\n- Fast keyboard navigation' },
+          { name: 'init.lua', type: 'file', ext: '.lua', sizeBytes: 3100, sizeLabel: '3.10 KB', modified: '3 d ago', kind: 'Lua Script', snippet: 'local plasma = require("plasma")\nplasma.setup({ calm_mode = true })' },
+          { name: 'notes.txt', type: 'file', ext: '.txt', sizeBytes: 1850, sizeLabel: '1.85 KB', modified: '6 d ago', kind: 'Text Document', snippet: 'Desktop, Downloads und Documents in der Sidebar mit Ordner-Icons.' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Desktop': {
+        label: 'Desktop',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Desktop', path: 'C:\\Users\\zkxkx\\Desktop' }
+        ],
+        items: [
+          { name: 'desk-setup.webp', type: 'file', ext: '.webp', media: 'image', thumb: THUMBS.setup, sizeBytes: 5400000, sizeLabel: '5.40 MB', modified: '2 h ago', kind: 'WEBP Image' },
+          { name: 'quick-notes.txt', type: 'file', ext: '.txt', sizeBytes: 1200, sizeLabel: '1.20 KB', modified: '1 d ago', kind: 'Text Document', snippet: 'Ideen für Plasma UI Redesign.' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Downloads': {
+        label: 'Downloads',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Downloads', path: 'C:\\Users\\zkxkx\\Downloads' }
+        ],
+        items: [
+          { name: 'plasma-demo.mp4', type: 'file', ext: '.mp4', media: 'video', duration: '00:48', thumb: THUMBS.reel, sizeBytes: 31200000, sizeLabel: '31.2 MB', modified: '1 h ago', kind: 'MP4 Video' },
+          { name: 'settings-backup.json', type: 'file', ext: '.json', sizeBytes: 14800, sizeLabel: '14.8 KB', modified: '2 d ago', kind: 'JSON File', snippet: '{ "backup": "2026-12-08" }' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Documents': {
+        label: 'Documents',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Documents', path: 'C:\\Users\\zkxkx\\Documents' }
+        ],
+        items: [
+          { name: 'invoices 2026', type: 'folder', sizeBytes: 14200000, sizeLabel: '14.2 MB', modified: '31.10.2026', kind: 'File folder' },
+          { name: 'architecture.md', type: 'file', ext: '.md', sizeBytes: 9400, sizeLabel: '9.40 KB', modified: '4 d ago', kind: 'Markdown', snippet: '# File System Engine\nNative indexing in < 12ms.' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Documents\\invoices 2026': {
+        label: 'invoices 2026',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Documents', path: 'C:\\Users\\zkxkx\\Documents' },
+          { name: 'invoices 2026', path: 'C:\\Users\\zkxkx\\Documents\\invoices 2026' }
+        ],
+        items: [
+          { name: 'invoice-q4.pdf', type: 'file', ext: '.pdf', sizeBytes: 1840000, sizeLabel: '1.84 MB', modified: '31.10.2026', kind: 'PDF Document' },
+          { name: 'tax-summary.json', type: 'file', ext: '.json', sizeBytes: 5200, sizeLabel: '5.20 KB', modified: '12 d ago', kind: 'JSON File', snippet: '{\n  "year": 2026,\n  "status": "reviewed"\n}' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Pictures': {
+        label: 'Pictures',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Pictures', path: 'C:\\Users\\zkxkx\\Pictures' }
+        ],
+        items: [
+          { name: 'cover-art.png', type: 'file', ext: '.png', media: 'image', thumb: THUMBS.cover, sizeBytes: 20600000, sizeLabel: '20.6 MB', modified: '4 d ago', kind: 'PNG Image' },
+          { name: 'obsidian-wave.png', type: 'file', ext: '.png', media: 'image', thumb: THUMBS.wallpaper, sizeBytes: 8400000, sizeLabel: '8.40 MB', modified: 'Yesterday', kind: 'PNG Image' },
+          { name: 'desk-setup.webp', type: 'file', ext: '.webp', media: 'image', thumb: THUMBS.setup, sizeBytes: 5400000, sizeLabel: '5.40 MB', modified: '2 h ago', kind: 'WEBP Image' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Music': {
+        label: 'Music',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Music', path: 'C:\\Users\\zkxkx\\Music' }
+        ],
+        items: [
+          { name: 'ambient-focus.wav', type: 'file', ext: '.wav', sizeBytes: 42100000, sizeLabel: '42.1 MB', modified: '10 d ago', kind: 'WAV Audio' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\Videos': {
+        label: 'Videos',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'Videos', path: 'C:\\Users\\zkxkx\\Videos' }
+        ],
+        items: [
+          { name: 'launch-trailer.mp4', type: 'file', ext: '.mp4', media: 'video', duration: '01:24', thumb: THUMBS.trailer, sizeBytes: 44000000, sizeLabel: '44.0 MB', modified: '7 h ago', kind: 'MP4 Video' },
+          { name: 'plasma-demo.mp4', type: 'file', ext: '.mp4', media: 'video', duration: '00:48', thumb: THUMBS.reel, sizeBytes: 31200000, sizeLabel: '31.2 MB', modified: '1 h ago', kind: 'MP4 Video' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\ZCodeProject': {
+        label: 'ZCodeProject',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'ZCodeProject', path: 'C:\\Users\\zkxkx\\ZCodeProject' }
+        ],
+        items: [
+          { name: 'src', type: 'folder', sizeBytes: 18500000, sizeLabel: '18.5 MB', modified: '15 m ago', kind: 'File folder' },
+          { name: 'package.json', type: 'file', ext: '.json', sizeBytes: 2400, sizeLabel: '2.40 KB', modified: '1 h ago', kind: 'JSON File', snippet: '{\n  "name": "plasma-explorer",\n  "version": "1.0.0"\n}' },
+        ]
+      },
+      'C:\\Users\\zkxkx\\ZCodeProject\\src': {
+        label: 'src',
+        breadcrumbs: [
+          { name: 'C:', path: 'C:\\Users\\zkxkx' },
+          { name: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+          { name: 'ZCodeProject', path: 'C:\\Users\\zkxkx\\ZCodeProject' },
+          { name: 'src', path: 'C:\\Users\\zkxkx\\ZCodeProject\\src' }
+        ],
+        items: [
+          { name: 'explorer.lua', type: 'file', ext: '.lua', sizeBytes: 8400, sizeLabel: '8.40 KB', modified: '15 m ago', kind: 'Lua Script', snippet: 'return { treeView = true, doubleClickOpen = true }' },
+          { name: 'theme.json', type: 'file', ext: '.json', sizeBytes: 3100, sizeLabel: '3.10 KB', modified: '2 h ago', kind: 'JSON File', snippet: '{\n  "surface": "obsidian-glass"\n}' },
+        ]
+      },
+      'D:\\Projects\\Plasma': {
+        label: 'Plasma',
+        breadcrumbs: [
+          { name: 'D:', path: 'D:\\Projects\\Plasma' },
+          { name: 'Projects', path: 'D:\\Projects\\Plasma' },
+          { name: 'Plasma', path: 'D:\\Projects\\Plasma' }
+        ],
+        items: [
+          { name: 'brand assets', type: 'folder', sizeBytes: 124000000, sizeLabel: '124 MB', modified: '5 d ago', kind: 'File folder' },
+          { name: 'website', type: 'folder', sizeBytes: 48200000, sizeLabel: '48.2 MB', modified: '2 d ago', kind: 'File folder' },
+          { name: 'plasma-demo.mp4', type: 'file', ext: '.mp4', media: 'video', duration: '00:48', thumb: THUMBS.reel, sizeBytes: 31200000, sizeLabel: '31.2 MB', modified: '2 h ago', kind: 'MP4 Video' },
+          { name: 'release-notes.md', type: 'file', ext: '.md', sizeBytes: 4900, sizeLabel: '4.90 KB', modified: 'Today', kind: 'Markdown', snippet: '# Plasma Release Notes\nRuhigeres Obsidian-UI.' },
+        ]
+      },
+      'Recycle Bin': {
+        label: 'Recycle Bin',
+        breadcrumbs: [{ name: 'Recycle Bin', path: 'Recycle Bin' }],
+        items: []
+      }
+    };
+
+    const PINNED_ITEMS = [
+      { label: 'Desktop', path: 'C:\\Users\\zkxkx\\Desktop' },
+      { label: 'Downloads', path: 'C:\\Users\\zkxkx\\Downloads' },
+      { label: 'Documents', path: 'C:\\Users\\zkxkx\\Documents' },
+      { label: 'Pictures', path: 'C:\\Users\\zkxkx\\Pictures' },
+      { label: 'Music', path: 'C:\\Users\\zkxkx\\Music' },
+      { label: 'Videos', path: 'C:\\Users\\zkxkx\\Videos' },
+      { label: 'Projects', path: 'D:\\Projects\\Plasma' },
+    ];
+
+    // =========================================================================
+    // 2. ANWENDUNGS-STATE
+    // =========================================================================
+    const state = {
+      fs: JSON.parse(JSON.stringify(INITIAL_FS)),
+      currentPath: 'C:\\Users\\zkxkx',
+      dualPath: 'D:\\Projects\\Plasma',
+      history: ['C:\\Users\\zkxkx'],
+      historyIndex: 0,
+      tabs: [
+        { id: 1, title: 'zkxkx', path: 'C:\\Users\\zkxkx' },
+        { id: 2, title: 'Projects', path: 'D:\\Projects\\Plasma' }
+      ],
+      activeTabId: 1,
+      viewMode: 'list', // Startet im ruhigen Listen-Look wie im Referenz-Screenshot
+      gridSize: 'M',
+      sortBy: 'name',
+      sortAsc: true,
+      extFilter: 'all',
+      flatten: false,
+      groupByType: false,
+      searchQuery: '',
+      showHidden: false,
+      sidebarOpen: true,
+      previewOpen: false,
+      dualOpen: false,
+      folderStyle: 'warm', // 'warm' (gold-amber) oder 'obsidian'
+      openSections: new Set(),
+      expandedFolders: new Set(), // Aufgeklappte Ordnerpfade in der Listen-/Tree-Ansicht
+      selectedNames: new Set(),
+      clipboard: null, // { mode: 'copy'|'cut', fromPath, items: [] }
+      undoStack: [],
+      redoStack: [],
+      favorites: new Set(['C:\\Users\\zkxkx', 'D:\\Projects\\Plasma']),
+      justLanded: new Set(),
+      modalMode: null,
+      contextTarget: null
+    };
+
+    // =========================================================================
+    // 3. HELPER & ICONS
+    // =========================================================================
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function getCurrentDir() {
+      if (!state.fs[state.currentPath]) {
+        state.fs[state.currentPath] = {
+          label: state.currentPath.split('\\').pop() || state.currentPath,
+          breadcrumbs: [{ name: state.currentPath, path: state.currentPath }],
+          items: []
+        };
+      }
+      return state.fs[state.currentPath];
+    }
+
+    function getFolderSvg(sizeClass = 'w-11 h-11', isHidden = false) {
+      const opacity = isHidden ? 'opacity-60' : 'opacity-100';
+      if (state.folderStyle === 'obsidian') {
+        return `
+          <svg class="${sizeClass} ${opacity} shrink-0 drop-shadow-[0_4px_10px_rgba(0,0,0,0.45)]" viewBox="0 0 48 48" fill="none">
+            <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#27272c" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+            <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#obsFolder)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+            <defs>
+              <linearGradient id="obsFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#35353d"/>
+                <stop offset="1" stop-color="#1c1c21"/>
+              </linearGradient>
+            </defs>
+          </svg>`;
+      }
+      // Ruhiges, warmes Gold-Amber wie im Screenshot
+      return `
+        <svg class="${sizeClass} ${opacity} shrink-0 drop-shadow-[0_4px_10px_rgba(0,0,0,0.35)]" viewBox="0 0 48 48" fill="none">
+          <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#c99330"/>
+          <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#warmFolder)"/>
+          <path d="M8 15.2H40" stroke="rgba(255,255,255,0.28)" stroke-width="1" stroke-linecap="round"/>
+          <defs>
+            <linearGradient id="warmFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#efc158"/>
+              <stop offset="1" stop-color="#d49b35"/>
+            </linearGradient>
+          </defs>
+        </svg>`;
+    }
+
+    function getSidebarFolderSvg() {
+      return `
+        <svg class="w-4 h-4 sidebar-folder-icon shrink-0" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24">
+          <path d="M3 7.5A2.5 2.5 0 015.5 5h3.88a2 2 0 011.41.59L12.2 7H18.5A2.5 2.5 0 0121 9.5v7A2.5 2.5 0 0118.5 19h-13A2.5 2.5 0 013 16.5v-9z" stroke-linejoin="round"></path>
+        </svg>`;
+    }
+
+    function getFileIconHtml(item, size = 'sm') {
+      if (item.type === 'folder') {
+        const cls = size === 'lg' ? 'w-12 h-12' : size === 'md' ? 'w-10 h-10' : 'w-5 h-5';
+        return getFolderSvg(cls, item.hidden);
+      }
+
+      if (item.thumb) {
+        const dims = size === 'lg' ? 'w-20 h-14' : size === 'md' ? 'w-14 h-10' : 'w-6 h-5';
+        return `
+          <div class="relative ${dims} rounded-md overflow-hidden border border-white/[0.12] bg-zinc-900 shrink-0 shadow-sm">
+            <img src="${item.thumb}" alt="${escapeHtml(item.name)}" class="w-full h-full object-cover" draggable="false" />
+            ${item.media === 'video' ? `
+              <div class="absolute inset-0 flex items-center justify-center bg-black/25">
+                <span class="w-4 h-4 rounded-full bg-black/65 border border-white/25 flex items-center justify-center text-[8px] text-white pl-0.5">▶</span>
+              </div>
+              ${size !== 'sm' && item.duration ? `<span class="absolute bottom-0.5 right-0.5 text-[8.5px] px-1 rounded bg-black/75 text-zinc-200 tabular-nums">${item.duration}</span>` : ''}
+            ` : ''}
+          </div>`;
+      }
+
+      const ext = (item.ext || '').toLowerCase();
+      const colors = {
+        '.json': 'text-amber-300/85 bg-amber-400/10 border-amber-300/15',
+        '.md': 'text-zinc-200 bg-white/[0.08] border-white/[0.12]',
+        '.lua': 'text-indigo-300/85 bg-indigo-400/10 border-indigo-300/15',
+        '.txt': 'text-zinc-300 bg-white/[0.06] border-white/[0.1]',
+        '.wav': 'text-emerald-300/85 bg-emerald-400/10 border-emerald-300/15',
+      };
+      const badgeCls = colors[ext] || 'text-zinc-300 bg-white/[0.06] border-white/[0.1]';
+      const label = ext.replace('.', '').toUpperCase() || 'FILE';
+
+      if (size === 'sm') {
+        return `<span class="w-5 h-5 rounded-md border ${badgeCls} flex items-center justify-center text-[8px] font-mono font-semibold shrink-0">${label.slice(0, 3)}</span>`;
+      }
+
+      const boxSize = size === 'lg' ? 'w-12 h-14' : 'w-10 h-12';
+      return `
+        <div class="${boxSize} rounded-xl border ${badgeCls} flex flex-col items-center justify-center gap-1 shrink-0">
+          <span class="text-[9.5px] font-mono font-semibold tracking-tight">${label.slice(0, 4)}</span>
+        </div>`;
+    }
+
+    // =========================================================================
+    // 4. RENDERING
+    // =========================================================================
+    function renderAll() {
+      renderTabs();
+      renderSidebar();
+      renderBreadcrumbs();
+      renderToolbarState();
+      renderExtensionPills();
+      renderCanvas();
+      renderDualPane();
+      renderInspector();
+    }
+
+    function renderTabs() {
+      const container = document.getElementById('tabs-container');
+      if (!container) return;
+      container.innerHTML = state.tabs.map(tab => {
+        const active = tab.id === state.activeTabId;
+        return `
+          <div onclick="switchTab(${tab.id})" class="tab-pill ${active ? 'active' : ''} h-7 px-3 rounded-full flex items-center gap-2 text-[12.5px] cursor-pointer shrink-0 max-w-[170px]">
+            ${getSidebarFolderSvg()}
+            <span class="truncate">${escapeHtml(tab.title)}</span>
+            ${state.tabs.length > 1 ? `
+              <button onclick="event.stopPropagation(); closeTab(${tab.id});" class="w-4 h-4 rounded-full hover:bg-white/[0.12] flex items-center justify-center text-[10px] text-zinc-400 hover:text-white ml-0.5">✕</button>
+            ` : ''}
+          </div>`;
+      }).join('');
+    }
+
+    function renderSidebar() {
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar) {
+        sidebar.style.width = state.sidebarOpen ? '' : '0px';
+        sidebar.style.borderRightWidth = state.sidebarOpen ? '' : '0px';
+      }
+
+      const homeBtn = document.getElementById('nav-home');
+      if (homeBtn) {
+        homeBtn.classList.toggle('glass-pill-active', state.currentPath === 'C:\\Users\\zkxkx');
+      }
+
+      const trashBtn = document.getElementById('nav-trash');
+      if (trashBtn) {
+        trashBtn.classList.toggle('glass-pill-active', state.currentPath === 'Recycle Bin');
+      }
+
+      const trashCount = document.getElementById('trash-count');
+      if (trashCount) {
+        const count = (state.fs['Recycle Bin']?.items || []).length;
+        trashCount.textContent = count > 0 ? String(count) : '';
+      }
+
+      const quickContainer = document.getElementById('sec-quick');
+      if (!quickContainer) return;
+
+      quickContainer.innerHTML = PINNED_ITEMS.map(item => {
+        const isActive = state.currentPath === item.path;
+        return `
+          <button data-drop-path="${escapeHtml(item.path)}" onclick="navigateTo(this.dataset.dropPath)"
+            class="sidebar-item ${isActive ? 'glass-pill-active' : 'text-zinc-300'} w-full flex items-center gap-2.5 px-3 py-1.5 rounded-full text-[13px]">
+            ${getSidebarFolderSvg()}
+            <span class="truncate">${escapeHtml(item.label)}</span>
+          </button>`;
+      }).join('');
+
+      // Favoriten rendern
+      const favContainer = document.getElementById('sec-favorites');
+      if (favContainer) {
+        const favs = [...state.favorites];
+        favContainer.innerHTML = favs.length
+          ? favs.map(path => {
+              const label = state.fs[path]?.label || path.split('\\').pop() || path;
+              const isActive = state.currentPath === path;
+              return `
+                <button data-drop-path="${escapeHtml(path)}" onclick="navigateTo(this.dataset.dropPath)"
+                  class="sidebar-item ${isActive ? 'glass-pill-active' : 'text-zinc-400'} w-full flex items-center gap-2.5 px-3 py-1.5 rounded-full text-[12.5px]">
+                  <svg class="w-3.5 h-3.5 text-amber-300/75 shrink-0" fill="currentColor" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.27 5.82.85-4.21 4.1.99 5.8L12 16.77l-5.2 2.75.99-5.8-4.21-4.1 5.82-.85L12 3.5z"></path></svg>
+                  <span class="truncate">${escapeHtml(label)}</span>
+                </button>`;
+            }).join('')
+          : '<div class="px-3 py-1 text-[11px] text-zinc-600">Keine Favoriten</div>';
+      }
+
+      const styleLabel = document.getElementById('folder-style-label');
+      if (styleLabel) {
+        styleLabel.textContent = state.folderStyle === 'warm' ? 'Warm' : 'Obsidian';
+      }
+    }
+
+    function renderBreadcrumbs() {
+      const dir = getCurrentDir();
+      const container = document.getElementById('breadcrumb-bar');
+      if (!container) return;
+
+      container.innerHTML = dir.breadcrumbs.map((crumb, idx) => {
+        const isLast = idx === dir.breadcrumbs.length - 1;
+        return `
+          ${idx > 0 ? '<span class="text-zinc-600 mx-1 text-xs">›</span>' : ''}
+          <button data-crumb-path="${escapeHtml(crumb.path)}" onclick="event.stopPropagation(); navigateTo(this.dataset.crumbPath);"
+            class="px-2 py-0.5 rounded-md transition-colors truncate max-w-[150px] ${isLast ? 'text-zinc-100 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'}">
+            ${escapeHtml(crumb.name)}
+          </button>`;
+      }).join('');
+
+      const favBtn = document.getElementById('fav-btn');
+      if (favBtn) {
+        const isFav = state.favorites.has(state.currentPath);
+        favBtn.classList.toggle('text-amber-300', isFav);
+      }
+    }
+
+    function renderToolbarState() {
+      const hasSel = state.selectedNames.size > 0;
+      const setDis = (id, dis) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = dis;
+      };
+
+      setDis('btn-back', state.historyIndex <= 0);
+      setDis('btn-forward', state.historyIndex >= state.history.length - 1);
+      setDis('btn-up', state.currentPath === 'C:\\Users\\zkxkx' || state.currentPath === 'Recycle Bin');
+      setDis('btn-cut', !hasSel);
+      setDis('btn-copy', !hasSel);
+      setDis('btn-paste', !state.clipboard);
+      setDis('btn-rename', state.selectedNames.size !== 1);
+      setDis('btn-delete', !hasSel);
+      setDis('btn-extract', !hasSel);
+      setDis('btn-undo', state.undoStack.length === 0);
+      setDis('btn-redo', state.redoStack.length === 0);
+
+      document.getElementById('btn-hidden')?.classList.toggle('active', state.showHidden);
+      document.getElementById('btn-sidebar')?.classList.toggle('active', state.sidebarOpen);
+      document.getElementById('btn-dual')?.classList.toggle('active', state.dualOpen);
+      document.getElementById('btn-preview')?.classList.toggle('active', state.previewOpen);
+      document.getElementById('btn-info')?.classList.toggle('active', state.previewOpen);
+      document.getElementById('btn-group')?.classList.toggle('active', state.groupByType);
+      document.getElementById('btn-gallery')?.classList.toggle('active', state.viewMode === 'grid' && state.gridSize === 'XL');
+
+      const sortLabel = document.getElementById('sort-btn-label');
+      if (sortLabel) {
+        const names = { name: 'Name', date: 'Date', type: 'Type', size: 'Size' };
+        sortLabel.textContent = `${names[state.sortBy] || 'Name'} ${state.sortAsc ? '↑' : '↓'}`;
+      }
+      document.querySelectorAll('[data-sort-mark]').forEach(el => {
+        el.textContent = el.dataset.sortMark === state.sortBy ? (state.sortAsc ? '↑' : '↓') : '';
+      });
+      document.querySelectorAll('[data-sort-btn]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.sortBtn === state.sortBy);
+      });
+
+      const viewLabel = document.getElementById('view-mode-label');
+      const viewIcon = document.getElementById('view-mode-icon');
+      const gridSizes = document.getElementById('grid-size-group');
+      if (viewLabel && viewIcon) {
+        if (state.viewMode === 'list') {
+          viewLabel.textContent = 'Details';
+          viewIcon.innerHTML = '<path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round"></path>';
+          gridSizes?.classList.add('hidden');
+          gridSizes?.classList.remove('flex');
+        } else {
+          viewLabel.textContent = 'Grid';
+          viewIcon.innerHTML = '<rect x="4" y="4" width="6" height="6" rx="1.2"></rect><rect x="14" y="4" width="6" height="6" rx="1.2"></rect><rect x="4" y="14" width="6" height="6" rx="1.2"></rect><rect x="14" y="14" width="6" height="6" rx="1.2"></rect>';
+          gridSizes?.classList.remove('hidden');
+          gridSizes?.classList.add('flex');
+        }
+      }
+
+      document.querySelectorAll('.size-btn').forEach(btn => {
+        const active = btn.dataset.size === state.gridSize;
+        btn.classList.toggle('bg-white/[0.12]', active);
+        btn.classList.toggle('text-white', active);
+      });
+    }
+
+    function renderExtensionPills() {
+      const container = document.getElementById('extension-filter-bar');
+      if (!container) return;
+      const base = getBaseItems().filter(i => state.showHidden || !i.hidden);
+
+      const counts = {};
+      base.forEach(item => {
+        if (item.type === 'file' && item.ext) {
+          counts[item.ext] = (counts[item.ext] || 0) + 1;
+        }
+      });
+
+      const flattenBtn = `
+        <button onclick="toggleFlatten()" title="Dateien aus Unterordnern direkt anzeigen"
+          class="px-2.5 py-0.5 rounded-full text-[11.5px] transition-colors shrink-0 border ${
+            state.flatten
+              ? 'bg-white/[0.12] text-white border-white/[0.18]'
+              : 'bg-transparent text-zinc-400 border-white/[0.06] hover:bg-white/[0.05] hover:text-zinc-200'
+          }">
+          Flatten
+        </button>
+        <span class="w-px h-3.5 bg-white/[0.08] mx-0.5 shrink-0"></span>`;
+
+      const pill = (key, label) => {
+        const active = state.extFilter === key;
+        return `
+          <button data-ext="${escapeHtml(key)}" onclick="setExtFilter(this.dataset.ext)"
+            class="px-2.5 py-0.5 rounded-full text-[11.5px] transition-colors shrink-0 border ${
+              active
+                ? 'bg-white/[0.11] text-white border-white/[0.16]'
+                : 'bg-transparent text-zinc-400 border-transparent hover:bg-white/[0.05] hover:text-zinc-200'
+            }">
+            ${label}
+          </button>`;
+      };
+
+      let html = flattenBtn + pill('all', 'All') + pill('folders', 'Folders');
+      Object.entries(counts).forEach(([ext, count]) => {
+        html += pill(ext, `${escapeHtml(ext)} <span class="text-zinc-500 ml-0.5">${count}</span>`);
+      });
+
+      container.innerHTML = html;
+    }
+
+    function getBaseItems() {
+      const dir = getCurrentDir();
+      if (!state.flatten) return dir.items;
+
+      // Alle Dateien aus aktuellem Ordner + Unterordnern sammeln
+      const prefix = state.currentPath + '\\';
+      const collected = [];
+      const seen = new Set();
+
+      Object.entries(state.fs).forEach(([path, entry]) => {
+        if (path === state.currentPath || path.startsWith(prefix)) {
+          entry.items.forEach(item => {
+            if (item.type === 'file') {
+              const key = `${path}\\${item.name}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                collected.push(item);
+              }
+            }
+          });
+        }
+      });
+      return collected;
+    }
+
+    function getFilteredSortedItems() {
+      let items = getBaseItems().filter(item => {
+        if (!state.showHidden && item.hidden) return false;
+        if (state.extFilter === 'folders' && item.type !== 'folder') return false;
+        if (state.extFilter !== 'all' && state.extFilter !== 'folders' && item.ext !== state.extFilter) return false;
+        if (state.searchQuery && !item.name.toLowerCase().includes(state.searchQuery.toLowerCase())) return false;
+        return true;
+      });
+
+      items.sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+        let cmp = 0;
+        if (state.sortBy === 'name') cmp = a.name.localeCompare(b.name);
+        else if (state.sortBy === 'size') cmp = (a.sizeBytes || 0) - (b.sizeBytes || 0);
+        else if (state.sortBy === 'type') cmp = (a.kind || '').localeCompare(b.kind || '');
+        else if (state.sortBy === 'date') cmp = (a.modified || '').localeCompare(b.modified || '');
+        return state.sortAsc ? cmp : -cmp;
+      });
+
+      return items;
+    }
+
+    function renderCanvas() {
+      const canvas = document.getElementById('file-canvas');
+      if (!canvas) return;
+      const items = getFilteredSortedItems();
+
+      const statusCount = document.getElementById('status-count');
+      if (statusCount) statusCount.textContent = `${items.length} items`;
+
+      const statusSel = document.getElementById('status-selected');
+      if (statusSel) {
+        if (state.selectedNames.size > 0) {
+          statusSel.classList.remove('hidden');
+          statusSel.textContent = `${state.selectedNames.size} ausgewählt`;
+        } else {
+          statusSel.classList.add('hidden');
+        }
+      }
+
+      const statusPath = document.getElementById('status-path');
+      if (statusPath) statusPath.textContent = state.currentPath;
+
+      if (items.length === 0) {
+        canvas.innerHTML = `
+          <div class="h-full flex flex-col items-center justify-center text-zinc-500 py-16">
+            <svg class="w-10 h-10 mb-3 opacity-40" fill="none" stroke="currentColor" stroke-width="1.4" viewBox="0 0 24 24">
+              <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"></path>
+            </svg>
+            <p class="text-[13px] text-zinc-400">Dieser Ordner ist leer</p>
+            <p class="text-[11.5px] text-zinc-600 mt-1">Ziehe Dateien hierher oder erstelle einen neuen Ordner</p>
+          </div>`;
+        return;
+      }
+
+      if (state.viewMode === 'list') {
+        const maxSize = Math.max(...items.map(i => i.sizeBytes || 1), 1);
+        const arrow = (col) => state.sortBy === col ? (state.sortAsc ? ' ↑' : ' ↓') : '';
+
+        const sortSubset = (list) => [...list].sort((a, b) => {
+          if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+          let cmp = 0;
+          if (state.sortBy === 'name') cmp = a.name.localeCompare(b.name);
+          else if (state.sortBy === 'size') cmp = (a.sizeBytes || 0) - (b.sizeBytes || 0);
+          else if (state.sortBy === 'type') cmp = (a.kind || '').localeCompare(b.kind || '');
+          else if (state.sortBy === 'date') cmp = (a.modified || '').localeCompare(b.modified || '');
+          return state.sortAsc ? cmp : -cmp;
+        });
+
+        const renderListRow = (item, depth = 0, parentPath = state.currentPath) => {
+          const selected = parentPath === state.currentPath && state.selectedNames.has(item.name);
+          const landed = state.justLanded.has(item.name);
+          const pct = Math.max(4, Math.min(100, Math.round(((item.sizeBytes || 0) / maxSize) * 100)));
+          const fullPath = parentPath === 'Recycle Bin' ? parentPath : `${parentPath}\\${item.name}`;
+          const canExpand = item.type === 'folder' && parentPath !== 'Recycle Bin' && !state.flatten;
+          const isExpanded = canExpand && state.expandedFolders.has(fullPath);
+          const dropAttr = item.type === 'folder'
+            ? `data-drop-folder="${escapeHtml(item.name)}" data-drop-folder-path="${escapeHtml(fullPath)}"`
+            : '';
+
+          // Dezente vertikale Tree-Führungslinien für eingerückte Ebenen
+          const guides = depth > 0
+            ? Array.from({ length: depth }, (_, i) =>
+                `<span class="pointer-events-none absolute top-0 bottom-0 w-px bg-white/[0.06]" style="left: ${18 + i * 18}px"></span>`
+              ).join('')
+            : '';
+
+          const chevronHtml = canExpand
+            ? `<button data-tree-path="${escapeHtml(fullPath)}"
+                 onpointerdown="event.stopPropagation()"
+                 ondblclick="event.stopPropagation()"
+                 onclick="event.stopPropagation(); toggleTreeFolder(this.dataset.treePath)"
+                 title="${isExpanded ? 'Einklappen' : 'Aufklappen'}"
+                 class="tree-chevron ${isExpanded ? 'expanded' : ''} w-5 h-5 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0">
+                 <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                   <path d="M9 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"></path>
+                 </svg>
+               </button>`
+            : `<span class="w-5 h-5 shrink-0"></span>`;
+
+          let rowHtml = `
+            <div data-item-name="${escapeHtml(item.name)}" data-item-dir="${escapeHtml(parentPath)}" data-item-pane="primary" ${dropAttr}
+              class="file-item list-row ${selected ? 'selected' : ''} ${landed ? 'item-land-pop' : ''} ${depth > 0 ? 'tree-child-row' : ''} grid grid-cols-[minmax(180px,1fr)_120px_115px_105px] gap-3 items-center px-3 h-10 rounded-lg cursor-default">
+              <div class="relative flex items-center gap-2 min-w-0 h-full" style="padding-left: ${depth * 18}px">
+                ${guides}
+                ${chevronHtml}
+                ${getFileIconHtml(item, 'sm')}
+                <span class="text-[13px] truncate ${item.hidden ? 'text-zinc-400' : 'text-zinc-200'}">${escapeHtml(item.name)}</span>
+              </div>
+              <div class="text-[12px] text-zinc-400 tabular-nums hidden sm:block truncate">${escapeHtml(item.modified || '')}</div>
+              <div class="text-[12px] text-zinc-500 hidden md:block truncate">${escapeHtml(item.kind || '')}</div>
+              <div class="relative flex items-center justify-end gap-2">
+                <div class="row-actions hidden sm:flex items-center gap-1 mr-1">
+                  <button onclick="event.stopPropagation(); quickPreviewItem(this.closest('[data-item-name]').dataset.itemName, this.closest('[data-item-name]').dataset.itemDir)" title="Vorschau" class="w-6 h-6 rounded hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"></path><circle cx="12" cy="12" r="2.5"></circle></svg>
+                  </button>
+                </div>
+                <div class="relative px-1.5 py-0.5 rounded overflow-hidden min-w-[66px] text-right">
+                  <div class="absolute inset-y-0 right-0 bg-white/[0.045] rounded" style="width:${pct}%"></div>
+                  <span class="relative text-[12px] text-zinc-400 tabular-nums">${escapeHtml(item.sizeLabel || '')}</span>
+                </div>
+              </div>
+            </div>`;
+
+          if (isExpanded) {
+            const rawChildren = (state.fs[fullPath]?.items || []).filter(c => state.showHidden || !c.hidden);
+            const children = sortSubset(rawChildren);
+            if (children.length === 0) {
+              const emptyGuides = Array.from({ length: depth + 1 }, (_, i) =>
+                `<span class="pointer-events-none absolute top-0 bottom-0 w-px bg-white/[0.06]" style="left: ${18 + i * 18}px"></span>`
+              ).join('');
+              rowHtml += `
+                <div class="tree-child-row relative h-8 px-3 flex items-center text-[11.5px] text-zinc-600 italic" style="padding-left: ${36 + (depth + 1) * 18}px">
+                  ${emptyGuides}
+                  <span>Ordner ist leer</span>
+                </div>`;
+            } else {
+              rowHtml += children.map(child => renderListRow(child, depth + 1, fullPath)).join('');
+            }
+          }
+
+          return rowHtml;
+        };
+
+        let bodyHtml = '';
+        if (state.groupByType) {
+          const groups = groupItemsByCategory(items);
+          bodyHtml = groups.map(g => `
+            <div class="px-3 pt-3 pb-1 text-[11px] font-medium text-zinc-500 uppercase tracking-wider flex items-center gap-2">
+              <span>${escapeHtml(g.label)}</span>
+              <span class="text-zinc-600">(${g.items.length})</span>
+            </div>
+            <div class="divide-y divide-white/[0.025]">${g.items.map(item => renderListRow(item, 0, state.currentPath)).join('')}</div>
+          `).join('');
+        } else {
+          bodyHtml = `<div class="divide-y divide-white/[0.025]">${items.map(item => renderListRow(item, 0, state.currentPath)).join('')}</div>`;
+        }
+
+        canvas.innerHTML = `
+          <div class="min-w-full">
+            <div class="sticky top-0 z-10 grid grid-cols-[minmax(180px,1fr)_120px_115px_105px] gap-3 px-3 py-2 text-[11.5px] font-medium text-zinc-500 border-b border-white/[0.06] bg-[#101013]/90 backdrop-blur-md">
+              <button onclick="setSort('name')" class="text-left hover:text-zinc-200 transition">Name${arrow('name')}</button>
+              <button onclick="setSort('date')" class="text-left hover:text-zinc-200 transition hidden sm:block">Date modified${arrow('date')}</button>
+              <button onclick="setSort('type')" class="text-left hover:text-zinc-200 transition hidden md:block">Type${arrow('type')}</button>
+              <button onclick="setSort('size')" class="text-right hover:text-zinc-200 transition">Size${arrow('size')}</button>
+            </div>
+            ${bodyHtml}
+          </div>`;
+      } else {
+        const colClasses = {
+          S: 'grid-cols-3 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-2',
+          M: 'grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5',
+          L: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3',
+          XL: 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4'
+        }[state.gridSize] || 'grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5';
+
+        const iconSize = (state.gridSize === 'L' || state.gridSize === 'XL') ? 'lg' : 'md';
+        const renderGridCard = (item) => {
+          const selected = state.selectedNames.has(item.name);
+          const landed = state.justLanded.has(item.name);
+          const dropAttr = item.type === 'folder' ? `data-drop-folder="${escapeHtml(item.name)}"` : '';
+          return `
+            <div data-item-name="${escapeHtml(item.name)}" data-item-pane="primary" ${dropAttr}
+              class="file-item file-card ${selected ? 'selected' : ''} ${landed ? 'item-land-pop' : ''} rounded-xl ${state.gridSize === 'XL' ? 'p-4' : 'p-3'} flex flex-col items-center text-center gap-2 cursor-default">
+              <div class="${state.gridSize === 'XL' ? 'h-20' : 'h-14'} flex items-center justify-center">
+                ${getFileIconHtml(item, iconSize)}
+              </div>
+              <div class="w-full min-w-0">
+                <div class="text-[12.5px] truncate ${item.hidden ? 'text-zinc-400' : 'text-zinc-200'}">${escapeHtml(item.name)}</div>
+                <div class="text-[10.5px] text-zinc-500 tabular-nums mt-0.5">${escapeHtml(item.sizeLabel || '')}</div>
+              </div>
+            </div>`;
+        };
+
+        if (state.groupByType) {
+          const groups = groupItemsByCategory(items);
+          canvas.innerHTML = groups.map(g => `
+            <div class="px-2 pt-3 pb-1.5 text-[11px] font-medium text-zinc-500 uppercase tracking-wider flex items-center gap-2">
+              <span>${escapeHtml(g.label)}</span>
+              <span class="text-zinc-600">(${g.items.length})</span>
+            </div>
+            <div class="grid ${colClasses} p-1">${g.items.map(renderGridCard).join('')}</div>
+          `).join('');
+        } else {
+          canvas.innerHTML = `<div class="grid ${colClasses} p-1">${items.map(renderGridCard).join('')}</div>`;
+        }
+      }
+    }
+
+    function groupItemsByCategory(items) {
+      const buckets = {
+        Folders: [],
+        Media: [],
+        'Code & Docs': []
+      };
+      items.forEach(item => {
+        if (item.type === 'folder') buckets.Folders.push(item);
+        else if (item.media || item.ext === '.wav') buckets.Media.push(item);
+        else buckets['Code & Docs'].push(item);
+      });
+      return Object.entries(buckets)
+        .filter(([, arr]) => arr.length > 0)
+        .map(([label, arr]) => ({ label, items: arr }));
+    }
+
+    function renderDualPane() {
+      const pane = document.getElementById('dual-pane');
+      const canvas = document.getElementById('dual-canvas');
+      if (!pane || !canvas) return;
+
+      if (!state.dualOpen) {
+        pane.classList.add('hidden');
+        pane.classList.remove('flex');
+        return;
+      }
+
+      pane.classList.remove('hidden');
+      pane.classList.add('flex');
+
+      const dir = state.fs[state.dualPath] || { items: [] };
+      if (dir.items.length === 0) {
+        canvas.innerHTML = '<div class="text-center text-[12px] text-zinc-500 py-12">Dateien hierher ziehen</div>';
+        return;
+      }
+
+      canvas.innerHTML = dir.items.map(item => {
+        const landed = state.justLanded.has('dual:' + item.name);
+        return `
+          <div data-item-name="${escapeHtml(item.name)}" data-item-pane="dual"
+            class="file-item list-row ${landed ? 'item-land-pop' : ''} flex items-center justify-between gap-2.5 px-2.5 h-10 rounded-lg cursor-default">
+            <div class="flex items-center gap-2.5 min-w-0">
+              ${getFileIconHtml(item, 'sm')}
+              <span class="text-[12.5px] text-zinc-200 truncate">${escapeHtml(item.name)}</span>
+            </div>
+            <span class="text-[11px] text-zinc-500 tabular-nums shrink-0">${escapeHtml(item.sizeLabel || '')}</span>
+          </div>`;
+      }).join('');
+    }
+
+    function renderInspector() {
+      const panel = document.getElementById('inspector');
+      const content = document.getElementById('inspector-content');
+      if (!panel || !content) return;
+
+      if (!state.previewOpen) {
+        panel.classList.add('hidden');
+        panel.classList.remove('flex');
+        return;
+      }
+
+      panel.classList.remove('hidden');
+      panel.classList.add('flex');
+
+      const dir = getCurrentDir();
+      const firstSelectedName = [...state.selectedNames][0];
+      const item = dir.items.find(i => i.name === firstSelectedName);
+
+      if (!item) {
+        content.innerHTML = `
+          <div class="flex items-center justify-between">
+            <span class="text-[12px] font-medium text-zinc-400">Vorschau</span>
+            <button onclick="togglePreview()" class="text-zinc-500 hover:text-zinc-200 text-xs">✕</button>
+          </div>
+          <div class="py-12 text-center text-[12px] text-zinc-500">Wähle eine Datei oder einen Ordner aus</div>`;
+        return;
+      }
+
+      content.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="text-[12px] font-medium text-zinc-400">Inspektor</span>
+          <button onclick="togglePreview()" class="text-zinc-500 hover:text-zinc-200 text-xs">✕</button>
+        </div>
+        <div class="rounded-xl bg-white/[0.03] border border-white/[0.07] p-4 flex items-center justify-center min-h-[140px] overflow-hidden">
+          ${item.thumb
+            ? `<img src="${item.thumb}" alt="${escapeHtml(item.name)}" class="w-full h-36 object-cover rounded-lg border border-white/[0.1]" />`
+            : getFileIconHtml(item, 'lg')}
+        </div>
+        <div>
+          <div class="text-[14px] font-medium text-zinc-100 break-all">${escapeHtml(item.name)}</div>
+          <div class="text-[11.5px] text-zinc-500 mt-0.5">${escapeHtml(item.kind || '')} · ${escapeHtml(item.sizeLabel || '')}</div>
+        </div>
+        <div class="space-y-2 pt-2 border-t border-white/[0.06] text-[12px]">
+          <div class="flex justify-between"><span class="text-zinc-500">Geändert</span><span class="text-zinc-300 tabular-nums">${escapeHtml(item.modified || '')}</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">Pfad</span><span class="text-zinc-400 font-mono text-[11px] truncate max-w-[155px]">${escapeHtml(state.currentPath)}</span></div>
+        </div>
+        ${item.snippet ? `
+          <div class="pt-2 border-t border-white/[0.06]">
+            <div class="text-[11px] text-zinc-500 mb-1.5">Inhalt</div>
+            <pre class="p-2.5 rounded-lg bg-black/40 border border-white/[0.06] text-[11px] font-mono text-zinc-300 overflow-x-auto leading-relaxed">${escapeHtml(item.snippet)}</pre>
+          </div>` : ''}`;
+    }
+
+    // =========================================================================
+    // 5. NAVIGATION, TABS & EDITIERBARE PFADLEISTE
+    // =========================================================================
+    function navigateTo(path, pushHistory = true) {
+      if (!path) return;
+      if (!state.fs[path]) {
+        const label = path.split('\\').pop() || path;
+        state.fs[path] = {
+          label,
+          breadcrumbs: path.split('\\').filter(Boolean).map((part, idx, arr) => ({
+            name: part,
+            path: arr.slice(0, idx + 1).join('\\')
+          })),
+          items: []
+        };
+      }
+      state.currentPath = path;
+      state.selectedNames.clear();
+      state.extFilter = 'all';
+
+      if (pushHistory) {
+        state.history = state.history.slice(0, state.historyIndex + 1);
+        state.history.push(path);
+        state.historyIndex = state.history.length - 1;
+      }
+
+      const tab = state.tabs.find(t => t.id === state.activeTabId);
+      if (tab) {
+        tab.path = path;
+        tab.title = state.fs[path].label || path.split('\\').pop() || path;
+      }
+      renderAll();
+    }
+
+    function navigateBack() {
+      if (state.historyIndex > 0) {
+        state.historyIndex--;
+        navigateTo(state.history[state.historyIndex], false);
+      }
+    }
+
+    function navigateForward() {
+      if (state.historyIndex < state.history.length - 1) {
+        state.historyIndex++;
+        navigateTo(state.history[state.historyIndex], false);
+      }
+    }
+
+    function navigateUp() {
+      if (state.currentPath === 'C:\\Users\\zkxkx' || state.currentPath === 'Recycle Bin') return;
+      const parts = state.currentPath.split('\\');
+      if (parts.length > 3) {
+        parts.pop();
+        navigateTo(parts.join('\\'));
+      } else {
+        navigateTo('C:\\Users\\zkxkx');
+      }
+    }
+
+    function openItem(name, pane = 'primary', customDirPath = null) {
+      const dirPath = customDirPath || (pane === 'dual' ? state.dualPath : state.currentPath);
+      const dir = state.fs[dirPath];
+      const item = dir?.items.find(i => i.name === name);
+      if (!item) return;
+
+      if (item.type === 'folder') {
+        const nextPath = dirPath === 'Recycle Bin' ? dirPath : `${dirPath}\\${item.name}`;
+        navigateTo(nextPath);
+      } else {
+        if (dirPath !== state.currentPath && pane === 'primary') {
+          navigateTo(dirPath);
+        }
+        state.selectedNames = new Set([item.name]);
+        state.previewOpen = true;
+        renderAll();
+      }
+    }
+
+    function addTab() {
+      const id = Date.now();
+      state.tabs.push({ id, title: 'zkxkx', path: 'C:\\Users\\zkxkx' });
+      state.activeTabId = id;
+      navigateTo('C:\\Users\\zkxkx');
+    }
+
+    function switchTab(id) {
+      const tab = state.tabs.find(t => t.id === id);
+      if (!tab) return;
+      state.activeTabId = id;
+      navigateTo(tab.path, false);
+    }
+
+    function closeTab(id) {
+      if (state.tabs.length <= 1) return;
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      if (state.activeTabId === id) {
+        state.activeTabId = state.tabs[0].id;
+        navigateTo(state.tabs[0].path, false);
+      } else {
+        renderTabs();
+      }
+    }
+
+    function handleAddressShellClick(e) {
+      if (e.target.closest('button')) return;
+      enterAddressEditMode();
+    }
+
+    function enterAddressEditMode() {
+      const bar = document.getElementById('breadcrumb-bar');
+      const input = document.getElementById('address-input');
+      if (!bar || !input) return;
+      bar.classList.add('hidden');
+      input.classList.remove('hidden');
+      input.value = state.currentPath;
+      input.focus();
+      input.select();
+      renderPathSuggestions(input.value);
+    }
+
+    function exitAddressEditMode() {
+      document.getElementById('breadcrumb-bar')?.classList.remove('hidden');
+      document.getElementById('address-input')?.classList.add('hidden');
+      document.getElementById('path-suggestions')?.classList.add('hidden');
+    }
+
+    function renderPathSuggestions(query) {
+      const box = document.getElementById('path-suggestions');
+      if (!box) return;
+      const q = (query || '').toLowerCase();
+      const paths = Object.keys(state.fs).filter(p => p.toLowerCase().includes(q));
+      if (paths.length === 0) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      box.innerHTML = paths.map(p => `
+        <button data-path="${escapeHtml(p)}" onmousedown="event.preventDefault(); jumpToAddressTarget(this.dataset.path)"
+          class="w-full px-3.5 py-2 text-left text-[12.5px] font-mono text-zinc-300 hover:bg-white/[0.07] hover:text-white flex items-center gap-2">
+          ${getSidebarFolderSvg()}
+          <span class="truncate">${escapeHtml(p)}</span>
+        </button>`).join('');
+    }
+
+    function jumpToAddressTarget(path) {
+      exitAddressEditMode();
+      if (path) navigateTo(path);
+    }
+
+    // =========================================================================
+    // 6. VIEW-TOGGLES, FILTER & DATEI-AKTIONEN
+    // =========================================================================
+    function toggleTreeFolder(folderPath) {
+      if (!folderPath) return;
+      if (state.expandedFolders.has(folderPath)) {
+        state.expandedFolders.delete(folderPath);
+      } else {
+        state.expandedFolders.add(folderPath);
+      }
+      renderCanvas();
+    }
+
+    function toggleSidebar() {
+      state.sidebarOpen = !state.sidebarOpen;
+      renderSidebar();
+      renderToolbarState();
+    }
+
+    function toggleGalleryMode() {
+      if (state.viewMode === 'grid' && state.gridSize === 'XL') {
+        state.viewMode = 'list';
+      } else {
+        state.viewMode = 'grid';
+        state.gridSize = 'XL';
+      }
+      renderToolbarState();
+      renderCanvas();
+    }
+
+    function exportOrExtractSelected() {
+      if (state.selectedNames.size === 0) return;
+      const dir = getCurrentDir();
+      const names = [...state.selectedNames];
+      const primary = dir.items.find(i => i.name === names[0]);
+      const title = names.length === 1 ? `Entpacke ${names[0]}` : `Entpacke ${names.length} Elemente`;
+      const sizeLabel = primary?.sizeLabel || '24.8 MB';
+
+      runTransferProgress({
+        title,
+        subtitle: `Ziel: ${dir.label}`,
+        sizeLabel,
+        durationMs: 1150,
+        allowUndo: false,
+        onComplete: () => {
+          setStatusMessage(`Entpackt: ${names.join(', ')}`);
+        }
+      });
+    }
+
+    function openSettingsInfo() {
+      toggleFolderStyle();
+    }
+
+    function setStatusMessage(msg) {
+      const el = document.getElementById('status-message');
+      if (el) el.textContent = msg;
+    }
+
+    function toggleHidden() {
+      state.showHidden = !state.showHidden;
+      renderAll();
+    }
+
+    function toggleViewMode() {
+      state.viewMode = state.viewMode === 'list' ? 'grid' : 'list';
+      renderToolbarState();
+      renderCanvas();
+    }
+
+    function setGridSize(size) {
+      state.gridSize = size;
+      renderToolbarState();
+      renderCanvas();
+    }
+
+    function toggleDual() {
+      state.dualOpen = !state.dualOpen;
+      renderToolbarState();
+      renderDualPane();
+    }
+
+    function togglePreview() {
+      state.previewOpen = !state.previewOpen;
+      renderToolbarState();
+      renderInspector();
+    }
+
+    function toggleGroup() {
+      state.groupByType = !state.groupByType;
+      renderToolbarState();
+      renderCanvas();
+    }
+
+    function toggleFlatten() {
+      state.flatten = !state.flatten;
+      renderExtensionPills();
+      renderCanvas();
+    }
+
+    function setExtFilter(ext) {
+      state.extFilter = ext;
+      renderExtensionPills();
+      renderCanvas();
+    }
+
+    function toggleSidebarSection(key) {
+      const el = document.getElementById('sec-' + key);
+      const chev = document.getElementById('chev-' + key);
+      if (!el) return;
+      const isHidden = el.classList.toggle('hidden');
+      if (chev) chev.style.transform = isHidden ? '' : 'rotate(90deg)';
+    }
+    function closePopovers() {
+      document.getElementById('history-popover')?.classList.add('hidden');
+      document.getElementById('sort-popover')?.classList.add('hidden');
+    }
+    function toggleHistoryPopover() {
+      const pop = document.getElementById('history-popover');
+      const list = document.getElementById('history-list');
+      document.getElementById('sort-popover')?.classList.add('hidden');
+      if (!pop || !list) return;
+      const opening = pop.classList.toggle('hidden') === false;
+      if (opening) {
+        const recent = [...state.history].reverse();
+        list.innerHTML = recent.map((p, idx) => `
+          <button data-hpath="${escapeHtml(p)}" onclick="closePopovers(); navigateTo(this.dataset.hpath);"
+            class="w-full px-2.5 py-1.5 rounded-lg text-left text-[12px] font-mono ${idx === 0 ? 'text-white bg-white/[0.06]' : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'} truncate">
+            ${escapeHtml(p)}
+          </button>`).join('');
+      }
+    }
+    function toggleSortPopover() {
+      const pop = document.getElementById('sort-popover');
+      document.getElementById('history-popover')?.classList.add('hidden');
+      pop?.classList.toggle('hidden');
+    }
+    function setSearchQuery(q) {
+      state.searchQuery = q;
+      document.getElementById('clear-filter-btn')?.classList.toggle('hidden', !q);
+      renderCanvas();
+    }
+    function clearSearchQuery() {
+      const input = document.getElementById('filter-input');
+      if (input) input.value = '';
+      setSearchQuery('');
+    }
+    function setSort(col) {
+      if (state.sortBy === col) state.sortAsc = !state.sortAsc;
+      else { state.sortBy = col; state.sortAsc = true; }
+      renderToolbarState();
+      renderCanvas();
+    }
+    function toggleFolderStyle() {
+      state.folderStyle = state.folderStyle === 'warm' ? 'obsidian' : 'warm';
+      renderAll();
+      showToast(`Ordner-Stil: ${state.folderStyle === 'warm' ? 'Warm' : 'Obsidian'}`);
+    }
+    function toggleFavoriteCurrent() {
+      if (state.favorites.has(state.currentPath)) {
+        state.favorites.delete(state.currentPath);
+        showToast('Aus Favoriten entfernt');
+      } else {
+        state.favorites.add(state.currentPath);
+        showToast('Als Favorit gespeichert');
+      }
+      renderBreadcrumbs();
+      renderSidebar();
+    }
+
+    function refreshView() {
+      renderAll();
+      showToast('Ansicht aktualisiert');
+    }
+
+    function quickPreviewItem(name, customDirPath = null) {
+      if (customDirPath && customDirPath !== state.currentPath) {
+        navigateTo(customDirPath);
+      }
+      state.selectedNames = new Set([name]);
+      state.previewOpen = true;
+      renderAll();
+    }
+
+    // Undo / Redo Snapshot
+    function pushUndo(label) {
+      state.undoStack.push({ label, fs: JSON.parse(JSON.stringify(state.fs)) });
+      if (state.undoStack.length > 25) state.undoStack.shift();
+      state.redoStack = [];
+    }
+
+    function undoLastAction() {
+      if (state.undoStack.length === 0) return;
+      state.redoStack.push({ label: 'Redo', fs: JSON.parse(JSON.stringify(state.fs)) });
+      const prev = state.undoStack.pop();
+      state.fs = prev.fs;
+      state.selectedNames.clear();
+      renderAll();
+      showToast(`Rückgängig: ${prev.label}`);
+    }
+
+    function redoLastAction() {
+      if (state.redoStack.length === 0) return;
+      state.undoStack.push({ label: 'Undo', fs: JSON.parse(JSON.stringify(state.fs)) });
+      const next = state.redoStack.pop();
+      state.fs = next.fs;
+      renderAll();
+      showToast('Wiederhergestellt');
+    }
+
+    function clipboardAction(mode) {
+      if (state.selectedNames.size === 0) return;
+      const dir = getCurrentDir();
+      const items = dir.items.filter(i => state.selectedNames.has(i.name));
+      state.clipboard = { mode, fromPath: state.currentPath, items: JSON.parse(JSON.stringify(items)) };
+      renderToolbarState();
+      showToast(`${items.length} Element(e) ${mode === 'cut' ? 'ausgeschnitten' : 'kopiert'}`);
+    }
+
+    function pasteClipboard() {
+      if (!state.clipboard) return;
+      const clip = JSON.parse(JSON.stringify(state.clipboard));
+      const targetDir = getCurrentDir();
+      const targetPath = state.currentPath;
+      const isCut = clip.mode === 'cut';
+      const count = clip.items.length;
+      const firstItem = clip.items[0];
+
+      runTransferProgress({
+        title: `${isCut ? 'Verschiebe' : 'Kopiere'} ${count === 1 ? firstItem.name : `${count} Elemente`}`,
+        subtitle: `→ ${targetDir.label}`,
+        sizeLabel: firstItem?.sizeLabel || '4.2 MB',
+        durationMs: isCut ? 620 : 820,
+        allowUndo: true,
+        onComplete: () => {
+          pushUndo(isCut ? 'Verschieben' : 'Einfügen');
+          const dst = state.fs[targetPath];
+          if (!dst) return;
+          clip.items.forEach(item => {
+            const copy = JSON.parse(JSON.stringify(item));
+            if (dst.items.some(i => i.name === copy.name)) {
+              copy.name = `${copy.name} (Copy)`;
+            }
+            dst.items.unshift(copy);
+            state.justLanded.add(copy.name);
+          });
+          if (isCut) {
+            const src = state.fs[clip.fromPath];
+            if (src) {
+              const names = new Set(clip.items.map(i => i.name));
+              src.items = src.items.filter(i => !names.has(i.name));
+            }
+            state.clipboard = null;
+          }
+          renderAll();
+          setTimeout(() => state.justLanded.clear(), 450);
+        }
+      });
+    }
+
+    function deleteSelected() {
+      if (state.selectedNames.size === 0) return;
+      const names = [...state.selectedNames];
+      moveItemsBetween(state.currentPath, 'Recycle Bin', names, 'primary');
+    }
+
+    function moveItemsBetween(fromPath, toPath, itemNames, targetPaneHint = 'primary') {
+      if (fromPath === toPath) {
+        setStatusMessage('The item is already in this folder.');
+        return false;
+      }
+      const srcDir = state.fs[fromPath];
+      if (!srcDir) return false;
+      if (!state.fs[toPath]) {
+        state.fs[toPath] = {
+          label: toPath.split('\\').pop() || toPath,
+          breadcrumbs: [{ name: toPath.split('\\').pop() || toPath, path: toPath }],
+          items: []
+        };
+      }
+      const dstDir = state.fs[toPath];
+      const moving = srcDir.items.filter(i => itemNames.includes(i.name) && `${fromPath}\\${i.name}` !== toPath);
+      if (moving.length === 0) return false;
+
+      pushUndo(`Verschoben nach ${dstDir.label}`);
+      srcDir.items = srcDir.items.filter(i => !moving.some(m => m.name === i.name));
+      moving.forEach(item => {
+        dstDir.items.unshift(item);
+        state.justLanded.add(targetPaneHint === 'dual' ? 'dual:' + item.name : item.name);
+      });
+      state.selectedNames.clear();
+      renderAll();
+      setTimeout(() => state.justLanded.clear(), 500);
+
+      const isTrash = toPath === 'Recycle Bin';
+      const title = isTrash
+        ? `Lösche ${moving.length === 1 ? moving[0].name : `${moving.length} Elemente`}`
+        : `Verschiebe ${moving.length === 1 ? moving[0].name : `${moving.length} Elemente`}`;
+
+      runTransferProgress({
+        title,
+        subtitle: `→ ${dstDir.label}`,
+        sizeLabel: moving[0]?.sizeLabel || '',
+        durationMs: 680,
+        allowUndo: true
+      });
+      return true;
+    }
+
+    // Modal für Neu / Umbenennen
+    function openNewItemModal(type) {
+      state.modalMode = type;
+      const modal = document.getElementById('input-modal');
+      const title = document.getElementById('input-modal-title');
+      const field = document.getElementById('input-modal-field');
+      title.textContent = type === 'folder' ? 'Neuer Ordner' : 'Neue Datei';
+      field.value = type === 'folder' ? 'Neuer Ordner' : 'notizen.md';
+      modal.classList.remove('hidden');
+      setTimeout(() => { field.focus(); field.select(); }, 20);
+    }
+
+    function renameSelected() {
+      if (state.selectedNames.size !== 1) return;
+      const name = [...state.selectedNames][0];
+      state.modalMode = 'rename';
+      const modal = document.getElementById('input-modal');
+      const title = document.getElementById('input-modal-title');
+      const field = document.getElementById('input-modal-field');
+      title.textContent = 'Umbenennen';
+      field.value = name;
+      modal.classList.remove('hidden');
+      setTimeout(() => { field.focus(); field.select(); }, 20);
+    }
+
+    function closeInputModal() {
+      document.getElementById('input-modal')?.classList.add('hidden');
+      state.modalMode = null;
+    }
+
+    function confirmInputModal() {
+      const val = document.getElementById('input-modal-field')?.value.trim();
+      if (!val) return;
+      const dir = getCurrentDir();
+      if (state.modalMode === 'folder') {
+        pushUndo('Neuer Ordner');
+        dir.items.unshift({ name: val, type: 'folder', sizeBytes: 0, sizeLabel: '0 KB', modified: 'Just now', kind: 'File folder' });
+        state.justLanded.add(val);
+      } else if (state.modalMode === 'file') {
+        pushUndo('Neue Datei');
+        const ext = val.includes('.') ? '.' + val.split('.').pop() : '.txt';
+        dir.items.unshift({ name: val, type: 'file', ext, sizeBytes: 120, sizeLabel: '120 B', modified: 'Just now', kind: `${ext.slice(1).toUpperCase()} File`, snippet: '// Erstellt in Plasma' });
+        state.justLanded.add(val);
+      } else if (state.modalMode === 'rename') {
+        const oldName = [...state.selectedNames][0];
+        const target = dir.items.find(i => i.name === oldName);
+        if (target) {
+          pushUndo('Umbenennen');
+          target.name = val;
+          state.selectedNames = new Set([val]);
+        }
+      }
+      closeInputModal();
+      renderAll();
+      setTimeout(() => state.justLanded.clear(), 450);
+    }
+
+    // =========================================================================
+    // 7. ZENTRIERTES DRAG & DROP + SCHRÄGLAGE + MARQUEE
+    // =========================================================================
+    let dragState = null;
+    let marqueeState = null;
+
+    function buildDragGhostHtml(items) {
+      const primary = items[0];
+      const count = items.length;
+      const visual = primary.type === 'folder'
+        ? getFolderSvg('w-14 h-14', primary.hidden)
+        : primary.thumb
+          ? `<div class="w-20 h-14 rounded-lg overflow-hidden border border-white/25 shadow-2xl bg-zinc-900">
+               <img src="${primary.thumb}" class="w-full h-full object-cover" />
+             </div>`
+          : getFileIconHtml(primary, 'lg');
+
+      return `
+        <div class="relative flex items-center justify-center">
+          ${visual}
+          ${count > 1 ? `<span class="absolute -top-2 -right-2 px-1.5 py-0.5 rounded-full bg-zinc-100 text-zinc-950 text-[10px] font-semibold shadow-lg">${count}</span>` : ''}
+          <div class="absolute top-full left-1/2 -translate-x-1/2 mt-1.5 px-2.5 py-0.5 rounded-full bg-[#141418]/95 border border-white/[0.14] text-[11px] text-zinc-200 whitespace-nowrap shadow-xl max-w-[170px] truncate">
+            ${escapeHtml(primary.name)}
+          </div>
+        </div>`;
+    }
+
+    function clearDropHighlights() {
+      document.querySelectorAll('.drop-target-active').forEach(el => el.classList.remove('drop-target-active'));
+      document.querySelectorAll('.pane-drop-active').forEach(el => el.classList.remove('pane-drop-active'));
+    }
+
+    function resolveDropTarget(x, y, fromPane, draggedNames = []) {
+      const el = document.elementFromPoint(x, y);
+      if (!el) return null;
+
+      const folderRow = el.closest('[data-drop-folder]');
+      if (folderRow && fromPane === 'primary') {
+        const folderName = folderRow.dataset.dropFolder;
+        const folderPath = folderRow.dataset.dropFolderPath || `${state.currentPath}\\${folderName}`;
+        if (!draggedNames.includes(folderName)) {
+          return { el: folderRow, path: folderPath, type: 'folder', paneHint: 'primary' };
+        }
+      }
+
+      const sidebarTarget = el.closest('[data-drop-path]');
+      if (sidebarTarget) {
+        return { el: sidebarTarget, path: sidebarTarget.dataset.dropPath, type: 'sidebar', paneHint: 'primary' };
+      }
+
+      const trashTarget = el.closest('[data-drop-trash]');
+      if (trashTarget) {
+        return { el: trashTarget, path: 'Recycle Bin', type: 'trash', paneHint: 'primary' };
+      }
+
+      const paneEl = el.closest('[data-pane-drop]');
+      if (paneEl) {
+        const targetPane = paneEl.dataset.paneDrop;
+        if (targetPane !== fromPane) {
+          return {
+            el: paneEl,
+            path: targetPane === 'dual' ? state.dualPath : state.currentPath,
+            type: 'pane',
+            paneHint: targetPane
+          };
+        }
+      }
+      return null;
+    }
+
+    document.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      hideContextMenu();
+      if (!e.target.closest('#history-popover') && !e.target.closest('#btn-history') && !e.target.closest('#sort-popover') && !e.target.closest('#btn-sort')) {
+        closePopovers();
+      }
+
+      const itemEl = e.target.closest('.file-item');
+      if (itemEl) {
+        const name = itemEl.dataset.itemName;
+        const pane = itemEl.dataset.itemPane || 'primary';
+
+        if (pane === 'primary') {
+          if (e.ctrlKey || e.metaKey) {
+            if (state.selectedNames.has(name)) state.selectedNames.delete(name);
+            else state.selectedNames.add(name);
+          } else if (!state.selectedNames.has(name)) {
+            state.selectedNames = new Set([name]);
+          }
+          renderToolbarState();
+          renderInspector();
+          document.querySelectorAll('#file-canvas .file-item').forEach(el => {
+            el.classList.toggle('selected', state.selectedNames.has(el.dataset.itemName));
+          });
+        }
+
+        const dirPath = itemEl.dataset.itemDir || (pane === 'dual' ? state.dualPath : state.currentPath);
+        const names = pane === 'primary' && dirPath === state.currentPath && state.selectedNames.has(name) ? [...state.selectedNames] : [name];
+        const items = (state.fs[dirPath]?.items || []).filter(i => names.includes(i.name));
+        if (items.length === 0) return;
+
+        dragState = {
+          startX: e.clientX,
+          startY: e.clientY,
+          lastX: e.clientX,
+          tilt: -7,
+          active: false,
+          fromPane: pane,
+          fromPath: dirPath,
+          names,
+          items,
+          sourceEls: pane === 'primary'
+            ? [...document.querySelectorAll('#file-canvas .file-item')].filter(el => names.includes(el.dataset.itemName))
+            : [itemEl]
+        };
+        return;
+      }
+
+      // Gummiband-Auswahl auf leerem Canvas
+      const canvas = e.target.closest('#file-canvas');
+      if (canvas) {
+        state.selectedNames.clear();
+        renderToolbarState();
+        renderInspector();
+        document.querySelectorAll('#file-canvas .file-item').forEach(el => el.classList.remove('selected'));
+        marqueeState = { startX: e.clientX, startY: e.clientY, active: false };
+      }
+    });
+
+    document.addEventListener('pointermove', (e) => {
+      if (dragState) {
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        const ghost = document.getElementById('drag-ghost');
+
+        if (!dragState.active && Math.hypot(dx, dy) > 6) {
+          dragState.active = true;
+          dragState.sourceEls.forEach(el => el.classList.add('dragging-source'));
+          ghost.classList.remove('absorbing');
+          ghost.innerHTML = buildDragGhostHtml(dragState.items);
+          ghost.classList.add('visible');
+        }
+
+        if (dragState.active) {
+          const vx = e.clientX - dragState.lastX;
+          dragState.lastX = e.clientX;
+          const targetTilt = Math.max(-16, Math.min(14, -6 + vx * 0.55));
+          dragState.tilt += (targetTilt - dragState.tilt) * 0.25;
+
+          ghost.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0) translate(-50%, -50%) rotate(${dragState.tilt.toFixed(1)}deg) scale(1.04)`;
+
+          clearDropHighlights();
+          const drop = resolveDropTarget(e.clientX, e.clientY, dragState.fromPane, dragState.names);
+          if (drop) {
+            if (drop.type === 'pane') drop.el.classList.add('pane-drop-active');
+            else drop.el.classList.add('drop-target-active');
+          }
+        }
+        return;
+      }
+
+      if (marqueeState) {
+        const dx = e.clientX - marqueeState.startX;
+        const dy = e.clientY - marqueeState.startY;
+        const box = document.getElementById('marquee-box');
+        if (!marqueeState.active && Math.hypot(dx, dy) > 5) {
+          marqueeState.active = true;
+          box.style.display = 'block';
+        }
+        if (marqueeState.active) {
+          const left = Math.min(e.clientX, marqueeState.startX);
+          const top = Math.min(e.clientY, marqueeState.startY);
+          const width = Math.abs(dx);
+          const height = Math.abs(dy);
+          box.style.left = left + 'px';
+          box.style.top = top + 'px';
+          box.style.width = width + 'px';
+          box.style.height = height + 'px';
+
+          const rect = { left, top, right: left + width, bottom: top + height };
+          state.selectedNames.clear();
+          document.querySelectorAll('#file-canvas .file-item').forEach(el => {
+            const r = el.getBoundingClientRect();
+            const hit = !(r.right < rect.left || r.left > rect.right || r.bottom < rect.top || r.top > rect.bottom);
+            if (hit) state.selectedNames.add(el.dataset.itemName);
+            el.classList.toggle('selected', hit);
+          });
+          renderToolbarState();
+        }
+      }
+    });
+
+    document.addEventListener('pointerup', (e) => {
+      if (dragState) {
+        const current = dragState;
+        dragState = null;
+        const ghost = document.getElementById('drag-ghost');
+        current.sourceEls.forEach(el => el.classList.remove('dragging-source'));
+        clearDropHighlights();
+
+        if (current.active) {
+          const drop = resolveDropTarget(e.clientX, e.clientY, current.fromPane, current.names);
+          if (drop && drop.path !== current.fromPath) {
+            const rect = drop.el.getBoundingClientRect();
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            ghost.classList.add('absorbing');
+            ghost.style.transform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -50%) scale(0.25) rotate(0deg)`;
+            ghost.style.opacity = '0';
+            drop.el.classList.add('drop-absorb-pulse');
+
+            setTimeout(() => {
+              ghost.classList.remove('visible', 'absorbing');
+              ghost.style.opacity = '';
+              drop.el.classList.remove('drop-absorb-pulse');
+              moveItemsBetween(current.fromPath, drop.path, current.names, drop.paneHint);
+            }, 220);
+          } else {
+            ghost.classList.remove('visible');
+          }
+        }
+      }
+
+      if (marqueeState) {
+        document.getElementById('marquee-box').style.display = 'none';
+        marqueeState = null;
+        renderInspector();
+      }
+    });
+
+    // Doppelklick zum Öffnen
+    document.addEventListener('dblclick', (e) => {
+      const itemEl = e.target.closest('.file-item');
+      if (!itemEl) return;
+      openItem(itemEl.dataset.itemName, itemEl.dataset.itemPane || 'primary', itemEl.dataset.itemDir || null);
+    });
+
+    // Kontextmenü
+    document.addEventListener('contextmenu', (e) => {
+      const itemEl = e.target.closest('.file-item[data-item-pane="primary"]');
+      if (!itemEl) return;
+      e.preventDefault();
+      const name = itemEl.dataset.itemName;
+      if (!state.selectedNames.has(name)) {
+        state.selectedNames = new Set([name]);
+        renderCanvas();
+      }
+      state.contextTarget = name;
+      const menu = document.getElementById('context-menu');
+      menu.style.left = Math.min(e.clientX, window.innerWidth - 205) + 'px';
+      menu.style.top = Math.min(e.clientY, window.innerHeight - 220) + 'px';
+      menu.classList.remove('hidden');
+    });
+
+    function hideContextMenu() {
+      document.getElementById('context-menu')?.classList.add('hidden');
+    }
+
+    function ctxAction(action) {
+      hideContextMenu();
+      const name = state.contextTarget || [...state.selectedNames][0];
+      if (!name) return;
+      if (action === 'open') openItem(name);
+      else if (action === 'preview') quickPreviewItem(name);
+      else if (action === 'copy') clipboardAction('copy');
+      else if (action === 'cut') clipboardAction('cut');
+      else if (action === 'rename') renameSelected();
+      else if (action === 'delete') deleteSelected();
+    }
+
+    // =========================================================================
+    // 8. SPOTLIGHT, TOAST & AUTO-DEMO
+    // =========================================================================
+    function openSpotlight() {
+      const modal = document.getElementById('spotlight-modal');
+      const input = document.getElementById('spotlight-input');
+      modal.classList.remove('hidden');
+      input.value = '';
+      renderSpotlightResults('');
+      setTimeout(() => input.focus(), 20);
+    }
+
+    function closeSpotlight() {
+      document.getElementById('spotlight-modal')?.classList.add('hidden');
+    }
+
+    function renderSpotlightResults(query) {
+      const box = document.getElementById('spotlight-results');
+      if (!box) return;
+      const q = (query || '').toLowerCase();
+      const hits = [];
+
+      Object.entries(state.fs).forEach(([dirPath, dir]) => {
+        dir.items.forEach(item => {
+          if (!q || item.name.toLowerCase().includes(q) || dirPath.toLowerCase().includes(q)) {
+            hits.push({ dirPath, item });
+          }
+        });
+      });
+
+      box.innerHTML = hits.slice(0, 10).map(h => `
+        <button data-dir="${escapeHtml(h.dirPath)}" data-name="${escapeHtml(h.item.name)}"
+          onclick="selectSpotlightHit(this.dataset.dir, this.dataset.name)"
+          class="w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] flex items-center justify-between gap-3 text-left transition">
+          <div class="flex items-center gap-2.5 min-w-0">
+            ${getFileIconHtml(h.item, 'sm')}
+            <div class="min-w-0">
+              <div class="text-[13px] text-zinc-100 truncate">${escapeHtml(h.item.name)}</div>
+              <div class="text-[11px] font-mono text-zinc-500 truncate">${escapeHtml(h.dirPath)}</div>
+            </div>
+          </div>
+          <span class="text-[11px] text-zinc-500 tabular-nums shrink-0">${escapeHtml(h.item.sizeLabel || '')}</span>
+        </button>`).join('') || '<div class="py-8 text-center text-[12.5px] text-zinc-500">Keine Treffer</div>';
+    }
+
+    function selectSpotlightHit(dirPath, name) {
+      closeSpotlight();
+      navigateTo(dirPath);
+      state.selectedNames = new Set([name]);
+      renderAll();
+    }
+
+    function showToast(message, withUndo = false) {
+      const dock = document.getElementById('toast-dock');
+      if (!dock) return;
+      const el = document.createElement('div');
+      el.className = 'pointer-events-auto flex items-center gap-3 px-4 py-2 rounded-full bg-[#18181d]/95 border border-white/[0.12] shadow-2xl text-[12.5px] text-zinc-200 backdrop-blur-xl item-land-pop';
+      el.innerHTML = `
+        <span>${escapeHtml(message)}</span>
+        ${withUndo ? '<button onclick="undoLastAction(); this.parentElement.remove();" class="text-white font-medium underline underline-offset-2 hover:text-zinc-300">Rückgängig</button>' : ''}`;
+      dock.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s ease';
+        setTimeout(() => el.remove(), 260);
+      }, 3200);
+    }
+
+    let activeTransfers = 0;
+
+    function updateReadyStatus() {
+      const label = document.getElementById('status-ready-label');
+      if (!label) return;
+      label.textContent = activeTransfers > 0 ? `Working (${activeTransfers})` : 'Ready';
+    }
+
+    function runTransferProgress({ title, subtitle = '', sizeLabel = '', durationMs = 750, allowUndo = false, onComplete = null }) {
+      const dock = document.getElementById('transfer-dock');
+      if (!dock) {
+        if (onComplete) onComplete();
+        return;
+      }
+
+      activeTransfers++;
+      updateReadyStatus();
+
+      let cancelled = false;
+      const card = document.createElement('div');
+      card.className = 'transfer-card pointer-events-auto rounded-2xl px-3.5 py-3 text-zinc-200';
+      card.innerHTML = `
+        <div class="flex items-start justify-between gap-2.5">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="transfer-icon w-6 h-6 rounded-full bg-white/[0.06] border border-white/[0.1] flex items-center justify-center shrink-0 text-zinc-200">
+              <svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-20" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"></circle>
+                <path class="opacity-85" fill="currentColor" d="M12 3a9 9 0 019 9h-2a7 7 0 00-7-7V3z"></path>
+              </svg>
+            </span>
+            <div class="min-w-0">
+              <div class="text-[12.5px] font-medium text-zinc-100 truncate">${escapeHtml(title)}</div>
+              <div class="transfer-sub text-[11px] text-zinc-500 truncate">${escapeHtml(subtitle)}</div>
+            </div>
+          </div>
+          <button class="transfer-close w-5 h-5 rounded-md hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-200 flex items-center justify-center text-[10px] shrink-0 transition" title="Schließen">✕</button>
+        </div>
+
+        <div class="mt-2.5 h-[3px] w-full rounded-full bg-white/[0.08] overflow-hidden">
+          <div class="transfer-bar-fill h-full rounded-full" style="width: 4%"></div>
+        </div>
+
+        <div class="mt-2 flex items-center justify-between text-[10.5px] text-zinc-500 tabular-nums">
+          <span class="transfer-meta">${sizeLabel ? `${escapeHtml(sizeLabel)} · ` : ''}<span class="transfer-speed">420 MB/s</span></span>
+          <div class="flex items-center gap-2">
+            <span class="transfer-pct text-zinc-300 font-medium">0%</span>
+          </div>
+        </div>
+      `;
+
+      const fillEl = card.querySelector('.transfer-bar-fill');
+      const pctEl = card.querySelector('.transfer-pct');
+      const speedEl = card.querySelector('.transfer-speed');
+      const iconEl = card.querySelector('.transfer-icon');
+      const metaEl = card.querySelector('.transfer-meta');
+      const closeBtn = card.querySelector('.transfer-close');
+
+      const dismiss = () => {
+        card.style.opacity = '0';
+        card.style.transform = 'translateY(6px) scale(0.98)';
+        card.style.transition = 'opacity 0.22s ease, transform 0.22s ease';
+        setTimeout(() => card.remove(), 230);
+      };
+
+      closeBtn.addEventListener('click', () => {
+        cancelled = true;
+        dismiss();
+      });
+
+      dock.appendChild(card);
+
+      const start = performance.now();
+      const baseSpeed = 280 + Math.round(Math.random() * 240);
+
+      function step(now) {
+        if (cancelled) {
+          activeTransfers = Math.max(0, activeTransfers - 1);
+          updateReadyStatus();
+          return;
+        }
+
+        const elapsed = now - start;
+        const linear = Math.min(1, elapsed / durationMs);
+        // Sanfte, organische Fortschrittskurve
+        const eased = 1 - Math.pow(1 - linear, 2.4);
+        const pct = Math.min(100, Math.round(eased * 100));
+
+        fillEl.style.width = `${Math.max(4, pct)}%`;
+        pctEl.textContent = `${pct}%`;
+        if (speedEl) {
+          const jitter = Math.round(Math.sin(now * 0.015) * 35);
+          speedEl.textContent = `${baseSpeed + jitter} MB/s`;
+        }
+
+        if (linear < 1) {
+          requestAnimationFrame(step);
+        } else {
+          activeTransfers = Math.max(0, activeTransfers - 1);
+          updateReadyStatus();
+
+          if (onComplete) onComplete();
+
+          fillEl.classList.add('done');
+          iconEl.innerHTML = `
+            <svg class="w-3.5 h-3.5 text-zinc-100" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+              <path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>`;
+          metaEl.textContent = 'Abgeschlossen';
+
+          if (allowUndo) {
+            const undoBtn = document.createElement('button');
+            undoBtn.className = 'text-zinc-200 hover:text-white underline underline-offset-2 font-medium transition';
+            undoBtn.textContent = 'Rückgängig';
+            undoBtn.onclick = () => {
+              undoLastAction();
+              dismiss();
+            };
+            pctEl.replaceWith(undoBtn);
+          }
+
+          setTimeout(() => {
+            if (card.isConnected) dismiss();
+          }, 2600);
+        }
+      }
+
+      requestAnimationFrame(step);
+    }
+
+    async function runInteractiveDemo() {
+      if (!state.dualOpen) toggleDual();
+      if (state.currentPath !== 'C:\\Users\\zkxkx') navigateTo('C:\\Users\\zkxkx');
+      await new Promise(r => setTimeout(r, 250));
+
+      const source = document.querySelector('#file-canvas .file-item[data-item-name="cover-art.png"]');
+      const target = document.getElementById('dual-pane');
+      if (!source || !target) {
+        showToast('Auto-Demo bereit — ziehe beliebige Dateien ins rechte Pane');
+        return;
+      }
+
+      const sr = source.getBoundingClientRect();
+      const tr = target.getBoundingClientRect();
+      const ghost = document.getElementById('drag-ghost');
+      const item = getCurrentDir().items.find(i => i.name === 'cover-art.png');
+      if (!item) return;
+
+      ghost.innerHTML = buildDragGhostHtml([item]);
+      ghost.classList.add('visible');
+      source.classList.add('dragging-source');
+
+      const sx = sr.left + 80;
+      const sy = sr.top + sr.height / 2;
+      const ex = tr.left + tr.width / 2;
+      const ey = tr.top + 140;
+
+      const start = performance.now();
+      const duration = 760;
+
+      await new Promise(resolve => {
+        function frame(now) {
+          const t = Math.min(1, (now - start) / duration);
+          const ease = 1 - Math.pow(1 - t, 3);
+          const x = sx + (ex - sx) * ease;
+          const y = sy + (ey - sy) * ease - Math.sin(t * Math.PI) * 32;
+          const tilt = -6 + Math.sin(t * Math.PI) * 10;
+          ghost.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%) rotate(${tilt}deg) scale(1.04)`;
+          if (t > 0.6) target.classList.add('pane-drop-active');
+          if (t < 1) requestAnimationFrame(frame);
+          else resolve();
+        }
+        requestAnimationFrame(frame);
+      });
+
+      ghost.classList.add('absorbing');
+      ghost.style.transform = `translate3d(${ex}px, ${ey}px, 0) translate(-50%, -50%) scale(0.25)`;
+      ghost.style.opacity = '0';
+      await new Promise(r => setTimeout(r, 220));
+
+      ghost.classList.remove('visible', 'absorbing');
+      ghost.style.opacity = '';
+      source.classList.remove('dragging-source');
+      target.classList.remove('pane-drop-active');
+      moveItemsBetween('C:\\Users\\zkxkx', state.dualPath, ['cover-art.png'], 'dual');
+    }
+
+    // =========================================================================
+    // 9. TASTATUR-SHORTCUTS & INPUT-EVENTS
+    // =========================================================================
+    document.getElementById('address-input')?.addEventListener('input', (e) => {
+      renderPathSuggestions(e.target.value);
+    });
+
+    document.getElementById('address-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const val = e.target.value.trim();
+        exitAddressEditMode();
+        if (val) navigateTo(val);
+      } else if (e.key === 'Escape') {
+        exitAddressEditMode();
+      }
+    });
+
+    document.getElementById('address-input')?.addEventListener('blur', () => {
+      setTimeout(exitAddressEditMode, 140);
+    });
+
+    document.getElementById('input-modal-field')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') confirmInputModal();
+      if (e.key === 'Escape') closeInputModal();
+    });
+
+    document.getElementById('spotlight-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'spotlight-modal') closeSpotlight();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openSpotlight();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        enterAddressEditMode();
+        return;
+      }
+      if (e.key === 'Escape') {
+        closeSpotlight();
+        closeInputModal();
+        hideContextMenu();
+        return;
+      }
+      if (inInput) return;
+
+      const items = getFilteredSortedItems();
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (items.length === 0) return;
+        const curr = [...state.selectedNames][0];
+        let idx = items.findIndex(i => i.name === curr);
+        idx = e.key === 'ArrowDown'
+          ? (idx + 1) % items.length
+          : (idx - 1 + items.length) % items.length;
+        state.selectedNames = new Set([items[idx].name]);
+        renderCanvas();
+        renderToolbarState();
+        renderInspector();
+      } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && state.viewMode === 'list' && state.selectedNames.size === 1) {
+        const curr = [...state.selectedNames][0];
+        const item = items.find(i => i.name === curr);
+        if (item && item.type === 'folder' && state.currentPath !== 'Recycle Bin') {
+          const fullPath = `${state.currentPath}\\${item.name}`;
+          if (e.key === 'ArrowRight' && !state.expandedFolders.has(fullPath)) {
+            e.preventDefault();
+            state.expandedFolders.add(fullPath);
+            renderCanvas();
+          } else if (e.key === 'ArrowLeft' && state.expandedFolders.has(fullPath)) {
+            e.preventDefault();
+            state.expandedFolders.delete(fullPath);
+            renderCanvas();
+          }
+        }
+      } else if (e.key === 'Enter' && state.selectedNames.size === 1) {
+        openItem([...state.selectedNames][0]);
+      } else if (e.key === 'Backspace') {
+        navigateUp();
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        togglePreview();
+      } else if (e.key === 'F2') {
+        renameSelected();
+      } else if (e.key === 'Delete') {
+        deleteSelected();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        clipboardAction('copy');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+        clipboardAction('cut');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        pasteClipboard();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        undoLastAction();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redoLastAction();
+      }
+    });
+
+    // Initiales Rendering
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', renderAll);
+    } else {
+      renderAll();
+    }
+  </script>
+</body>
+</html>

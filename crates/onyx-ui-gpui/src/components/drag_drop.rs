@@ -7,11 +7,13 @@
 //! items can be dropped into Explorer, the desktop or other applications.
 
 use crate::components::animations::{
-    DRAG_PICKUP_DURATION, ease_out_back, ease_out_cubic, spring_follow,
+    DRAG_PICKUP_DURATION, ease_out_back, ease_out_cubic, ease_plasma, spring_follow,
 };
 use crate::explorer::{OnyxExplorer, PaneId, same_path};
-use crate::icons::{OnyxGlyph, path_icon_key, render_folder_svg, render_glyph};
-use crate::theme::{FONT_XS, RADIUS_LG};
+use crate::icons::{
+    OnyxGlyph, path_icon_key, render_folder_svg_styled, render_glyph, render_glyph_rotated,
+};
+use crate::theme::{FONT_XS, RADIUS_LG, RADIUS_PILL};
 use gpui_kit::{
     FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
     StyledImage, deferred, div, img, px, relative,
@@ -135,6 +137,8 @@ pub struct DragState {
     pub hover: Option<DropTarget>,
     pub armed_at: Option<Instant>,
     pub ghost_pos: (f32, f32),
+    pub tilt_deg: f32,
+    last_pointer_x: f32,
     pub last_step_at: Option<Instant>,
 }
 
@@ -154,6 +158,8 @@ impl DragState {
             hover: None,
             armed_at: None,
             ghost_pos: origin,
+            tilt_deg: -6.0,
+            last_pointer_x: origin.0,
             last_step_at: None,
         }
     }
@@ -179,17 +185,21 @@ impl DragState {
             self.armed = true;
             self.armed_at = Some(now);
             self.ghost_pos = pointer;
+            self.tilt_deg = -6.0;
+            self.last_pointer_x = pointer.0;
             self.last_step_at = Some(now);
         }
     }
 
-    /// Advances the spring-followed ghost position toward `self.pointer`.
+    /// Advances the spring-followed ghost position and velocity tilt toward `self.pointer`.
     pub fn step_ghost(&mut self, now: Instant, reduced_motion: bool) -> bool {
         if !self.armed {
             return false;
         }
         if reduced_motion {
             self.ghost_pos = self.pointer;
+            self.tilt_deg = 0.0;
+            self.last_pointer_x = self.pointer.0;
             self.last_step_at = Some(now);
             return false;
         }
@@ -199,16 +209,24 @@ impl DragState {
         self.last_step_at = Some(now);
         self.ghost_pos.0 = spring_follow(self.ghost_pos.0, self.pointer.0, dt, 34.0);
         self.ghost_pos.1 = spring_follow(self.ghost_pos.1, self.pointer.1, dt, 34.0);
+        let frame_scale = (dt * 60.0).max(0.25);
+        let vx = (self.pointer.0 - self.last_pointer_x) / frame_scale;
+        self.last_pointer_x = self.pointer.0;
+        let target_tilt = (-6.0 + vx * 0.55).clamp(-16.0, 14.0);
+        self.tilt_deg = spring_follow(self.tilt_deg, target_tilt, dt, 18.0);
         let dx = self.pointer.0 - self.ghost_pos.0;
         let dy = self.pointer.1 - self.ghost_pos.1;
         let distance = (dx * dx + dy * dy).sqrt();
         if distance < 0.35 {
             self.ghost_pos = self.pointer;
         }
+        if distance < 0.35 && (self.tilt_deg + 6.0).abs() < 0.15 {
+            self.tilt_deg = -6.0;
+        }
         let pickup_active = self
             .armed_at
             .is_some_and(|t| now.saturating_duration_since(t) < DRAG_PICKUP_DURATION);
-        distance >= 0.35 || pickup_active
+        distance >= 0.35 || pickup_active || (self.tilt_deg + 6.0).abs() >= 0.15
     }
 }
 
@@ -246,10 +264,13 @@ fn render_held_visual(
     id: &'static str,
     visual: HeldVisual,
     size: f32,
+    tilt_deg: f32,
     theme: crate::theme::OnyxTheme,
 ) -> impl IntoElement {
     let icon = match visual {
-        HeldVisual::FolderSvg => render_folder_svg(true, px(size)).into_any_element(),
+        HeldVisual::FolderSvg => {
+            render_folder_svg_styled(theme.folder_icon_style, true, px(size)).into_any_element()
+        }
         HeldVisual::Thumbnail(thumb) => img(thumb)
             .w(px(size))
             .h(px(size))
@@ -266,7 +287,13 @@ fn render_held_visual(
         }
         HeldVisual::FallbackGlyph(glyph) => {
             let glyph_px = size * 0.80;
-            render_glyph(glyph, px(glyph_px), theme.accent_bright()).into_any_element()
+            render_glyph_rotated(
+                glyph,
+                px(glyph_px),
+                theme.accent_bright(),
+                tilt_deg.to_radians(),
+            )
+            .into_any_element()
         }
     };
 
@@ -288,6 +315,7 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
         return None;
     }
     let theme = view.theme;
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let visual = resolve_held_visual(view, &drag.source, drag.is_dir);
     let item_count = drag.sources.len();
 
@@ -295,15 +323,17 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
         (now.saturating_duration_since(started).as_secs_f32() / DRAG_PICKUP_DURATION.as_secs_f32())
             .clamp(0.0, 1.0)
     });
-    let scale = 0.86 + 0.14 * ease_out_back(pickup_t);
+    let eased_pickup = ease_plasma(pickup_t);
+    let scale = 0.88 + 0.16 * eased_pickup;
     let size = HELD_ICON_BASE_PX * scale;
-    let lift_y = (1.0 - ease_out_back(pickup_t)) * 6.0;
+    let lift_y = (1.0 - eased_pickup) * 6.0;
     let entrance_opacity = 0.78 + 0.22 * ease_out_cubic(pickup_t);
+    let sway_x = (drag.tilt_deg + 6.0) * 0.45;
 
     let x = drag.ghost_pos.0 - size * 0.5;
     let y = drag.ghost_pos.1 - size * 0.5 - lift_y;
 
-    let card = render_held_visual("drag-ghost-card", visual, size, theme);
+    let card = render_held_visual("drag-ghost-card", visual, size, drag.tilt_deg, theme);
     let badge_text = if drag.copy {
         format!("+{item_count}")
     } else {
@@ -326,12 +356,13 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
                 div()
                     .absolute()
                     .top(px(8.0))
-                    .left(px(10.0))
+                    .left(px(10.0 - sway_x * 0.6))
                     .opacity(0.45)
                     .child(render_held_visual(
                         "drag-ghost-stack-2",
                         back_visual,
                         size,
+                        drag.tilt_deg * 0.8,
                         theme,
                     )),
             );
@@ -342,12 +373,13 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
                 div()
                     .absolute()
                     .top(px(4.0))
-                    .left(px(5.0))
+                    .left(px(5.0 - sway_x * 0.35))
                     .opacity(0.72)
                     .child(render_held_visual(
                         "drag-ghost-stack-1",
                         mid_visual,
                         size,
+                        drag.tilt_deg * 0.9,
                         theme,
                     )),
             );
@@ -366,30 +398,77 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
             .min_w(px(20.0))
             .h(px(20.0))
             .px(px(5.0))
-            .rounded(px(10.0))
-            .bg(theme.accent_effective())
+            .rounded_full()
+            .bg(if calm_dark {
+                gpui_kit::rgb(0xf4f4f5).into()
+            } else {
+                theme.accent_effective()
+            })
             .text_size(FONT_XS)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_on_accent())
+            .text_color(if calm_dark {
+                gpui_kit::rgb(0x09090b).into()
+            } else {
+                theme.text_on_accent()
+            })
             .child(badge_text),
     );
+
+    if let Some(name) = drag
+        .source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        stack = stack.child(
+            div()
+                .absolute()
+                .top(px(size + 6.0))
+                .left(px(-65.0 + sway_x))
+                .w(px(size + 130.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(170.0))
+                        .px(px(10.0))
+                        .py(px(2.0))
+                        .rounded(RADIUS_PILL)
+                        .bg(theme.bg_elevated())
+                        .border_1()
+                        .border_color(if calm_dark {
+                            theme.glass_pill_border()
+                        } else {
+                            theme.border_strong()
+                        })
+                        .shadow_md()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_primary())
+                        .child(name.to_string()),
+                ),
+        );
+    }
 
     Some(deferred(stack).with_priority(GHOST_LAYER))
 }
 
-/// Renders the brief shrink-into-folder animation right after dropping held items.
+/// Renders the brief shrink-into-folder animation right after dropping held items (`240ms`).
 pub fn render_drop_tuck(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
     let (tuck, t) = view.ui_anim.active_drop_tuck(now)?;
     let theme = view.theme;
-    let eased = ease_out_cubic(t);
-    let size = (HELD_ICON_BASE_PX * (1.0 - 0.68 * eased)).max(16.0);
+    let eased = ease_plasma(t);
+    let scale = 1.04 - (1.04 - 0.25) * eased;
+    let size = (HELD_ICON_BASE_PX * scale).max(16.0);
     let alpha = ((1.0 - eased) * 0.95).clamp(0.0, 1.0);
     let y_drop = eased * 10.0;
+    let tilt = tuck.tilt_deg * (1.0 - eased);
     let x = tuck.from.0 - size * 0.5;
     let y = tuck.from.1 - size * 0.5 + y_drop;
 
     let visual = resolve_held_visual(view, &tuck.source, tuck.is_dir);
-    let card = render_held_visual("drag-drop-tuck", visual, size, theme);
+    let card = render_held_visual("drag-drop-tuck", visual, size, tilt, theme);
 
     Some(
         deferred(
@@ -411,6 +490,7 @@ pub fn render_drop_tuck(view: &OnyxExplorer, now: Instant) -> Option<impl IntoEl
 pub fn render_action_feedback_pill(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
     let (anim, t) = view.ui_anim.active_feedback(now)?;
     let theme = view.theme;
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
 
     let alpha = if t < 0.22 {
         ease_out_cubic(t / 0.22)
@@ -431,6 +511,7 @@ pub fn render_action_feedback_pill(view: &OnyxExplorer, now: Instant) -> Option<
     };
     let icon_color = match anim.kind {
         crate::components::animations::ActionFeedbackKind::RecycleEmptied => theme.warning_text(),
+        _ if calm_dark => theme.text_primary(),
         _ => theme.accent_bright(),
     };
     let sweep = ease_out_cubic(t);
@@ -444,10 +525,15 @@ pub fn render_action_feedback_pill(view: &OnyxExplorer, now: Instant) -> Option<
                 .left(px(left_offset))
                 .bottom(px(46.0 - rise_y))
                 .w(px(260.0))
-                .rounded(RADIUS_LG)
+                .rounded(RADIUS_PILL)
                 .border_1()
-                .border_color(theme.border_strong())
+                .border_color(if calm_dark {
+                    theme.glass_pill_border()
+                } else {
+                    theme.border_strong()
+                })
                 .bg(theme.bg_elevated())
+                .shadow_lg()
                 .overflow_hidden()
                 .opacity(alpha)
                 .child(

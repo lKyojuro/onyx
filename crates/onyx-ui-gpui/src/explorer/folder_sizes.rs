@@ -27,6 +27,17 @@ impl OnyxExplorer {
         }
     }
 
+    /// Returns `true` when cached folder-size or directory metadata shows the directory is non-empty.
+    #[must_use]
+    pub fn is_folder_non_empty(&self, path: &Path) -> bool {
+        if let Some(cached) = self.folder_sizes.get(path) {
+            return cached.total_bytes > 0 || cached.file_count > 0;
+        }
+        self.directories
+            .get(path)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
     pub(super) fn folder_size_snapshot(&self) -> HashMap<PathBuf, u64> {
         let mut sizes = HashMap::new();
         for entry in &self.all_entries {

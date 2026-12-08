@@ -255,6 +255,7 @@ impl OnyxExplorer {
             PaneId::Secondary => self.secondary.tree_state.is_expanded(&path),
         };
         if expanded {
+            self.ui_anim.trigger_tree_chevron(path.clone(), false);
             let collapsed_paths = match pane {
                 PaneId::Primary => self.tree_state.collapse(&path, recursive),
                 PaneId::Secondary => self.secondary.tree_state.collapse(&path, recursive),
@@ -311,17 +312,22 @@ impl OnyxExplorer {
                         ),
                     };
                     if applied {
+                        self.ui_anim.trigger_tree_chevron(target.clone(), true);
+                        self.ui_anim.trigger_tree_expand(target.clone());
                         self.sync_tree_view_in(pane, captured, None);
                         self.queue_entry_icons(cx);
                         cx.notify();
                         return;
                     }
                 }
+                self.ui_anim.trigger_tree_chevron(target.clone(), true);
                 self.sync_tree_view_in(pane, captured, None);
                 self.spawn_tree_subtree_load(pane, target, generation, parent_cancel, cx);
                 cx.notify();
             }
             TreeToggleAction::AlreadyLoaded => {
+                self.ui_anim.trigger_tree_chevron(path.clone(), true);
+                self.ui_anim.trigger_tree_expand(path.clone());
                 self.sync_tree_view_in(pane, captured, None);
                 self.queue_entry_icons(cx);
                 cx.notify();
@@ -420,6 +426,7 @@ impl OnyxExplorer {
                 if !applied {
                     return;
                 }
+                explorer.ui_anim.trigger_tree_expand(target.clone());
                 explorer.sync_tree_view_in(pane, captured, None);
                 explorer.queue_entry_icons(cx);
                 explorer.update_preview(cx);
@@ -541,6 +548,7 @@ impl OnyxExplorer {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        self.ui_anim.trigger_sidebar_slide(self.sidebar_visible);
         self.layout_touched = true;
         self.persist_session();
         cx.notify();

@@ -19,11 +19,13 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
     RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     ExtractIconExW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
-    SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON, SHGetFileInfoW, SHGetStockIconInfo,
-    SHSTOCKICONID, SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED, SIID_DRIVENET, SIID_DRIVERAM,
-    SIID_DRIVEREMOVE, SIID_RECYCLER, SIID_RECYCLERFULL,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON, SHGetFileInfoW,
+    SHGetImageList, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID,
+    SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED, SIID_DRIVENET, SIID_DRIVERAM, SIID_DRIVEREMOVE,
+    SIID_RECYCLER, SIID_RECYCLERFULL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{PCWSTR, PWSTR};
@@ -45,13 +47,15 @@ pub enum IconSize {
     Small,
     /// Standard large shell icon (`SHGFI_LARGEICON`, 32x32 at 100% DPI, scaled on HiDPI).
     Large,
+    /// High-resolution icon (`SHIL_JUMBO` 256x256 when populated, falling back to `SHIL_EXTRALARGE` 48x48 and 32x32).
+    Jumbo,
 }
 
 impl IconSize {
     fn shgfi_flag(self) -> SHGFI_FLAGS {
         match self {
             Self::Small => SHGFI_SMALLICON,
-            Self::Large => SHGFI_LARGEICON,
+            Self::Large | Self::Jumbo => SHGFI_LARGEICON,
         }
     }
 }
@@ -160,6 +164,77 @@ fn shgetfileinfo_icon(
     }
 }
 
+fn shgetfileinfo_sysicon_index(
+    wide_path: &[u16],
+    attrs: FILE_FLAGS_AND_ATTRIBUTES,
+    use_file_attrs: bool,
+) -> Option<i32> {
+    let mut flags = SHGFI_SYSICONINDEX;
+    if use_file_attrs {
+        flags |= SHGFI_USEFILEATTRIBUTES;
+    }
+    let mut sfi = SHFILEINFOW::default();
+
+    let status = {
+        let _lookup = SHELL_ICON_LOOKUP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `wide_path` is null-terminated UTF-16 and `sfi` is a valid `SHFILEINFOW` buffer.
+        unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                attrs,
+                Some(&raw mut sfi),
+                size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        }
+    };
+
+    if status == 0 { None } else { Some(sfi.iIcon) }
+}
+
+fn extract_imagelist_icon(icon_index: i32, shil_flag: u32) -> Option<RgbaIcon> {
+    let list_id = i32::try_from(shil_flag).ok()?;
+    // SAFETY: `SHGetImageList` queries the shell's COM image list on an STA-initialized thread.
+    let image_list: IImageList = unsafe { SHGetImageList(list_id) }.ok()?;
+    // SAFETY: `image_list` is a valid `IImageList` and `GetIcon` returns an owned `HICON` wrapped immediately in `IconGuard`.
+    let hicon = unsafe { image_list.GetIcon(icon_index, ILD_TRANSPARENT.0) }.ok()?;
+    if hicon.is_invalid() {
+        return None;
+    }
+    decode_icon_rgba(&IconGuard(hicon))
+}
+
+fn has_top_left_only_padding(icon: &RgbaIcon) -> bool {
+    if icon.width < 128 || icon.height < 128 {
+        return false;
+    }
+    let half_w = icon.width / 2;
+    let half_h = icon.height / 2;
+    for y in 0..icon.height {
+        for x in 0..icon.width {
+            if x < half_w && y < half_h {
+                continue;
+            }
+            let idx = ((y * icon.width + x) as usize) * 4;
+            if icon.pixels.get(idx + 3).copied().unwrap_or(0) != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn extract_jumbo_icon_from_index(icon_index: i32) -> Option<RgbaIcon> {
+    if let Some(jumbo) = extract_imagelist_icon(icon_index, SHIL_JUMBO)
+        && !has_top_left_only_padding(&jumbo)
+    {
+        return Some(jumbo);
+    }
+    extract_imagelist_icon(icon_index, SHIL_EXTRALARGE)
+}
+
 fn decode_icon_rgba(icon_guard: &IconGuard) -> Option<RgbaIcon> {
     let mut icon_info = ICONINFO::default();
     // SAFETY: `icon_guard.0` is a valid `HICON`. Returned bitmaps are wrapped immediately in RAII guards.
@@ -262,6 +337,12 @@ pub fn extract_file_icon_rgba_sized(path: &Path, is_dir: bool, size: IconSize) -
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
+    if matches!(size, IconSize::Jumbo)
+        && let Some(icon_idx) = shgetfileinfo_sysicon_index(&wide, attrs, true)
+        && let Some(icon) = extract_jumbo_icon_from_index(icon_idx)
+    {
+        return Some(icon);
+    }
     let flags = SHGFI_ICON | size.shgfi_flag() | SHGFI_USEFILEATTRIBUTES;
     let icon_guard = shgetfileinfo_icon(&wide, attrs, flags)?;
     decode_icon_rgba(&icon_guard)
@@ -330,20 +411,33 @@ pub fn extract_path_icon_rgba_sized(path: &Path, is_dir: bool, size: IconSize) -
     let _com = ComGuard::init_sta().ok();
 
     let wide = to_wide_null(path.as_os_str());
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    if matches!(size, IconSize::Jumbo) {
+        let jumbo = if !path.as_os_str().is_empty() {
+            shgetfileinfo_sysicon_index(&wide, FILE_FLAGS_AND_ATTRIBUTES(0), false)
+                .and_then(extract_jumbo_icon_from_index)
+        } else {
+            None
+        }
+        .or_else(|| {
+            shgetfileinfo_sysicon_index(&wide, attrs, true).and_then(extract_jumbo_icon_from_index)
+        });
+        if jumbo.is_some() {
+            return jumbo;
+        }
+    }
+
     let direct_flags = SHGFI_ICON | size.shgfi_flag();
     let icon_guard = if !path.as_os_str().is_empty() {
         shgetfileinfo_icon(&wide, FILE_FLAGS_AND_ATTRIBUTES(0), direct_flags)
     } else {
         None
     }
-    .or_else(|| {
-        let attrs = if is_dir {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        };
-        shgetfileinfo_icon(&wide, attrs, direct_flags | SHGFI_USEFILEATTRIBUTES)
-    })?;
+    .or_else(|| shgetfileinfo_icon(&wide, attrs, direct_flags | SHGFI_USEFILEATTRIBUTES))?;
 
     decode_icon_rgba(&icon_guard)
 }
@@ -518,7 +612,7 @@ pub fn extract_icon_from_location_rgba(location: &str, size: IconSize) -> Option
 
     if extracted > 0 {
         let preferred = match size {
-            IconSize::Large => large_guard.as_ref().or(small_guard.as_ref()),
+            IconSize::Large | IconSize::Jumbo => large_guard.as_ref().or(small_guard.as_ref()),
             IconSize::Small => small_guard.as_ref().or(large_guard.as_ref()),
         };
         if let Some(guard) = preferred
@@ -763,5 +857,38 @@ mod tests {
         let wsl = extract_drive_icon_rgba(Path::new(r"\\wsl.localhost\Ubuntu"), DriveKind::Wsl)
             .expect("Windows should resolve WSL Tux or network fallback icon");
         assert_valid_rgba_icon(&wsl, 16);
+    }
+
+    #[test]
+    fn has_top_left_only_padding_detects_legacy_jumbo_canvas() {
+        let mut padded = vec![0u8; 256 * 256 * 4];
+        for y in 0..48 {
+            for x in 0..48 {
+                let idx = (y * 256 + x) * 4;
+                padded[idx + 3] = 0xFF;
+            }
+        }
+        assert!(has_top_left_only_padding(&RgbaIcon {
+            width: 256,
+            height: 256,
+            pixels: padded.clone(),
+        }));
+
+        // An icon spanning into the bottom-right quadrant is a genuine 256x256 asset.
+        let corner_idx = (200 * 256 + 200) * 4;
+        padded[corner_idx + 3] = 0xFF;
+        assert!(!has_top_left_only_padding(&RgbaIcon {
+            width: 256,
+            height: 256,
+            pixels: padded,
+        }));
+    }
+
+    #[test]
+    fn extract_jumbo_icon_returns_at_least_48px_bitmap() {
+        let _shell = shell_icon_guard();
+        let jumbo = extract_file_icon_rgba_sized(Path::new("notes.txt"), false, IconSize::Jumbo)
+            .expect("Windows should provide an ExtraLarge/Jumbo icon for .txt");
+        assert_valid_rgba_icon(&jumbo, 48);
     }
 }

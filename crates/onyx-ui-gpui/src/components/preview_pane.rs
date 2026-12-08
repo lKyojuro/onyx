@@ -10,7 +10,9 @@ use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph, rgba_pixels_to_render_image};
-use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::theme::{
+    FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL,
+};
 use gpui_kit::{
     AnyElement, Context, FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement,
     MouseButton, ObjectFit, ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled,
@@ -455,6 +457,7 @@ pub fn render_quick_look_modal(
         format!("Quick Look, {}", view.preview.title)
     };
 
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
     let modal_card = div()
         .id("quick-look-card")
         .role(Role::Dialog)
@@ -469,10 +472,15 @@ pub fn render_quick_look_modal(
         .max_h(relative(0.84))
         .mt(settle_mt)
         .opacity(0.18 + 0.82 * anim_p)
-        .rounded(RADIUS_LG)
+        .rounded(RADIUS_XL)
         .border_1()
-        .border_color(theme.border_strong())
+        .border_color(if calm_dark {
+            theme.glass_pill_border()
+        } else {
+            theme.border_strong()
+        })
         .bg(theme.bg_elevated())
+        .shadow_lg()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();

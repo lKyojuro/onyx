@@ -9,7 +9,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, rgb, rgba, solid_background,
 };
 use onyx_config::ResolvedCustomColors;
-use onyx_core::ThemeMode as OnyxThemeMode;
+use onyx_core::{FolderIconStyle, ThemeMode as OnyxThemeMode};
 
 /// Default Windows 11 Dark Fluent accent (`#60cdff`).
 pub const DEFAULT_ACCENT_RGB: u32 = 0x60cdff;
@@ -28,6 +28,11 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
         name: "System",
         hex: None,
         preview_rgb: DEFAULT_ACCENT_RGB,
+    },
+    AccentPreset {
+        name: "Obsidian Silver",
+        hex: Some("#E4E4E7"),
+        preview_rgb: 0xe4e4e7,
     },
     AccentPreset {
         name: "Windows Blue",
@@ -229,6 +234,7 @@ pub struct OnyxTheme {
     pub oled_mode: bool,
     pub palette: ThemePalette,
     pub accent_rgb: u32,
+    pub folder_icon_style: FolderIconStyle,
     pub custom_colors: Option<ResolvedCustomColors>,
 }
 
@@ -239,6 +245,7 @@ impl Default for OnyxTheme {
             oled_mode: false,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            folder_icon_style: FolderIconStyle::Warm,
             custom_colors: None,
         }
     }
@@ -254,6 +261,7 @@ impl OnyxTheme {
             oled_mode: false,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            folder_icon_style: FolderIconStyle::Warm,
             custom_colors: None,
         }
     }
@@ -267,6 +275,7 @@ impl OnyxTheme {
             oled_mode: true,
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
+            folder_icon_style: FolderIconStyle::Warm,
             custom_colors: None,
         }
     }
@@ -281,6 +290,7 @@ impl OnyxTheme {
                 oled_mode: false,
                 palette,
                 accent_rgb: spec.default_accent,
+                folder_icon_style: FolderIconStyle::Warm,
                 custom_colors: None,
             }
         } else {
@@ -332,7 +342,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x191919).into()
+            rgb(0x0a0a0c).into()
         } else {
             rgb(0xedf1f6).into()
         }
@@ -349,7 +359,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x202020).into()
+            rgb(0x101013).into()
         } else {
             rgb(0xe4eaf2).into()
         }
@@ -366,7 +376,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x000000).into()
         } else if self.dark_mode {
-            rgb(0x1c1c1c).into()
+            rgb(0x0d0d10).into()
         } else {
             rgb(0xe8edf4).into()
         }
@@ -383,7 +393,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x0a0a0a).into()
         } else if self.dark_mode {
-            rgb(0x242424).into()
+            rgb(0x101013).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -400,7 +410,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x080808).into()
         } else if self.dark_mode {
-            rgb(0x202020).into()
+            rgb(0x131317).into()
         } else {
             rgb(0xf5f7fa).into()
         }
@@ -417,7 +427,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x121212).into()
         } else if self.dark_mode {
-            rgb(0x2c2c2c).into()
+            rgb(0x151519).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -434,7 +444,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x181818).into()
         } else if self.dark_mode {
-            rgb(0x2d2d2d).into()
+            rgba(0xffffff0b).into()
         } else {
             rgb(0xdfe7f1).into()
         }
@@ -448,7 +458,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x222222).into()
         } else if self.dark_mode {
-            rgb(0x383838).into()
+            rgba(0xffffff14).into()
         } else {
             rgb(0xcfdae8).into()
         }
@@ -462,7 +472,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x1f1f1f).into()
         } else if self.dark_mode {
-            rgb(0x323232).into()
+            rgba(0xffffff16).into()
         } else {
             rgb(0xd5e0ee).into()
         }
@@ -476,7 +486,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x080808).into()
         } else if self.dark_mode {
-            rgb(0x272727).into()
+            rgba(0xffffff08).into()
         } else {
             rgb(0xffffff).into()
         }
@@ -491,7 +501,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x070707).into()
         } else if self.dark_mode {
-            rgb(0x1b1b1b).into()
+            rgb(0x0c0c0f).into()
         } else {
             rgb(0xeef2f7).into()
         }
@@ -505,7 +515,7 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x161616).into()
         } else if self.dark_mode {
-            rgb(0x323232).into()
+            rgba(0xffffff0f).into()
         } else {
             rgb(0xdfe7f1).into()
         }
@@ -534,9 +544,9 @@ impl OnyxTheme {
             return rgb(spec.border_subtle).into();
         }
         if self.oled_mode {
-            rgb(0x1f1f1f).into()
+            rgb(0x1a1a1a).into()
         } else if self.dark_mode {
-            rgb(0x323232).into()
+            rgba(0xffffff0b).into()
         } else {
             rgb(0xcbd5e2).into()
         }
@@ -548,9 +558,9 @@ impl OnyxTheme {
             return rgb(spec.border_strong).into();
         }
         if self.oled_mode {
-            rgb(0x363636).into()
+            rgb(0x2d2d2d).into()
         } else if self.dark_mode {
-            rgb(0x4d4d4d).into()
+            rgba(0xffffff18).into()
         } else {
             rgb(0x8798ac).into()
         }
@@ -585,7 +595,7 @@ impl OnyxTheme {
             return rgb(spec.text_primary).into();
         }
         if self.dark_mode {
-            rgb(0xffffff).into()
+            rgb(0xececef).into()
         } else {
             rgb(0x141c29).into()
         }
@@ -600,7 +610,7 @@ impl OnyxTheme {
             return rgb(spec.text_secondary).into();
         }
         if self.dark_mode {
-            rgb(0xd2d2d2).into()
+            rgb(0x9898a2).into()
         } else {
             rgb(0x3f5065).into()
         }
@@ -615,7 +625,7 @@ impl OnyxTheme {
             return rgb(spec.text_muted).into();
         }
         if self.dark_mode {
-            rgb(0x9e9e9e).into()
+            rgb(0x5c5c66).into()
         } else {
             rgb(0x516177).into()
         }
@@ -673,7 +683,7 @@ impl OnyxTheme {
             return rgb(spec.folder_tint).into();
         }
         if self.dark_mode {
-            rgb(0xd4d4d4).into()
+            rgb(0xa79bc8).into()
         } else {
             rgb(0x465c78).into()
         }
@@ -685,7 +695,7 @@ impl OnyxTheme {
             return rgb(spec.file_tint).into();
         }
         if self.dark_mode {
-            rgb(0xa6a6a6).into()
+            rgb(0x9898a2).into()
         } else {
             rgb(0x516177).into()
         }
@@ -800,9 +810,80 @@ impl OnyxTheme {
         if self.oled_mode {
             rgb(0x050505).into()
         } else if self.dark_mode {
-            rgb(0x141414).into()
+            rgb(0x0d0d10).into()
         } else {
             rgb(0xffffff).into()
+        }
+    }
+
+    // ---- Calm Obsidian Glass pill & indicator helpers ----
+
+    /// Tactile glass-pill fill for active sidebar items and tabs.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn glass_pill_active_fill(self) -> Background {
+        if self.dark_mode {
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0xffffff12), 0.0),
+                linear_color_stop(rgba(0xffffff07), 1.0),
+            )
+        } else {
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x141c2912), 0.0),
+                linear_color_stop(rgba(0x141c2908), 1.0),
+            )
+        }
+    }
+
+    /// Subtle hairline border for active glass pills.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn glass_pill_border(self) -> Hsla {
+        if self.dark_mode {
+            rgba(0xffffff14).into()
+        } else {
+            rgba(0x141c2920).into()
+        }
+    }
+
+    /// Translucent glass surface fill for pill inputs and filter bars.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn glass_surface_bg(self) -> Hsla {
+        if self.dark_mode {
+            rgba(0xffffff08).into()
+        } else {
+            rgba(0xffffffcc).into()
+        }
+    }
+
+    /// Calm smoke-lavender/silver folder glyph tint for sidebar entries.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn sidebar_folder_tint(self, active: bool) -> Hsla {
+        if self.dark_mode {
+            if active {
+                rgb(0xc4b8e6).into()
+            } else {
+                rgb(0xa79bc8).into()
+            }
+        } else if active {
+            rgb(0x5c5280).into()
+        } else {
+            rgb(0x706694).into()
+        }
+    }
+
+    /// Crisp vertical selection bar indicator color.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn selection_indicator(self) -> Hsla {
+        if self.dark_mode && matches!(self.palette, ThemePalette::Standard) {
+            rgba(0xffffffb8).into()
+        } else {
+            self.accent_bright()
         }
     }
 
@@ -894,6 +975,7 @@ impl OnyxTheme {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn accent_bar_vertical(self) -> Background {
         if let Some(spec) = celestial_spec(self.palette) {
@@ -972,6 +1054,10 @@ pub fn led_color(intensity: u8) -> Hsla {
 pub const RADIUS_SM: Pixels = px(5.0);
 pub const RADIUS_MD: Pixels = px(8.0);
 pub const RADIUS_LG: Pixels = px(12.0);
+#[allow(dead_code)]
+pub const RADIUS_XL: Pixels = px(16.0);
+#[allow(dead_code)]
+pub const RADIUS_PILL: Pixels = px(999.0);
 
 // ---- Spacing scale ----
 
@@ -1082,5 +1168,29 @@ mod tests {
         assert!(!themed.oled_mode);
         assert_eq!(themed.bg_base(), rgb(0x1E222A).into());
         assert_eq!(themed.accent_rgb, 0x88C0D0);
+    }
+
+    #[test]
+    fn obsidian_glass_dark_tokens_match_design_spec() {
+        let dark = OnyxTheme::new(true);
+        let light = OnyxTheme::new(false);
+        assert_eq!(dark.bg_base(), rgb(0x0a0a0c).into());
+        assert_eq!(dark.bg_surface(), rgb(0x101013).into());
+        assert_eq!(dark.text_primary(), rgb(0xececef).into());
+        assert_eq!(dark.folder_tint(), rgb(0xa79bc8).into());
+
+        let _ = dark.glass_pill_active_fill();
+        let _ = light.glass_pill_active_fill();
+        assert_ne!(dark.glass_pill_border(), light.glass_pill_border());
+        assert_ne!(dark.glass_surface_bg(), light.glass_surface_bg());
+        assert_ne!(
+            dark.sidebar_folder_tint(true),
+            dark.sidebar_folder_tint(false)
+        );
+        assert_ne!(
+            light.sidebar_folder_tint(true),
+            light.sidebar_folder_tint(false)
+        );
+        assert_ne!(dark.selection_indicator(), light.selection_indicator());
     }
 }

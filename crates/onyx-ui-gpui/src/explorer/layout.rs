@@ -309,27 +309,17 @@ impl OnyxExplorer {
         });
     }
 
-    /// Arms one display frame to step active tab/modal/drag UI animations (0% idle overhead).
+    /// Arms one display-vsync frame callback to keep UI/drag/activity animations locked to the monitor refresh rate (0% idle overhead).
     pub(super) fn arm_ui_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ui_anim_frame_armed {
             return;
         }
         self.ui_anim_frame_armed = true;
         let this = cx.entity();
-        window.on_next_frame(move |window, cx| {
+        window.on_next_frame(move |_window, cx| {
             this.update(cx, |explorer, cx| {
                 explorer.ui_anim_frame_armed = false;
-                let now = Instant::now();
-                explorer.ui_anim.prune_finished(now);
-                let mut keep_pumping = explorer.ui_anim.is_active(now);
-                let reduced_motion = cx.reduce_motion();
-                if let Some(drag) = explorer.drag.as_mut() {
-                    keep_pumping |= drag.step_ghost(now, reduced_motion);
-                }
                 cx.notify();
-                if keep_pumping {
-                    explorer.arm_ui_anim_frame(window, cx);
-                }
             });
         });
     }

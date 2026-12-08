@@ -17,7 +17,10 @@ impl Render for OnyxExplorer {
             .drag
             .as_mut()
             .is_some_and(|drag| drag.step_ghost(now, reduced_motion));
-        if self.ui_anim.is_active(now) || drag_animating {
+        if self.ui_anim.is_active(now)
+            || drag_animating
+            || (!reduced_motion && self.is_activity_active())
+        {
             self.arm_ui_anim_frame(window, cx);
         }
 
@@ -34,7 +37,19 @@ impl Render for OnyxExplorer {
                 .pb(px(frame_pad_bottom));
         }
 
-        if let Some(sidebar_el) = sidebar::render_sidebar(self, layout.sidebar_w, cx) {
+        let sidebar_factor =
+            self.ui_anim
+                .sidebar_width_factor(self.sidebar_visible, now, reduced_motion);
+        let animated_sidebar_w = if self.sidebar_visible {
+            layout.sidebar_w * sidebar_factor
+        } else if sidebar_factor > 0.01 {
+            self.sidebar_width * sidebar_factor
+        } else {
+            0.0
+        };
+        if let Some(sidebar_el) =
+            sidebar::render_sidebar(self, animated_sidebar_w, sidebar_factor, cx)
+        {
             workspace = workspace.child(sidebar_el);
         }
         if self.sidebar_visible {

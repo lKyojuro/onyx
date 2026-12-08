@@ -812,7 +812,7 @@ pub fn render_toolbar(
         .w_full()
         .h(px(40.0))
         .flex_shrink_0()
-        .px(px(10.0))
+        .px(px(14.0))
         .py(px(6.0))
         .gap(px(4.0))
         .bg(theme.bg_toolbar_fill())

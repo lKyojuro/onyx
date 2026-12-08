@@ -108,18 +108,19 @@ use onyx_preview::{
 use onyx_search::{IndexBackendMode, SearchIndex, SearchQuery, UnifiedSearchEngine};
 use onyx_windows::{
     ConnectShareRequest, DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind,
-    FolderApp, InlineMediaPlayer, IpcCommand, MediaPlaybackUpdate, NetworkConnection,
+    FolderApp, IconSize, InlineMediaPlayer, IpcCommand, MediaPlaybackUpdate, NetworkConnection,
     RecycleBinItem, RemoteShareInfo, RgbaIcon, SingleInstanceServer, TerminalProfile, TrayCommand,
     TrayIcon, VolumeHotplugWatcher, connect_network_share, disconnect_network_share,
     discover_installed_folder_apps, empty_recycle_bin, enumerate_drives, enumerate_known_folders,
     enumerate_network_connections, enumerate_recycle_bin, enumerate_server_shares,
-    extract_drive_icon_rgba, extract_file_icon_rgba, extract_media_metadata,
-    extract_path_icon_rgba, extract_shell_thumbnail_rgba, format_media_time, get_clipboard_files,
-    hide_window, launch_folder_in_app, launch_terminal_with_profile, open_file, open_with_dialog,
-    recycle_bin_icon_rgba, restore_recycle_bin_items, restore_window, set_clipboard_files,
-    set_desktop_wallpaper, set_lock_screen_wallpaper, show_context_menu, show_properties_dialog,
-    start_external_file_drag, start_single_instance_server, start_tray_icon,
-    start_volume_hotplug_watcher, trim_process_working_set,
+    extract_drive_icon_rgba, extract_file_icon_rgba_sized, extract_media_metadata,
+    extract_path_icon_rgba, extract_path_icon_rgba_sized, extract_shell_thumbnail_rgba,
+    format_media_time, get_clipboard_files, hide_window, launch_folder_in_app,
+    launch_terminal_with_profile, open_file, open_with_dialog, recycle_bin_icon_rgba,
+    restore_recycle_bin_items, restore_window, set_clipboard_files, set_desktop_wallpaper,
+    set_lock_screen_wallpaper, show_context_menu, show_properties_dialog, start_external_file_drag,
+    start_single_instance_server, start_tray_icon, start_volume_hotplug_watcher,
+    trim_process_working_set,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -504,8 +505,6 @@ pub struct OnyxExplorer {
     pub(crate) thumbnail_cancel: CancellationToken,
     pub(crate) is_loading: bool,
     pub(crate) error_message: Option<String>,
-    pub(crate) anim_frame: usize,
-    pub(crate) anim_running: bool,
     pub(crate) directories: DirectoryCache,
     pub(crate) folder_sizes: FolderSizeCache,
     pub(crate) folder_size_store: Option<Arc<FolderSizeStore>>,
@@ -722,6 +721,7 @@ impl OnyxExplorer {
             oled_mode: settings_overlay::resolve_oled_mode(initial_config.theme),
             palette: crate::theme::palette_for_mode(initial_config.theme),
             accent_rgb: fallback_accent,
+            folder_icon_style: initial_config.folder_icon_style,
             custom_colors: None,
         };
         if let Some(custom_id) = initial_config.custom_theme.as_deref()
@@ -906,8 +906,6 @@ impl OnyxExplorer {
             thumbnail_cancel: CancellationToken::new(),
             is_loading: false,
             error_message: None,
-            anim_frame: 0,
-            anim_running: false,
             directories: DirectoryCache::default(),
             folder_sizes: FolderSizeCache::default(),
             folder_size_store: None,
@@ -1814,7 +1812,7 @@ impl OnyxExplorer {
 
     fn workspace_files_height(&self) -> f32 {
         let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
-        (self.viewport_size.1 - 172.0 - frame_pad_bottom).max(240.0)
+        (self.viewport_size.1 - 178.0 - frame_pad_bottom).max(240.0)
     }
 
     /// Returns `(left_x, width)` in viewport coordinates for `pane`.
@@ -2421,9 +2419,9 @@ impl OnyxExplorer {
                     // Windows stock icons: they have no path, the key carries the state.
                     recycle_bin_icon_rgba(key.ends_with(":full"))
                 } else if key.starts_with("path:") {
-                    extract_path_icon_rgba(&path, is_dir)
+                    extract_path_icon_rgba_sized(&path, is_dir, IconSize::Jumbo)
                 } else {
-                    extract_file_icon_rgba(&path, is_dir)
+                    extract_file_icon_rgba_sized(&path, is_dir, IconSize::Jumbo)
                 };
                 batch.push((key, icon));
                 if batch.len() == batch_limit {
@@ -2457,36 +2455,12 @@ impl OnyxExplorer {
 
     // ---- Async Folder Size Calculation (onyx-cache + onyx-fs) ----
 
-    // ---- LED Dot-Matrix Animation (zero idle timer wakeups) ----
+    // ---- LED Dot-Matrix & Transfer Shimmer VSync Wake ----
 
     fn ensure_led_animation(&mut self, cx: &mut Context<Self>) {
-        if self.anim_running || !self.is_activity_active() {
-            return;
+        if self.is_activity_active() {
+            cx.notify();
         }
-        self.anim_running = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(65))
-                    .await;
-                let keep_going = this
-                    .update(cx, |explorer, cx| {
-                        if !explorer.is_activity_active() {
-                            explorer.anim_running = false;
-                            cx.notify();
-                            return false;
-                        }
-                        explorer.anim_frame = explorer.anim_frame.wrapping_add(1);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 }
 

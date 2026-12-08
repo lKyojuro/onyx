@@ -5,7 +5,7 @@ use crate::components::vertical_divider;
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::led_pill::render_led_status_pill;
-use crate::theme::{FONT_XS, RADIUS_SM};
+use crate::theme::{FONT_XS, RADIUS_PILL};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, px,
@@ -13,7 +13,7 @@ use gpui_kit::{
 use onyx_core::{format_bytes, normalize_display_path};
 
 /// Renders the 30px bottom status bar with counts, selection info, path, mode badges, and LED pill.
-pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -> impl IntoElement {
+pub fn render_status_bar(view: &OnyxExplorer, cx: &mut Context<OnyxExplorer>) -> impl IntoElement {
     let theme = view.theme;
     let active = view.active_pane_state();
     let count = active.entries.len();
@@ -95,12 +95,17 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
         );
 
     if let Some(sel) = selection_text {
+        let calm_dark = theme.dark_mode && !theme.is_celestial();
         left_group = left_group.child(vertical_divider(theme, px(12.0))).child(
             div()
                 .flex_shrink_0()
                 .text_size(FONT_XS)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.accent_bright())
+                .text_color(if calm_dark {
+                    theme.text_primary()
+                } else {
+                    theme.accent_bright()
+                })
                 .child(sel),
         );
     }
@@ -134,9 +139,9 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
                 .flex_shrink_0()
                 .max_w(px(210.0))
                 .h(px(20.0))
-                .px(px(6.0))
+                .px(px(7.0))
                 .gap(px(4.0))
-                .rounded(RADIUS_SM)
+                .rounded(RADIUS_PILL)
                 .border_1()
                 .border_color(if git.dirty_count > 0 {
                     theme.accent_border()
@@ -216,10 +221,18 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
         );
     }
 
+    let activity_active = view.is_activity_active();
+    let led_frame = if activity_active && !cx.reduce_motion() {
+        static LED_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let epoch = *LED_EPOCH.get_or_init(std::time::Instant::now);
+        (epoch.elapsed().as_millis() / 65) as usize
+    } else {
+        0
+    };
     right_group = right_group.child(render_led_status_pill(
         &view.led_label(),
-        view.anim_frame,
-        view.is_activity_active(),
+        led_frame,
+        activity_active,
         theme,
     ));
 
@@ -232,10 +245,10 @@ pub fn render_status_bar(view: &OnyxExplorer, _cx: &mut Context<OnyxExplorer>) -
         .items_center()
         .justify_between()
         .w_full()
-        .h(px(30.0))
+        .h(px(32.0))
         .flex_shrink_0()
-        .pl(px(12.0))
-        .pr(px(10.0))
+        .pl(px(16.0))
+        .pr(px(12.0))
         .gap(px(8.0))
         .bg(theme.bg_status_bar_fill())
         .border_t_1()

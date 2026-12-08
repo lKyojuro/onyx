@@ -551,6 +551,21 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    pub fn set_folder_icon_style(
+        &mut self,
+        style: onyx_core::FolderIconStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.folder_icon_style == style && self.theme.folder_icon_style == style {
+            return;
+        }
+        self.config.folder_icon_style = style;
+        self.theme.folder_icon_style = style;
+        self.persist_config();
+        self.status_message = Some(format!("Folder style: {}", style.label()));
+        cx.notify();
+    }
+
     pub fn set_accent_hex(&mut self, accent_hex: Option<String>, cx: &mut Context<Self>) {
         self.config.accent_hex = accent_hex.clone();
         self.persist_config();

@@ -8,7 +8,7 @@ use crate::components::a11y;
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::search_index::{SearchRun, SearchStatus};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_SM, RADIUS_XL};
 use gpui_kit::{
     Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled,
@@ -1020,6 +1020,7 @@ pub fn render_command_palette(
     };
 
     let anim_p = view.ui_anim.modal_progress(std::time::Instant::now());
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
 
     let mut card = div()
         .id("palette-card")
@@ -1033,10 +1034,15 @@ pub fn render_command_palette(
         .h(px(CARD_HEIGHT))
         .mt(px((1.0 - anim_p) * 10.0))
         .opacity(0.18 + 0.82 * anim_p)
-        .rounded(RADIUS_LG)
+        .rounded(RADIUS_XL)
         .border_1()
-        .border_color(theme.border_strong())
+        .border_color(if calm_dark {
+            theme.glass_pill_border()
+        } else {
+            theme.border_strong()
+        })
         .bg(theme.bg_elevated())
+        .shadow_lg()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -1048,15 +1054,19 @@ pub fn render_command_palette(
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .h(px(38.0))
+                .h(px(40.0))
                 .flex_shrink_0()
-                .px(px(10.0))
+                .px(px(12.0))
                 .border_b_1()
                 .border_color(theme.border_subtle())
                 .child(render_glyph(
                     OnyxGlyph::Search,
                     px(15.0),
-                    theme.accent_bright(),
+                    if calm_dark {
+                        theme.text_secondary()
+                    } else {
+                        theme.accent_bright()
+                    },
                 ))
                 .child(
                     div()
@@ -1077,6 +1087,19 @@ pub fn render_command_palette(
                         .text_size(FONT_XS)
                         .text_color(theme.text_muted())
                         .child(header_note),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(RADIUS_SM)
+                        .bg(theme.glass_surface_bg())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted())
+                        .child("ESC"),
                 ),
         )
         .child(

@@ -1,8 +1,8 @@
-# Onyx — Nächste Schritte (Stand v0.2.0)
+# Onyx — Nächste Schritte (Stand v0.3.0)
 
 Onyx läuft seit dem GPUI-Umstieg ([ADR 0004](decisions/0004-gpui-main-ui.md)) vollständig über `crates/onyx-ui-gpui` (`onyx.exe`, DirectX 11 / DirectWrite). Die bisherigen Meilensteine stehen in der [Roadmap](ROADMAP.md) und im [Changelog](../CHANGELOG.md), die Messwerte in [PERFORMANCE.md](PERFORMANCE.md).
 
-## 1. Alltags-Verifikation (`v0.2.0` Dogfooding)
+## 1. Alltags-Verifikation (`v0.3.0` Dogfooding)
 
 Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
 
@@ -21,4 +21,4 @@ Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
   - Cold-Start wieder unter `< 300 ms` gedrückt (`251,00 ms` Median bei `--new-window D:\Onyx`).
   - Release-Binary-Größe von `44,58 MB` auf `26,62 MB` reduziert (`opt-level = "s"` global + `opt-level = 3` für Core-/FS-/Search-/Operations-Crates) und Idle-`PrivateMemorySize64` auf `85,04 MB` gesenkt.
 - [x] **Transfer-Engine Upgrade:** Pause/Resume für laufende Kopier-/Verschiebevorgänge, Transfer-Queue und optionale Byte-für-Byte-/Hash-Verifizierung.
-- [ ] **Code-Signing & offizielles GitHub-Release:** Signierte MSI/MSIX-Installer und öffentliches Tag-Release (`git tag v0.2.0`) veröffentlichen.
+- [ ] **Code-Signing & offizielles GitHub-Release:** Signierte MSI/MSIX-Installer und öffentliches Tag-Release (`git tag v0.3.0` / `v1.0.0`) veröffentlichen.

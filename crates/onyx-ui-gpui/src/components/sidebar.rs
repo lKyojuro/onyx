@@ -4,7 +4,7 @@ use crate::components::tooltip::with_tooltip;
 use crate::components::{ClickHandler, MouseMoveHandler};
 use crate::explorer::{OnyxExplorer, same_path};
 use crate::icons::{OnyxGlyph, RECYCLE_BIN_ICON_PREFIX, path_icon_key, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_PILL, RADIUS_SM};
 use gpui_kit::{
     Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
     ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img,
@@ -23,22 +23,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Renders the collapsible, resizable sidebar matching `sidebar.slint`.
+/// Renders the collapsible, resizable sidebar with smooth `200ms` slide width & opacity.
 pub fn render_sidebar(
     view: &OnyxExplorer,
     width: f32,
+    opacity: f32,
     cx: &mut Context<OnyxExplorer>,
 ) -> Option<impl IntoElement> {
-    if !view.sidebar_visible {
+    if width < 1.0 {
         return None;
     }
 
     let theme = view.theme;
     let current = view.current_path();
-    let home_icon = view
-        .icons
-        .get(&path_icon_key(&view.home_path))
-        .map(Arc::clone);
 
     // Home item
     let home_active = !view.home_path.as_os_str().is_empty() && same_path(current, &view.home_path);
@@ -50,7 +47,7 @@ pub fn render_sidebar(
         "sidebar-home".into(),
         "Home",
         OnyxGlyph::Home,
-        home_icon,
+        None,
         home_active,
         false,
         theme,
@@ -78,7 +75,7 @@ pub fn render_sidebar(
         .gap(px(3.0))
         .child(section_header(
             "hdr-favorites",
-            "FAVORITES",
+            "Favorites",
             fav_collapsed,
             theme,
             cx.listener(|explorer, _, _, cx| {
@@ -144,7 +141,7 @@ pub fn render_sidebar(
         .gap(px(3.0))
         .child(section_header(
             "hdr-quick-access",
-            "QUICK ACCESS",
+            "Pinned",
             qa_collapsed,
             theme,
             cx.listener(|explorer, _, _, cx| {
@@ -157,26 +154,16 @@ pub fn render_sidebar(
             if folder.kind == KnownFolderKind::Home {
                 continue;
             }
-            let glyph = match folder.kind {
-                KnownFolderKind::Desktop => OnyxGlyph::Desktop,
-                KnownFolderKind::Downloads => OnyxGlyph::Download,
-                KnownFolderKind::Documents => OnyxGlyph::File,
-                KnownFolderKind::Pictures => OnyxGlyph::Image,
-                KnownFolderKind::Music => OnyxGlyph::Music,
-                KnownFolderKind::Videos => OnyxGlyph::Video,
-                KnownFolderKind::Home => OnyxGlyph::Home,
-            };
             let is_active = same_path(current, &folder.path);
             let target = folder.path.clone();
             let qa_hover_target = folder.path.clone();
             let qa_external_drop = folder.path.clone();
             let qa_drop_hover = view.drag_hover_is(&folder.path);
-            let native_icon = view.icons.get(&path_icon_key(&folder.path)).map(Arc::clone);
             qa_col = qa_col.child(sidebar_nav_row(
                 ("sidebar-qa", idx).into(),
                 &folder.name,
-                glyph,
-                native_icon,
+                OnyxGlyph::Folder,
+                None,
                 is_active,
                 false,
                 theme,
@@ -309,7 +296,7 @@ pub fn render_sidebar(
             .gap(px(6.0))
             .child(section_header(
                 "hdr-drives",
-                "DRIVES",
+                "Drives",
                 drives_collapsed,
                 theme,
                 cx.listener(|explorer, _, _, cx| {
@@ -333,7 +320,7 @@ pub fn render_sidebar(
         .gap(px(4.0))
         .child(div().flex_1().min_w(px(0.0)).child(section_header(
             "hdr-network",
-            "NETWORK",
+            "Network",
             network_collapsed,
             theme,
             cx.listener(|explorer, _, _, cx| {
@@ -483,7 +470,7 @@ pub fn render_sidebar(
         .gap(px(4.0))
         .child(div().flex_1().min_w(px(0.0)).child(section_header(
             "hdr-remote",
-            "REMOTE",
+            "Remote",
             remote_collapsed,
             theme,
             cx.listener(|explorer, _, _, cx| {
@@ -587,7 +574,7 @@ pub fn render_sidebar(
             .gap(px(6.0))
             .child(section_header(
                 "hdr-cloud",
-                "CLOUD STORAGE",
+                "Cloud Storage",
                 cloud_collapsed,
                 theme,
                 cx.listener(|explorer, _, _, cx| {
@@ -614,7 +601,7 @@ pub fn render_sidebar(
             .gap(px(6.0))
             .child(section_header(
                 "hdr-linux",
-                "LINUX",
+                "Linux",
                 wsl_collapsed,
                 theme,
                 cx.listener(|explorer, _, _, cx| {
@@ -638,7 +625,7 @@ pub fn render_sidebar(
         .gap(px(2.0))
         .child(section_header(
             "hdr-tags",
-            "TAGS",
+            "Tags",
             tags_collapsed,
             theme,
             cx.listener(|explorer, _, _, cx| {
@@ -661,20 +648,20 @@ pub fn render_sidebar(
                     .items_center()
                     .flex_shrink_0()
                     .h(px(28.0))
-                    .pl(px(10.0))
+                    .pl(px(12.0))
                     .pr(px(8.0))
                     .gap(px(9.0))
-                    .rounded(RADIUS_SM)
+                    .rounded(RADIUS_PILL)
                     .border_1()
                     .border_color(if is_active {
-                        theme.accent_border()
+                        theme.glass_pill_border()
                     } else {
                         gpui_kit::transparent_black()
                     })
                     .bg(if is_active {
-                        theme.bg_selected()
+                        theme.glass_pill_active_fill()
                     } else {
-                        gpui_kit::transparent_black()
+                        gpui_kit::solid_background(gpui_kit::transparent_black())
                     })
                     .cursor_pointer()
                     .hover(move |s| {
@@ -753,6 +740,62 @@ pub fn render_sidebar(
         scroll_content = scroll_content.child(wsl);
     }
 
+    let settings_footer = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .p(px(10.0))
+        .border_t_1()
+        .border_color(theme.border_subtle())
+        .child(with_tooltip(
+            div()
+                .id("sidebar-settings-btn")
+                .role(Role::Button)
+                .aria_label("Settings")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(34.0))
+                .px(px(12.0))
+                .rounded(RADIUS_PILL)
+                .text_color(theme.text_secondary())
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover()).text_color(theme.text_primary()))
+                .active(move |s| s.bg(theme.bg_pressed()))
+                .on_click(cx.listener(|explorer, _, window, cx| {
+                    explorer.open_settings(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(render_glyph(
+                            OnyxGlyph::Settings,
+                            px(15.0),
+                            theme.text_secondary(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(FONT_SM)
+                                .text_color(theme.text_secondary())
+                                .child("Settings"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted())
+                        .child(view.theme.folder_icon_style.label()),
+                ),
+            "Settings",
+            Some("Ctrl+,"),
+            theme,
+        ));
+
     Some(
         div()
             .id("onyx-sidebar")
@@ -763,8 +806,11 @@ pub fn render_sidebar(
             .w(px(width))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
+            .opacity(opacity.clamp(0.0, 1.0))
             .bg(theme.bg_sidebar_fill())
-            .child(scroll_content),
+            .child(scroll_content)
+            .child(settings_footer),
     )
 }
 
@@ -823,10 +869,12 @@ fn render_drive_card(
         format!("{title}, {free_label}")
     };
     let ratio = drive.usage_ratio().clamp(0.0, 1.0);
-    let bar_color = if ratio > 0.90 {
+    let bar_color: gpui_kit::Hsla = if ratio > 0.90 {
         theme.danger()
+    } else if theme.dark_mode {
+        gpui_kit::rgba(0xd4d4d8b3).into()
     } else {
-        theme.accent_bright()
+        gpui_kit::rgba(0x47556999).into()
     };
 
     let icon_el = if let Some(render_img) = native_icon {
@@ -866,23 +914,24 @@ fn render_drive_card(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .p(px(8.0))
+        .px(px(10.0))
+        .py(px(7.0))
         .gap(px(5.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_LG)
         .border_1()
         .border_color(if drive_drop_hover {
             theme.accent_bright()
         } else if is_active {
-            theme.accent_border()
+            theme.glass_pill_border()
         } else {
             gpui_kit::transparent_black()
         })
         .bg(if drive_drop_hover {
-            theme.accent_subtle()
+            gpui_kit::solid_background(theme.accent_subtle())
         } else if is_active {
-            theme.bg_selected()
+            theme.glass_pill_active_fill()
         } else {
-            gpui_kit::transparent_black()
+            gpui_kit::solid_background(gpui_kit::transparent_black())
         })
         .overflow_hidden()
         .cursor_pointer()
@@ -925,23 +974,17 @@ fn render_drive_card(
                 .aria_min_numeric_value(0.0)
                 .aria_max_numeric_value(100.0)
                 .w_full()
-                .h(px(4.0))
-                .rounded(px(2.0))
+                .h(px(2.0))
+                .rounded_full()
                 .bg(theme.border_subtle())
                 .overflow_hidden()
-                .child(if ratio > 0.90 {
+                .child(
                     div()
                         .h_full()
                         .w(gpui_kit::relative(ratio))
-                        .rounded(px(2.0))
-                        .bg(bar_color)
-                } else {
-                    div()
-                        .h_full()
-                        .w(gpui_kit::relative(ratio))
-                        .rounded(px(2.0))
-                        .bg(theme.accent_bar_horizontal())
-                }),
+                        .rounded_full()
+                        .bg(bar_color),
+                ),
         );
     }
 
@@ -957,9 +1000,9 @@ fn render_drive_card(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(FONT_XS)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_secondary())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme.text_muted())
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(free_label.clone()),
@@ -1029,8 +1072,8 @@ fn section_header(
         .child(
             div()
                 .flex_1()
-                .text_size(FONT_XS)
-                .font_weight(FontWeight::BOLD)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted())
                 .child(label),
         )
@@ -1056,21 +1099,12 @@ fn sidebar_nav_row<
 ) -> impl IntoElement + use<T> {
     let icon_el = if let Some(render_img) = native_icon {
         img(ImageSource::Render(render_img))
-            .w(px(20.0))
-            .h(px(20.0))
+            .w(px(18.0))
+            .h(px(18.0))
             .flex_shrink_0()
             .into_any_element()
     } else {
-        render_glyph(
-            fallback_glyph,
-            px(18.0),
-            if active {
-                theme.accent_bright()
-            } else {
-                theme.text_secondary()
-            },
-        )
-        .into_any_element()
+        render_glyph(fallback_glyph, px(16.0), theme.sidebar_folder_tint(active)).into_any_element()
     };
 
     let mut label_el = div()
@@ -1085,7 +1119,7 @@ fn sidebar_nav_row<
             theme.text_secondary()
         });
     if active {
-        label_el = label_el.font_weight(FontWeight::SEMIBOLD);
+        label_el = label_el.font_weight(FontWeight::MEDIUM);
     }
 
     let mut row = div()
@@ -1099,28 +1133,34 @@ fn sidebar_nav_row<
         .items_center()
         .flex_shrink_0()
         .h(px(32.0))
-        .pl(px(10.0))
-        .pr(px(6.0))
-        .gap(px(9.0))
-        .rounded(RADIUS_SM)
+        .pl(px(12.0))
+        .pr(px(8.0))
+        .gap(px(10.0))
+        .rounded(RADIUS_PILL)
         .border_1()
         .overflow_hidden()
         .border_color(if drop_hover {
             theme.accent_bright()
         } else if active {
-            theme.accent_border()
+            theme.glass_pill_border()
         } else {
             gpui_kit::transparent_black()
         })
         .bg(if drop_hover {
-            theme.accent_subtle()
+            gpui_kit::solid_background(theme.accent_subtle())
         } else if active {
-            theme.bg_selected()
+            theme.glass_pill_active_fill()
         } else {
-            gpui_kit::transparent_black()
+            gpui_kit::solid_background(gpui_kit::transparent_black())
         })
         .cursor_pointer()
-        .hover(move |s| if !active { s.bg(theme.bg_hover()) } else { s })
+        .hover(move |s| {
+            if !active {
+                s.bg(theme.bg_hover()).text_color(theme.text_primary())
+            } else {
+                s
+            }
+        })
         .on_click(on_click);
 
     if let Some(hover_cb) = on_hover {
@@ -1139,19 +1179,6 @@ fn sidebar_nav_row<
                     explorer.handle_external_paths_drop_to(paths, drop_dir.clone(), cx);
                 }),
             );
-    }
-
-    if active {
-        row = row.child(
-            div()
-                .absolute()
-                .left(px(2.0))
-                .top(px(7.0))
-                .bottom(px(7.0))
-                .w(px(3.0))
-                .rounded(px(1.5))
-                .bg(theme.accent_bar_vertical()),
-        );
     }
 
     row = row.child(icon_el).child(label_el.child(label.to_string()));

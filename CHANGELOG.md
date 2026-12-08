@@ -6,6 +6,18 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Added
+- **Switchable Custom Vector Folder Styles** (`onyx-core::FolderIconStyle`, `onyx-config::AppConfig`, `onyx-ui-gpui`):
+  - Added `Warm` (gold-amber, default), `Obsidian` (monochrome dark), and `Classic` folder SVG styles with a **Folder icon style** selector in Settings.
+- **Calm Obsidian Glass Design Reference** (`docs/design-inspo/02-obsidian-glass-ui.html`, `docs/design-inspo/README.md`):
+  - Added the Calm Obsidian Glass HTML reference and phased design spec.
+
+### Changed
+- **Calm Obsidian Glass UI Redesign & Motion Polish** (`onyx-ui-gpui`):
+  - Updated dark theme tokens (`#0a0a0c` base, `#101013` surface, subtle hairline borders) and added glass-pill surface, border, and selection-indicator helpers (`theme.rs`).
+  - Redesigned tab bar, address bar (`Home` & `Edit path` buttons, pill geometry), sidebar navigation pills, `2px` drive capacity bars, status bar pills, and floating operation progress/transfer card styling.
+  - Added wall-clock-eased `ease_plasma` / `ease_in_out_quad` motion curves and entrance/transition animations for inline tree disclosure chevrons, tree child slides, newly landed rows, drop-target absorb pulses, sidebar collapse/expand, and drag/drop-tuck feedback.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

@@ -235,10 +235,10 @@ impl GridSize {
     #[must_use]
     pub const fn card_height(self) -> f32 {
         match self {
-            Self::Small => 96.0,
-            Self::Medium => 118.0,
-            Self::Large => 154.0,
-            Self::ExtraLarge => 196.0,
+            Self::Small => 112.0,
+            Self::Medium => 134.0,
+            Self::Large => 170.0,
+            Self::ExtraLarge => 212.0,
         }
     }
 
@@ -246,10 +246,10 @@ impl GridSize {
     #[must_use]
     pub const fn row_height(self) -> f32 {
         match self {
-            Self::Small => 106.0,
-            Self::Medium => 128.0,
-            Self::Large => 164.0,
-            Self::ExtraLarge => 208.0,
+            Self::Small => 122.0,
+            Self::Medium => 144.0,
+            Self::Large => 180.0,
+            Self::ExtraLarge => 224.0,
         }
     }
 
@@ -415,6 +415,33 @@ impl<'de> Deserialize<'de> for ThemeMode {
     }
 }
 
+/// Visual style for vector folder icons in file lists, grids, and drag previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FolderIconStyle {
+    /// Calm warm gold-amber folder (`#efc158` -> `#d49b35`).
+    #[default]
+    Warm,
+    /// Monochrome dark obsidian folder (`#35353d` -> `#1c1c21`).
+    Obsidian,
+    /// Legacy Onyx indigo-slate folder SVG.
+    Classic,
+}
+
+impl FolderIconStyle {
+    /// All selectable folder icon styles in display order.
+    pub const ALL: [Self; 3] = [Self::Warm, Self::Obsidian, Self::Classic];
+
+    /// Human-readable label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Warm => "Warm",
+            Self::Obsidian => "Obsidian",
+            Self::Classic => "Classic",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +490,17 @@ mod tests {
         }
         assert_eq!(FileTag::from_id("grey"), Some(FileTag::Gray));
         assert_eq!(FileTag::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn folder_icon_style_defaults_to_warm_and_roundtrips_serde() {
+        use serde::de::IntoDeserializer;
+        assert_eq!(FolderIconStyle::default(), FolderIconStyle::Warm);
+        for style in FolderIconStyle::ALL {
+            let parsed: FolderIconStyle =
+                FolderIconStyle::deserialize(style.label().into_deserializer())
+                    .unwrap_or_else(|e: serde::de::value::Error| panic!("{e}"));
+            assert_eq!(parsed, style);
+        }
     }
 }

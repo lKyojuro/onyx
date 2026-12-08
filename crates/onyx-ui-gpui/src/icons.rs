@@ -3,11 +3,11 @@
 
 use gpui_kit::{
     Hsla, Image, ImageFormat, ImageSource, IntoElement, ObjectFit, Pixels, RenderImage, Styled,
-    StyledImage, img, svg,
+    StyledImage, Transformation, img, radians, svg,
 };
 use image::{Frame, RgbaImage};
 use onyx_cache::{IconCache, RgbaImageData};
-use onyx_core::{FileEntry, normalize_display_path};
+use onyx_core::{FileEntry, FolderIconStyle, normalize_display_path};
 use onyx_windows::RgbaIcon;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,9 +15,59 @@ use std::sync::{Arc, OnceLock};
 
 const ONYX_FOLDER_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder.svg");
 const ONYX_FOLDER_FULL_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder-full.svg");
+const ONYX_FOLDER_WARM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="warmFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#efc158"/>
+      <stop offset="1" stop-color="#d49b35"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#c99330"/>
+  <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#warmFolder)"/>
+  <path d="M8 15.2H40" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1" stroke-linecap="round"/>
+</svg>"##;
+const ONYX_FOLDER_WARM_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="warmFolderFull" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#efc158"/>
+      <stop offset="1" stop-color="#d49b35"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#c99330"/>
+  <rect x="11" y="11.2" width="26" height="6" rx="1.6" fill="#f3e3c2"/>
+  <rect x="8.5" y="12.8" width="31" height="5.5" rx="1.6" fill="#fffaf0"/>
+  <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#warmFolderFull)"/>
+  <path d="M8 15.2H40" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1" stroke-linecap="round"/>
+</svg>"##;
+const ONYX_FOLDER_OBSIDIAN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="obsFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#35353d"/>
+      <stop offset="1" stop-color="#1c1c21"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#27272c" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+  <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#obsFolder)" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+</svg>"##;
+const ONYX_FOLDER_OBSIDIAN_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="obsFolderFull" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#35353d"/>
+      <stop offset="1" stop-color="#1c1c21"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#27272c" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+  <rect x="11" y="11.2" width="26" height="6" rx="1.6" fill="#71717a"/>
+  <rect x="8.5" y="12.8" width="31" height="5.5" rx="1.6" fill="#a1a1aa"/>
+  <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#obsFolderFull)" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+</svg>"##;
 
 static FOLDER_IMAGE_CLOSED: OnceLock<Arc<Image>> = OnceLock::new();
 static FOLDER_IMAGE_FULL: OnceLock<Arc<Image>> = OnceLock::new();
+static FOLDER_IMAGE_WARM: OnceLock<Arc<Image>> = OnceLock::new();
+static FOLDER_IMAGE_WARM_FULL: OnceLock<Arc<Image>> = OnceLock::new();
+static FOLDER_IMAGE_OBSIDIAN: OnceLock<Arc<Image>> = OnceLock::new();
+static FOLDER_IMAGE_OBSIDIAN_FULL: OnceLock<Arc<Image>> = OnceLock::new();
 
 fn folder_svg_image(full: bool) -> Arc<Image> {
     if full {
@@ -37,13 +87,63 @@ fn folder_svg_image(full: bool) -> Arc<Image> {
     }
 }
 
-/// Renders Onyx's crisp resolution-independent custom vector folder SVG.
-pub fn render_folder_svg(full: bool, size: Pixels) -> impl IntoElement {
-    img(ImageSource::Image(folder_svg_image(full)))
+fn folder_svg_image_styled(style: FolderIconStyle, full: bool) -> Arc<Image> {
+    match style {
+        FolderIconStyle::Warm => {
+            if full {
+                Arc::clone(FOLDER_IMAGE_WARM_FULL.get_or_init(|| {
+                    Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        ONYX_FOLDER_WARM_FULL_SVG.to_vec(),
+                    ))
+                }))
+            } else {
+                Arc::clone(FOLDER_IMAGE_WARM.get_or_init(|| {
+                    Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        ONYX_FOLDER_WARM_SVG.to_vec(),
+                    ))
+                }))
+            }
+        }
+        FolderIconStyle::Obsidian => {
+            if full {
+                Arc::clone(FOLDER_IMAGE_OBSIDIAN_FULL.get_or_init(|| {
+                    Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        ONYX_FOLDER_OBSIDIAN_FULL_SVG.to_vec(),
+                    ))
+                }))
+            } else {
+                Arc::clone(FOLDER_IMAGE_OBSIDIAN.get_or_init(|| {
+                    Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        ONYX_FOLDER_OBSIDIAN_SVG.to_vec(),
+                    ))
+                }))
+            }
+        }
+        FolderIconStyle::Classic => folder_svg_image(full),
+    }
+}
+
+/// Renders Onyx's crisp resolution-independent custom vector folder SVG in the given style.
+pub fn render_folder_svg_styled(
+    style: FolderIconStyle,
+    full: bool,
+    size: Pixels,
+) -> impl IntoElement {
+    img(ImageSource::Image(folder_svg_image_styled(style, full)))
         .w(size)
         .h(size)
         .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
+}
+
+/// Renders Onyx's crisp resolution-independent custom vector folder SVG (Classic style).
+#[allow(dead_code)]
+pub fn render_folder_svg(full: bool, size: Pixels) -> impl IntoElement {
+    render_folder_svg_styled(FolderIconStyle::Classic, full, size)
 }
 
 /// Standard Onyx vector icon glyphs matching `icons.slint`.
@@ -180,6 +280,22 @@ pub fn render_glyph(glyph: OnyxGlyph, size: Pixels, color: Hsla) -> impl IntoEle
         .w(size)
         .h(size)
         .text_color(color)
+}
+
+/// Renders a hardware-rotated `OnyxGlyph` SVG element at `size` with `color`.
+pub fn render_glyph_rotated(
+    glyph: OnyxGlyph,
+    size: Pixels,
+    color: Hsla,
+    angle_rad: f32,
+) -> impl IntoElement {
+    svg()
+        .data(glyph.svg_bytes())
+        .flex_shrink_0()
+        .w(size)
+        .h(size)
+        .text_color(color)
+        .with_transformation(Transformation::rotate(radians(angle_rad)))
 }
 
 /// Wraps BGRA8 pixel bytes directly into a GPUI `RenderImage` without extra channel swizzling.

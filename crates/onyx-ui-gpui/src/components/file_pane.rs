@@ -7,7 +7,9 @@ use crate::components::smooth_scroll::{VIEWPORT_FALLBACK_PX, content_height, vis
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
-use crate::icons::{OnyxGlyph, entry_icon_key, render_folder_svg, render_glyph};
+use crate::icons::{
+    OnyxGlyph, entry_icon_key, render_folder_svg_styled, render_glyph, render_glyph_rotated,
+};
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     Context, Entity, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement,
@@ -24,7 +26,73 @@ use onyx_core::{
     TreeRow, ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
 };
 use onyx_fs::GitFileStatus;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
+
+/// Inserts zero-width break opportunities after `_`, `-`, and `.` so long unbroken
+/// filenames wrap cleanly across two lines inside Grid cards.
+fn soft_wrap_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if matches!(ch, '_' | '-' | '.') && chars.peek().is_some() {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowAnimState {
+    opacity: f32,
+    offset_y: f32,
+    scale: f32,
+    absorb_pulse: f32,
+}
+
+impl Default for RowAnimState {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            absorb_pulse: 0.0,
+        }
+    }
+}
+
+fn entry_anim_state(
+    view: &OnyxExplorer,
+    entry_path: &Path,
+    now: Instant,
+    reduced_motion: bool,
+) -> RowAnimState {
+    if reduced_motion {
+        return RowAnimState::default();
+    }
+    let tree_slide = view.ui_anim.tree_child_slide_progress(entry_path, now);
+    let land_pop = view.ui_anim.land_pop_progress(entry_path, now);
+    let absorb_pulse = view
+        .ui_anim
+        .absorb_pulse_intensity(entry_path, now)
+        .unwrap_or(0.0);
+    let (opacity, offset_y, base_scale) = if let Some(t) = tree_slide {
+        (t, -3.0 * (1.0 - t), 1.0)
+    } else if let Some(t) = land_pop {
+        (t, 4.0 * (1.0 - t), 0.92 + 0.08 * t)
+    } else {
+        (1.0, 0.0, 1.0)
+    };
+    let scale = base_scale * (1.0 + 0.06 * absorb_pulse);
+    RowAnimState {
+        opacity,
+        offset_y,
+        scale,
+        absorb_pulse,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct LayoutColumn {
@@ -148,6 +216,8 @@ pub fn render_file_pane(
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement {
     let theme = view.theme;
+    let anim_now = Instant::now();
+    let reduced_motion = cx.reduce_motion();
     let pane_w = pane_w.max(200.0);
     let pane_view_mode = view.pane_view_mode(pane_id);
     let grid_size = view.pane_grid_size(pane_id);
@@ -1157,6 +1227,9 @@ pub fn render_file_pane(
                     let git_status = view.entry_git_status(pane_id, &entry.path);
                     let tags = view.tags_for_entry(&entry.path);
                     let (size_label, _) = view.entry_size_info_for(pane_id, entry);
+                    let folder_full =
+                        is_drop_hover || (entry.is_dir() && view.is_folder_non_empty(&entry.path));
+                    let anim = entry_anim_state(view, &entry.path, anim_now, reduced_motion);
                     let is_dragging = view.is_dragging_path(&entry.path);
                     let card = render_grid_card(
                         pane_id,
@@ -1167,11 +1240,13 @@ pub fn render_file_pane(
                         is_selected,
                         is_lead,
                         is_drop_hover,
+                        folder_full,
                         native_icon,
                         thumbnail,
                         git_status,
                         tags,
                         size_label,
+                        anim,
                         view.theme,
                         cx,
                     );
@@ -1271,7 +1346,18 @@ pub fn render_file_pane(
                 let git_status = view.entry_git_status(pane_id, &entry.path);
                 let tags = view.tags_for_entry(&entry.path);
                 let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
-                let (size_label, _) = view.entry_size_info_for(pane_id, entry);
+                let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                let folder_full =
+                    is_drop_hover || (entry.is_dir() && view.is_folder_non_empty(&entry.path));
+                let anim = entry_anim_state(view, &entry.path, anim_now, reduced_motion);
+                let chevron_angle = tree_info.map_or(0.0, |(_, _, is_expanded, _)| {
+                    view.ui_anim.tree_chevron_angle_rad(
+                        &entry.path,
+                        is_expanded,
+                        anim_now,
+                        reduced_motion,
+                    )
+                });
                 let is_dragging = view.is_dragging_path(&entry.path);
                 let row = render_details_row(
                     pane_id,
@@ -1279,9 +1365,11 @@ pub fn render_file_pane(
                     count,
                     entry,
                     tree_info,
+                    chevron_angle,
                     is_selected,
                     is_lead,
                     is_drop_hover,
+                    folder_full,
                     is_insert_line,
                     rename_input,
                     native_icon,
@@ -1289,6 +1377,8 @@ pub fn render_file_pane(
                     tags,
                     flattened_rel_dir,
                     size_label,
+                    size_ratio,
+                    anim,
                     row_h,
                     icon_sz,
                     &layout_cols,
@@ -1418,7 +1508,10 @@ pub fn render_file_pane(
                         let git_status = view.entry_git_status(pane_id, &entry.path);
                         let tags = view.tags_for_entry(&entry.path);
                         let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
-                        let (size_label, _) = view.entry_size_info_for(pane_id, entry);
+                        let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                        let folder_full = is_drop_hover
+                            || (entry.is_dir() && view.is_folder_non_empty(&entry.path));
+                        let anim = entry_anim_state(view, &entry.path, anim_now, reduced_motion);
                         els.push(
                             render_details_row(
                                 pane_id,
@@ -1426,9 +1519,11 @@ pub fn render_file_pane(
                                 count,
                                 entry,
                                 None,
+                                0.0,
                                 is_selected,
                                 is_lead,
                                 is_drop_hover,
+                                folder_full,
                                 is_insert_line,
                                 rename_input,
                                 native_icon,
@@ -1436,6 +1531,8 @@ pub fn render_file_pane(
                                 tags,
                                 flattened_rel_dir,
                                 size_label,
+                                size_ratio,
+                                anim,
                                 row_h,
                                 icon_sz,
                                 &layout_cols,
@@ -1767,11 +1864,12 @@ fn entry_glyph(
 ) -> impl IntoElement {
     let is_dir = entry.is_dir();
     let main_icon = if is_dir {
-        render_folder_svg(folder_full, size).into_any_element()
+        render_folder_svg_styled(theme.folder_icon_style, folder_full, size).into_any_element()
     } else if let Some(render_img) = native_icon {
         img(ImageSource::Render(render_img))
             .w(size)
             .h(size)
+            .object_fit(ObjectFit::Contain)
             .flex_shrink_0()
             .into_any_element()
     } else {
@@ -1821,9 +1919,11 @@ fn render_details_row(
     count: usize,
     entry: &FileEntry,
     tree_info: Option<(usize, bool, bool, bool)>,
+    chevron_angle: f32,
     is_selected: bool,
     is_lead: bool,
     is_drop_hover: bool,
+    folder_full: bool,
     is_insert_line: bool,
     rename_input: Option<Entity<InputState>>,
     native_icon: Option<Arc<RenderImage>>,
@@ -1831,12 +1931,54 @@ fn render_details_row(
     tags: &[FileTag],
     flattened_rel_dir: Option<String>,
     size_label: String,
+    size_ratio: f32,
+    anim: RowAnimState,
     row_height: f32,
     icon_size: f32,
     layout_cols: &[LayoutColumn],
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement + use<> {
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
+    let is_absorbing = anim.absorb_pulse > 0.01;
+    let row_border: gpui_kit::Hsla = if is_drop_hover {
+        if calm_dark {
+            gpui_kit::rgba(0xffffff52).into()
+        } else {
+            theme.accent_bright()
+        }
+    } else if is_absorbing {
+        let mut pulse_border = if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        };
+        pulse_border.a = (0.32 * anim.absorb_pulse).clamp(0.0, 1.0);
+        pulse_border
+    } else if is_selected && !calm_dark {
+        theme.accent_border()
+    } else {
+        gpui_kit::transparent_black()
+    };
+    let row_bg: gpui_kit::Hsla = if is_drop_hover {
+        if calm_dark {
+            gpui_kit::rgba(0xffffff1c).into()
+        } else {
+            theme.accent_subtle()
+        }
+    } else if is_absorbing {
+        let mut pulse_bg = if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        };
+        pulse_bg.a = (0.14 * anim.absorb_pulse).clamp(0.0, 1.0);
+        pulse_bg
+    } else if is_selected {
+        theme.bg_selected()
+    } else {
+        gpui_kit::transparent_black()
+    };
     let is_dir = entry.is_dir();
     let is_renaming = rename_input.is_some();
     let drag_path = entry.path.clone();
@@ -1866,23 +2008,13 @@ fn render_details_row(
         .pl(px(10.0))
         .pr(px(12.0))
         .gap(px(4.0))
-        .rounded(RADIUS_SM)
+        .rounded(RADIUS_MD)
         .border_1()
-        .border_color(if is_drop_hover {
-            theme.accent_bright()
-        } else if is_selected {
-            theme.accent_border()
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .bg(if is_drop_hover {
-            theme.accent_subtle()
-        } else if is_selected {
-            theme.bg_selected()
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .opacity(hidden_opacity)
+        .border_color(row_border)
+        .bg(row_bg)
+        .opacity(hidden_opacity * anim.opacity)
+        .when(anim.offset_y.abs() > 0.01, |el| el.mt(px(anim.offset_y)))
+        .when(is_absorbing, |el| el.shadow_sm())
         .cursor_pointer()
         .hover(move |s| {
             if !is_selected {
@@ -1955,12 +2087,12 @@ fn render_details_row(
         inner = inner.child(
             div()
                 .absolute()
-                .left(px(2.0))
-                .top(px(7.0))
-                .w(px(3.0))
-                .h(px(17.0))
-                .rounded(px(1.5))
-                .bg(theme.accent_bar_vertical()),
+                .left(px(0.0))
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .w(px(2.5))
+                .rounded_full()
+                .bg(theme.selection_indicator()),
         );
     }
 
@@ -2000,6 +2132,7 @@ fn render_details_row(
             .min_w(px(0.0))
             .overflow_hidden()
             .whitespace_nowrap()
+            .text_ellipsis()
             .text_size(FONT_SM)
             .text_color(theme.text_primary());
         if is_selected {
@@ -2016,11 +2149,33 @@ fn render_details_row(
         .items_center()
         .flex_1()
         .min_w(px(0.0))
+        .h_full()
         .gap(px(8.0));
 
     if let Some((depth, can_expand, is_expanded, is_tree_loading)) = tree_info {
         if depth > 0 {
-            name_row = name_row.child(div().w(px(depth as f32 * 16.0)).flex_shrink_0());
+            let guide_color: gpui_kit::Hsla = if theme.dark_mode {
+                gpui_kit::rgba(0xffffff0f).into()
+            } else {
+                theme.border_subtle()
+            };
+            let mut guides = div()
+                .relative()
+                .w(px(depth as f32 * 18.0))
+                .h_full()
+                .flex_shrink_0();
+            for i in 0..depth {
+                guides = guides.child(
+                    div()
+                        .absolute()
+                        .left(px(9.0 + i as f32 * 18.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(1.0))
+                        .bg(guide_color),
+                );
+            }
+            name_row = name_row.child(guides);
         }
         let chevron_prefix = match pane_id {
             PaneId::Primary => "p1-tree-chev",
@@ -2028,12 +2183,21 @@ fn render_details_row(
         };
         let chevron_slot = if can_expand {
             let expand_path = entry.path.clone();
-            let glyph = if is_tree_loading {
-                OnyxGlyph::Refresh
-            } else if is_expanded {
-                OnyxGlyph::ChevronDown
+            let chevron_color = if is_expanded {
+                theme.text_primary()
             } else {
-                OnyxGlyph::ChevronRight
+                theme.text_muted()
+            };
+            let chevron_icon = if is_tree_loading {
+                render_glyph(OnyxGlyph::Refresh, px(12.0), chevron_color).into_any_element()
+            } else {
+                render_glyph_rotated(
+                    OnyxGlyph::ChevronRight,
+                    px(12.0),
+                    chevron_color,
+                    chevron_angle,
+                )
+                .into_any_element()
             };
             div()
                 .id((chevron_prefix, idx))
@@ -2047,8 +2211,8 @@ fn render_details_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(18.0))
-                .h(px(22.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .flex_shrink_0()
                 .rounded(RADIUS_SM)
                 .cursor_pointer()
@@ -2067,12 +2231,12 @@ fn render_details_row(
                         );
                     }),
                 )
-                .child(render_glyph(glyph, px(12.0), theme.text_muted()))
+                .child(chevron_icon)
                 .into_any_element()
         } else {
             div()
-                .w(px(18.0))
-                .h(px(22.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .flex_shrink_0()
                 .into_any_element()
         };
@@ -2084,7 +2248,7 @@ fn render_details_row(
             entry,
             native_icon,
             px(icon_size),
-            is_drop_hover,
+            folder_full,
             theme,
         ))
         .child(name_content);
@@ -2151,25 +2315,88 @@ fn render_details_row(
                 );
             }
             FileColumn::Size => {
-                let size_cell = div()
+                let mut size_col = div()
                     .relative()
                     .flex()
                     .items_center()
                     .justify_end()
                     .w(px(col.width + 6.0))
                     .h(px(28.0))
-                    .pl(px(10.0))
+                    .pl(px(6.0))
                     .pr(px(4.0))
-                    .flex_shrink_0()
-                    .child(
+                    .gap(px(4.0))
+                    .flex_shrink_0();
+
+                if is_selected && !is_renaming {
+                    size_col = size_col.child(with_tooltip(
                         div()
-                            .text_size(FONT_XS)
-                            .text_color(theme.text_muted())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(size_label.clone()),
+                            .id(format!("{row_prefix}-preview-{idx}"))
+                            .role(Role::Button)
+                            .aria_label("Quick preview")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|explorer, _, _, cx| {
+                                cx.stop_propagation();
+                                if !explorer.preview_visible {
+                                    explorer.toggle_preview_pane(cx);
+                                }
+                            }))
+                            .child(render_glyph(
+                                OnyxGlyph::Eye,
+                                px(13.0),
+                                theme.text_secondary(),
+                            )),
+                        "Preview",
+                        Some("Space"),
+                        theme,
+                    ));
+                }
+
+                let mut size_pill = div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .min_w(px(62.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .overflow_hidden();
+                if size_ratio > 0.0 {
+                    size_pill = size_pill.child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .right(px(0.0))
+                            .w(gpui_kit::relative(size_ratio.clamp(0.04, 1.0)))
+                            .rounded(px(4.0))
+                            .bg(if theme.dark_mode {
+                                gpui_kit::rgba(0xffffff0c)
+                            } else {
+                                gpui_kit::rgba(0x141c290f)
+                            }),
                     );
-                inner = inner.child(size_cell);
+                }
+                size_pill = size_pill.child(
+                    div()
+                        .relative()
+                        .text_size(FONT_XS)
+                        .text_color(theme.text_muted())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(size_label.clone()),
+                );
+                inner = inner.child(size_col.child(size_pill));
             }
         }
     }
@@ -2177,6 +2404,11 @@ fn render_details_row(
         inner = inner.aria_active_descendant();
     }
 
+    let row_divider: gpui_kit::Hsla = if calm_dark {
+        gpui_kit::rgba(0xffffff08).into()
+    } else {
+        gpui_kit::transparent_black()
+    };
     let mut row_outer = div()
         .relative()
         .flex()
@@ -2186,10 +2418,12 @@ fn render_details_row(
         .px(px(6.0))
         .child(inner);
 
-    if !is_dir {
+    if is_dir {
+        row_outer = row_outer.border_b_1().border_color(row_divider);
+    } else {
         row_outer = row_outer
             .border_b_2()
-            .border_color(gpui_kit::transparent_black())
+            .border_color(row_divider)
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_b_2().border_color(theme.accent_bright())
             })
@@ -2227,14 +2461,60 @@ fn render_grid_card(
     is_selected: bool,
     is_lead: bool,
     is_drop_hover: bool,
+    folder_full: bool,
     native_icon: Option<Arc<RenderImage>>,
     thumbnail: Option<Arc<RenderImage>>,
     git_status: Option<GitFileStatus>,
     tags: &[FileTag],
     size_label: String,
+    anim: RowAnimState,
     theme: OnyxTheme,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement + use<> {
+    let calm_dark = theme.dark_mode && !theme.is_celestial();
+    let is_absorbing = anim.absorb_pulse > 0.01;
+    let card_border: gpui_kit::Hsla = if is_drop_hover {
+        if calm_dark {
+            gpui_kit::rgba(0xffffff52).into()
+        } else {
+            theme.accent_bright()
+        }
+    } else if is_absorbing {
+        let mut pulse_border = if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        };
+        pulse_border.a = (0.32 * anim.absorb_pulse).clamp(0.0, 1.0);
+        pulse_border
+    } else if is_selected {
+        if calm_dark {
+            theme.border_subtle()
+        } else {
+            theme.accent_border()
+        }
+    } else {
+        gpui_kit::transparent_black()
+    };
+    let card_bg: gpui_kit::Hsla = if is_drop_hover {
+        if calm_dark {
+            gpui_kit::rgba(0xffffff1c).into()
+        } else {
+            theme.accent_subtle()
+        }
+    } else if is_absorbing {
+        let mut pulse_bg = if calm_dark {
+            theme.text_primary()
+        } else {
+            theme.accent_bright()
+        };
+        pulse_bg.a = (0.14 * anim.absorb_pulse).clamp(0.0, 1.0);
+        pulse_bg
+    } else if is_selected {
+        theme.bg_selected()
+    } else {
+        gpui_kit::transparent_black()
+    };
     let sub_label = if !size_label.is_empty() {
         size_label
     } else if !entry.type_label.is_empty() {
@@ -2255,9 +2535,12 @@ fn render_grid_card(
 
     let mut name_el = div()
         .w_full()
+        .px(px(2.0))
         .text_center()
-        .overflow_hidden()
-        .whitespace_nowrap()
+        .whitespace_normal()
+        .line_clamp(2)
+        .text_ellipsis()
+        .line_height(px(15.0))
         .text_size(FONT_XS)
         .text_color(theme.text_primary());
     if is_selected {
@@ -2267,6 +2550,9 @@ fn render_grid_card(
     let thumb_w = grid_size.thumb_width();
     let thumb_h = grid_size.thumb_height();
     let icon_sz = grid_size.icon_size();
+    let scaled_thumb_w = thumb_w * anim.scale;
+    let scaled_thumb_h = thumb_h * anim.scale;
+    let scaled_icon_sz = icon_sz * anim.scale;
 
     let mut media_box = div()
         .relative()
@@ -2282,8 +2568,8 @@ fn render_grid_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(thumb_w))
-                .h(px(thumb_h))
+                .w(px(scaled_thumb_w))
+                .h(px(scaled_thumb_h))
                 .rounded(RADIUS_SM)
                 .border_1()
                 .border_color(theme.border_subtle())
@@ -2299,8 +2585,8 @@ fn render_grid_card(
         media_box = media_box.child(entry_glyph(
             entry,
             native_icon,
-            px(icon_sz),
-            is_drop_hover,
+            px(scaled_icon_sz),
+            folder_full,
             theme,
         ));
     }
@@ -2342,27 +2628,21 @@ fn render_grid_card(
         .h(px(grid_size.card_height()))
         .p(px(6.0))
         .gap(px(5.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_LG)
         .border_1()
-        .border_color(if is_drop_hover {
-            theme.accent_bright()
-        } else if is_selected {
-            theme.accent_border()
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .bg(if is_drop_hover {
-            theme.accent_subtle()
-        } else if is_selected {
-            theme.bg_selected()
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .opacity(if entry.attributes.hidden { 0.62 } else { 1.0 })
+        .border_color(card_border)
+        .bg(card_bg)
+        .opacity((if entry.attributes.hidden { 0.62 } else { 1.0 }) * anim.opacity)
+        .when(anim.offset_y.abs() > 0.01, |el| el.mt(px(anim.offset_y)))
+        .when(is_absorbing, |el| el.shadow_sm())
         .cursor_pointer()
         .hover(move |s| {
             if !is_selected {
-                s.bg(theme.bg_hover())
+                if calm_dark {
+                    s.bg(theme.bg_hover()).border_color(theme.border_subtle())
+                } else {
+                    s.bg(theme.bg_hover())
+                }
             } else {
                 s
             }
@@ -2413,7 +2693,7 @@ fn render_grid_card(
             ))
         })
         .child(media_box)
-        .child(name_el.child(entry.name.clone()));
+        .child(name_el.child(soft_wrap_filename(&entry.name)));
 
     if grid_size.show_sub_label() {
         tile = tile.child(
@@ -2422,6 +2702,7 @@ fn render_grid_card(
                 .text_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(11.0))
                 .text_color(theme.text_muted())
                 .child(sub_label),
@@ -2429,4 +2710,22 @@ fn render_grid_card(
     }
 
     tile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_wrap_filename_inserts_break_opportunities() {
+        assert_eq!(
+            soft_wrap_filename("Orbital_Station_4K.png"),
+            "Orbital_\u{200B}Station_\u{200B}4K.\u{200B}png"
+        );
+        assert_eq!(
+            soft_wrap_filename("Antigravity-x64.exe"),
+            "Antigravity-\u{200B}x64.\u{200B}exe"
+        );
+        assert_eq!(soft_wrap_filename("notes."), "notes.");
+    }
 }

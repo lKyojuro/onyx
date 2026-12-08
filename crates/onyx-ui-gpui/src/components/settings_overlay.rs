@@ -18,7 +18,7 @@ use gpui_kit::{
     linear_gradient, px, rgb,
 };
 use onyx_config::{FolderSizeMode, SplitOrientation, UiDensity};
-use onyx_core::{GridSize, ThemeMode, ViewMode};
+use onyx_core::{FolderIconStyle, GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
 const CARD_WIDTH: f32 = 960.0;
@@ -424,6 +424,30 @@ pub fn render_settings_overlay(
                 .into_any_element(),
         );
     }
+
+    let folder_style_controls: Vec<AnyElement> = FolderIconStyle::ALL
+        .into_iter()
+        .map(|style| {
+            let handle = ring.slot();
+            let is_active = config.folder_icon_style == style;
+            fluent_chip(
+                format!("settings-folder-style-{}", style.label()).into(),
+                style.label(),
+                is_active,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_folder_icon_style(style, cx);
+                }))),
+            )
+            .role(Role::RadioButton)
+            .aria_label(format!("Folder icon style: {}", style.label()))
+            .aria_selected(is_active)
+            .track_focus(&handle)
+            .focus_visible(move |s| a11y::focus_ring_style(theme, s))
+            .into_any_element()
+        })
+        .collect();
 
     let grid_size = view.config.grid_size;
     let grid_size_controls: Vec<AnyElement> = GridSize::ALL
@@ -841,6 +865,12 @@ pub fn render_settings_overlay(
                     "Follow Windows accent or pick a highlight color.",
                     theme,
                     accent_controls,
+                ))
+                .child(settings_row(
+                    "Folder icon style",
+                    "Choose Warm amber, Obsidian monochrome, or Classic Onyx folders.",
+                    theme,
+                    folder_style_controls,
                 ))
                 .child(settings_row(
                     "Custom theme (.toml)",

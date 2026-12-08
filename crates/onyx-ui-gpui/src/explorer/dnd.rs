@@ -116,8 +116,13 @@ impl OnyxExplorer {
             if let Some(archive_path) = archive_root
                 && !inner_paths.is_empty()
             {
-                self.ui_anim
-                    .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
+                self.ui_anim.trigger_drop_tuck(
+                    drag.source.clone(),
+                    drag.is_dir,
+                    drag.ghost_pos,
+                    drag.tilt_deg,
+                );
+                self.ui_anim.trigger_absorb_pulse(destination_dir.clone());
                 self.start_operation(
                     FileOperation::ExtractArchiveMembers {
                         archive_path,
@@ -135,8 +140,13 @@ impl OnyxExplorer {
             .any(|src| RemoteVirtualPath::parse(src).is_some())
             || RemoteVirtualPath::parse(&destination_dir).is_some()
         {
-            self.ui_anim
-                .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
+            self.ui_anim.trigger_drop_tuck(
+                drag.source.clone(),
+                drag.is_dir,
+                drag.ghost_pos,
+                drag.tilt_deg,
+            );
+            self.ui_anim.trigger_absorb_pulse(destination_dir.clone());
             self.handle_remote_drop_to(drag.sources, destination_dir, cx);
             return;
         }
@@ -155,8 +165,13 @@ impl OnyxExplorer {
             }
             return;
         }
-        self.ui_anim
-            .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
+        self.ui_anim.trigger_drop_tuck(
+            drag.source.clone(),
+            drag.is_dir,
+            drag.ghost_pos,
+            drag.tilt_deg,
+        );
+        self.ui_anim.trigger_absorb_pulse(destination_dir.clone());
         let kind = if drag.copy {
             TransferKind::Copy
         } else {

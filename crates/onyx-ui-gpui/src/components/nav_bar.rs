@@ -5,7 +5,7 @@ use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_MD, FONT_SM, FONT_XS, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_MD, FONT_SM, FONT_XS, RADIUS_LG, RADIUS_PILL, RADIUS_SM};
 use gpui_kit::{
     Context, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, Role, StatefulInteractiveElement, Styled, Window, component::input::Input,
@@ -141,12 +141,12 @@ pub fn render_nav_bar(
             .items_center()
             .flex_1()
             .min_w(px(240.0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .rounded(RADIUS_MD)
+            .h(px(34.0))
+            .px(px(12.0))
+            .rounded(RADIUS_PILL)
             .border_1()
             .border_color(theme.border_focus())
-            .bg(theme.bg_input())
+            .bg(theme.glass_surface_bg())
             .on_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
                 explorer.handle_address_key_down(ev, window, cx);
             }))
@@ -186,15 +186,47 @@ pub fn render_nav_bar(
             .items_center()
             .flex_1()
             .min_w(px(0.0))
-            .h(px(32.0))
-            .pl(px(8.0))
-            .pr(px(6.0))
+            .h(px(34.0))
+            .pl(px(12.0))
+            .pr(px(8.0))
             .gap(px(2.0))
-            .rounded(RADIUS_MD)
+            .rounded(RADIUS_PILL)
             .border_1()
             .border_color(theme.border_subtle())
-            .bg(theme.bg_input())
-            .overflow_hidden();
+            .bg(theme.glass_surface_bg())
+            .hover(move |s| s.border_color(theme.border_strong()))
+            .overflow_hidden()
+            .child(with_tooltip(
+                div()
+                    .id("address-home-btn")
+                    .role(Role::Button)
+                    .aria_label("Home")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .mr(px(2.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|explorer, _, _, cx| {
+                        let home = explorer.home_path.clone();
+                        explorer.navigate_to(home, cx);
+                    }))
+                    .child(render_glyph(
+                        OnyxGlyph::Home,
+                        px(14.0),
+                        theme.text_secondary(),
+                    )),
+                "Home",
+                None,
+                theme,
+            ));
 
         for (idx, seg) in breadcrumbs.into_iter().enumerate() {
             if idx > 0 {
@@ -251,6 +283,35 @@ pub fn render_nav_bar(
                         }),
                     ),
             )
+            // Edit path button inside address bar
+            .child(with_tooltip(
+                div()
+                    .id("address-edit-btn")
+                    .role(Role::Button)
+                    .aria_label("Edit path")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|explorer, _, window, cx| {
+                        explorer.begin_address_edit(window, cx);
+                    }))
+                    .child(render_glyph(
+                        OnyxGlyph::Rename,
+                        px(12.0),
+                        theme.text_muted(),
+                    )),
+                "Edit path",
+                Some("Ctrl+L"),
+                theme,
+            ))
             // Pin / unpin favorite star inside address bar
             .child(with_tooltip(
                 div()
@@ -266,7 +327,7 @@ pub fn render_nav_bar(
                     .justify_center()
                     .w(px(24.0))
                     .h(px(24.0))
-                    .rounded(RADIUS_SM)
+                    .rounded_full()
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_hover()))
                     .on_click(cx.listener(|explorer, _, _, cx| {
@@ -278,9 +339,9 @@ pub fn render_nav_bar(
                         } else {
                             OnyxGlyph::Star
                         },
-                        px(15.0),
+                        px(14.0),
                         if is_fav {
-                            theme.accent_bright()
+                            gpui_kit::rgb(0xfcd34d).into()
                         } else {
                             theme.text_muted()
                         },
@@ -306,18 +367,18 @@ pub fn render_nav_bar(
         .items_center()
         .flex_shrink_0()
         .w(px(280.0))
-        .h(px(32.0))
-        .pl(px(8.0))
+        .h(px(34.0))
+        .pl(px(12.0))
         .pr(px(5.0))
         .gap(px(5.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_PILL)
         .border_1()
         .border_color(if search_focused {
             theme.border_focus()
         } else {
             theme.border_subtle()
         })
-        .bg(theme.bg_input())
+        .bg(theme.glass_surface_bg())
         .on_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key == "escape" {
                 explorer.clear_search_and_focus_main(window, cx);
@@ -409,10 +470,11 @@ pub fn render_address_suggestions_overlay(
         .w_full()
         .p(px(4.0))
         .gap(px(2.0))
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_LG)
         .bg(theme.bg_elevated())
         .border_1()
-        .border_color(theme.border_strong());
+        .border_color(theme.border_strong())
+        .shadow_lg();
 
     for (idx, suggestion) in view.address_suggestions.iter().enumerate() {
         let is_highlighted = view.suggestion_index == Some(idx);
@@ -465,7 +527,7 @@ pub fn render_address_suggestions_overlay(
         deferred(
             div()
                 .absolute()
-                .top(px(84.0))
+                .top(px(88.0))
                 .left(px(140.0))
                 .right(px(296.0))
                 .child(list),
