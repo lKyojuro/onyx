@@ -1,14 +1,50 @@
 //! Vector icons ported from `crates/onyx-ui/ui/components/icons.slint`
 //! and asynchronous Windows Shell icon decoding into `RenderImage` (BGRA).
 
-use gpui_kit::{Hsla, IntoElement, Pixels, RenderImage, Styled, svg};
+use gpui_kit::{
+    Hsla, Image, ImageFormat, ImageSource, IntoElement, ObjectFit, Pixels, RenderImage, Styled,
+    StyledImage, img, svg,
+};
 use image::{Frame, RgbaImage};
 use onyx_cache::{IconCache, RgbaImageData};
 use onyx_core::{FileEntry, normalize_display_path};
 use onyx_windows::RgbaIcon;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+const ONYX_FOLDER_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder.svg");
+const ONYX_FOLDER_FULL_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder-full.svg");
+
+static FOLDER_IMAGE_CLOSED: OnceLock<Arc<Image>> = OnceLock::new();
+static FOLDER_IMAGE_FULL: OnceLock<Arc<Image>> = OnceLock::new();
+
+fn folder_svg_image(full: bool) -> Arc<Image> {
+    if full {
+        Arc::clone(FOLDER_IMAGE_FULL.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                ONYX_FOLDER_FULL_SVG.to_vec(),
+            ))
+        }))
+    } else {
+        Arc::clone(FOLDER_IMAGE_CLOSED.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                ONYX_FOLDER_SVG.to_vec(),
+            ))
+        }))
+    }
+}
+
+/// Renders Onyx's crisp resolution-independent custom vector folder SVG.
+pub fn render_folder_svg(full: bool, size: Pixels) -> impl IntoElement {
+    img(ImageSource::Image(folder_svg_image(full)))
+        .w(size)
+        .h(size)
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+}
 
 /// Standard Onyx vector icon glyphs matching `icons.slint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -314,7 +350,11 @@ impl ShellIconStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECYCLE_BIN_ICON_PREFIX, ShellIconStore};
+    use super::{
+        ONYX_FOLDER_FULL_SVG, ONYX_FOLDER_SVG, RECYCLE_BIN_ICON_PREFIX, ShellIconStore,
+        folder_svg_image,
+    };
+    use gpui_kit::ImageFormat;
     use onyx_windows::RgbaIcon;
 
     fn dummy_icon() -> RgbaIcon {
@@ -353,5 +393,22 @@ mod tests {
         assert!(store.get("path:C:\\").is_some());
         assert_eq!(store.gpui_images.len(), 6);
         assert!(store.raw_cache.is_empty());
+    }
+
+    #[test]
+    fn custom_folder_svgs_are_embedded_and_cached_as_svg_images() {
+        for bytes in [ONYX_FOLDER_SVG, ONYX_FOLDER_FULL_SVG] {
+            assert!(
+                std::str::from_utf8(bytes).is_ok_and(|text| {
+                    text.contains("<svg") && text.contains("viewBox=\"0 0 512 512\"")
+                }),
+                "folder SVG must be valid UTF-8 with <svg> root and 512x512 viewBox"
+            );
+        }
+        let closed = folder_svg_image(false);
+        let full = folder_svg_image(true);
+        assert_eq!(closed.format(), ImageFormat::Svg);
+        assert_eq!(full.format(), ImageFormat::Svg);
+        assert_ne!(closed.bytes(), full.bytes());
     }
 }

@@ -7,7 +7,7 @@ use crate::components::smooth_scroll::{VIEWPORT_FALLBACK_PX, content_height, vis
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
-use crate::icons::{OnyxGlyph, entry_icon_key, render_glyph};
+use crate::icons::{OnyxGlyph, entry_icon_key, render_folder_svg, render_glyph};
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     Context, Entity, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement,
@@ -1762,30 +1762,20 @@ fn entry_glyph(
     entry: &FileEntry,
     native_icon: Option<Arc<RenderImage>>,
     size: Pixels,
+    folder_full: bool,
     theme: OnyxTheme,
 ) -> impl IntoElement {
     let is_dir = entry.is_dir();
-    let main_icon = if let Some(render_img) = native_icon {
+    let main_icon = if is_dir {
+        render_folder_svg(folder_full, size).into_any_element()
+    } else if let Some(render_img) = native_icon {
         img(ImageSource::Render(render_img))
             .w(size)
             .h(size)
             .flex_shrink_0()
             .into_any_element()
     } else {
-        render_glyph(
-            if is_dir {
-                OnyxGlyph::Folder
-            } else {
-                OnyxGlyph::File
-            },
-            size,
-            if is_dir {
-                theme.folder_tint()
-            } else {
-                theme.file_tint()
-            },
-        )
-        .into_any_element()
+        render_glyph(OnyxGlyph::File, size, theme.file_tint()).into_any_element()
     };
 
     let mut box_el = div()
@@ -2090,7 +2080,13 @@ fn render_details_row(
     }
 
     name_row = name_row
-        .child(entry_glyph(entry, native_icon, px(icon_size), theme))
+        .child(entry_glyph(
+            entry,
+            native_icon,
+            px(icon_size),
+            is_drop_hover,
+            theme,
+        ))
         .child(name_content);
 
     if let Some(rel_dir) = flattened_rel_dir {
@@ -2300,7 +2296,13 @@ fn render_grid_card(
                 ),
         );
     } else {
-        media_box = media_box.child(entry_glyph(entry, native_icon, px(icon_sz), theme));
+        media_box = media_box.child(entry_glyph(
+            entry,
+            native_icon,
+            px(icon_sz),
+            is_drop_hover,
+            theme,
+        ));
     }
 
     if let Some(status) = git_status {

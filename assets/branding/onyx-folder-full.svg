@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="onyx-full-back" x1="256" y1="100" x2="256" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5e5ca2"/>
+      <stop offset="28%" stop-color="#3c3b74"/>
+      <stop offset="70%" stop-color="#23224e"/>
+      <stop offset="100%" stop-color="#171638"/>
+    </linearGradient>
+    <linearGradient id="onyx-full-back-rim" x1="64" y1="100" x2="448" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b8ad0" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#6967ad" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#4e4c92" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="onyx-sheet-3" x1="256" y1="150" x2="256" y2="215" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c3c8ee"/>
+      <stop offset="55%" stop-color="#8b91cb"/>
+      <stop offset="100%" stop-color="#5c62a0"/>
+    </linearGradient>
+    <linearGradient id="onyx-sheet-2" x1="256" y1="168" x2="256" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d2d6f6"/>
+      <stop offset="52%" stop-color="#9aa0d8"/>
+      <stop offset="100%" stop-color="#676dae"/>
+    </linearGradient>
+    <linearGradient id="onyx-sheet-1" x1="256" y1="186" x2="256" y2="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e3e7ff"/>
+      <stop offset="48%" stop-color="#aeb4e6"/>
+      <stop offset="100%" stop-color="#767cbe"/>
+    </linearGradient>
+    <linearGradient id="onyx-full-front" x1="256" y1="216" x2="256" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7a79bf"/>
+      <stop offset="14%" stop-color="#56549c"/>
+      <stop offset="36%" stop-color="#3d3b7c"/>
+      <stop offset="72%" stop-color="#262455"/>
+      <stop offset="100%" stop-color="#151434"/>
+    </linearGradient>
+    <linearGradient id="onyx-full-front-sheen" x1="100" y1="216" x2="340" y2="292" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bcc0f5" stop-opacity="0.62"/>
+      <stop offset="48%" stop-color="#8b8ad2" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#58569e" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="onyx-full-bottom-shade" x1="256" y1="330" x2="256" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#121130" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#0b0a22" stop-opacity="0.54"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Back folder tab and rear body -->
+  <path
+    d="M110 100H190C214 100 224 114 233 126C241 136 249 140 268 140H402C427.4 140 448 160.6 448 186V358C448 386.7 424.7 410 396 410H116C87.3 410 64 386.7 64 358V146C64 120.6 84.6 100 110 100Z"
+    fill="url(#onyx-full-back)"
+  />
+  <path
+    d="M110 101.5H190C213.2 101.5 222.8 114.9 231.8 126.9C240.2 137.6 248.8 141.5 268 141.5H402C426.6 141.5 446.5 161.4 446.5 186"
+    stroke="url(#onyx-full-back-rim)"
+    stroke-width="3"
+    stroke-linecap="round"
+  />
+
+  <!-- Soft shadow behind sheets -->
+  <rect x="128" y="148" width="270" height="44" rx="22" fill="#171638" fill-opacity="0.45"/>
+
+  <!-- Rear paper sheet -->
+  <rect x="134" y="152" width="260" height="58" rx="22" fill="url(#onyx-sheet-3)"/>
+  <path d="M156 153.5H372" stroke="#dfe2fb" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Soft shadow before middle sheet -->
+  <rect x="104" y="167" width="292" height="48" rx="23" fill="#1b1a42" fill-opacity="0.34"/>
+
+  <!-- Middle paper sheet -->
+  <rect x="108" y="170" width="284" height="58" rx="23" fill="url(#onyx-sheet-2)"/>
+  <path d="M131 171.5H369" stroke="#ebeefc" stroke-opacity="0.65" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Soft shadow before front sheet -->
+  <rect x="82" y="185" width="348" height="50" rx="24" fill="#1b1a42" fill-opacity="0.32"/>
+
+  <!-- Front paper sheet -->
+  <rect x="86" y="188" width="340" height="58" rx="24" fill="url(#onyx-sheet-1)"/>
+  <path d="M110 189.5H402" stroke="#f5f7ff" stroke-opacity="0.78" stroke-width="2.2" stroke-linecap="round"/>
+
+  <!-- Shadow cast by front pocket onto sheets -->
+  <rect x="74" y="211" width="364" height="16" rx="8" fill="#151436" fill-opacity="0.42"/>
+
+  <!-- Front rounded folder pocket -->
+  <rect
+    x="64"
+    y="216"
+    width="384"
+    height="196"
+    rx="42"
+    fill="url(#onyx-full-front)"
+  />
+  <!-- Soft upper specular highlight -->
+  <path
+    d="M106 216H406C429.2 216 448 234.8 448 258V270C448 249 429.2 238 406 238H106C82.8 238 64 249 64 270V258C64 234.8 82.8 216 106 216Z"
+    fill="url(#onyx-full-front-sheen)"
+  />
+  <path
+    d="M106 217.5H406C428.4 217.5 446.5 235.6 446.5 258"
+    stroke="#c1c3f4"
+    stroke-opacity="0.48"
+    stroke-width="2.5"
+    stroke-linecap="round"
+  />
+  <rect
+    x="64"
+    y="216"
+    width="384"
+    height="196"
+    rx="42"
+    fill="url(#onyx-full-bottom-shade)"
+  />
+</svg>

@@ -10,11 +10,11 @@ use crate::components::animations::{
     DRAG_PICKUP_DURATION, ease_out_back, ease_out_cubic, spring_follow,
 };
 use crate::explorer::{OnyxExplorer, PaneId, same_path};
-use crate::icons::{OnyxGlyph, path_icon_key, render_glyph};
+use crate::icons::{OnyxGlyph, path_icon_key, render_folder_svg, render_glyph};
 use crate::theme::{FONT_XS, RADIUS_LG};
 use gpui_kit::{
-    FontWeight, InteractiveElement, IntoElement, ParentElement, RenderImage, Styled, deferred, div,
-    img, px, relative,
+    FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
+    StyledImage, deferred, div, img, px, relative,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -213,47 +213,64 @@ impl DragState {
 }
 
 enum HeldVisual {
+    FolderSvg,
     Thumbnail(Arc<RenderImage>),
     ShellIcon(Arc<RenderImage>),
     FallbackGlyph(OnyxGlyph),
 }
 
 fn resolve_held_visual(view: &OnyxExplorer, source: &Path, is_dir: bool) -> HeldVisual {
+    if is_dir {
+        return HeldVisual::FolderSvg;
+    }
     if let Some(thumb) = view.thumbnails.get(source) {
         return HeldVisual::Thumbnail(Arc::clone(thumb));
     }
-    let icon_key = if is_dir {
-        "directory".to_string()
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let icon_key = if ext == "exe" || ext == "lnk" || ext == "ico" {
+        path_icon_key(source)
     } else {
-        let ext = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if ext == "exe" || ext == "lnk" || ext == "ico" {
-            path_icon_key(source)
-        } else {
-            format!("extension:{ext}")
-        }
+        format!("extension:{ext}")
     };
     if let Some(icon) = view.icons.get(&icon_key) {
         return HeldVisual::ShellIcon(Arc::clone(icon));
     }
-    HeldVisual::FallbackGlyph(if is_dir {
-        OnyxGlyph::Folder
-    } else {
-        OnyxGlyph::File
-    })
+    HeldVisual::FallbackGlyph(OnyxGlyph::File)
 }
 
-fn render_held_icon_box(
+fn render_held_visual(
     id: &'static str,
     visual: HeldVisual,
     size: f32,
-    border_color: gpui_kit::Hsla,
     theme: crate::theme::OnyxTheme,
 ) -> impl IntoElement {
-    let mut card = div()
+    let icon = match visual {
+        HeldVisual::FolderSvg => render_folder_svg(true, px(size)).into_any_element(),
+        HeldVisual::Thumbnail(thumb) => img(thumb)
+            .w(px(size))
+            .h(px(size))
+            .rounded(RADIUS_LG)
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        HeldVisual::ShellIcon(icon) => {
+            let icon_px = size * 0.88;
+            img(icon)
+                .w(px(icon_px))
+                .h(px(icon_px))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        }
+        HeldVisual::FallbackGlyph(glyph) => {
+            let glyph_px = size * 0.80;
+            render_glyph(glyph, px(glyph_px), theme.accent_bright()).into_any_element()
+        }
+    };
+
+    div()
         .id(id)
         .relative()
         .flex()
@@ -261,39 +278,10 @@ fn render_held_icon_box(
         .justify_center()
         .w(px(size))
         .h(px(size))
-        .rounded(RADIUS_LG)
-        .overflow_hidden();
-
-    match visual {
-        HeldVisual::Thumbnail(thumb) => {
-            card = card
-                .border_1()
-                .border_color(border_color)
-                .bg(theme.bg_elevated())
-                .child(img(thumb).w(px(size)).h(px(size)));
-        }
-        HeldVisual::ShellIcon(icon) => {
-            let icon_px = size * 0.72;
-            card = card
-                .border_1()
-                .border_color(border_color)
-                .bg(theme.bg_elevated())
-                .child(img(icon).w(px(icon_px)).h(px(icon_px)));
-        }
-        HeldVisual::FallbackGlyph(glyph) => {
-            let glyph_px = size * 0.58;
-            card = card
-                .border_1()
-                .border_color(border_color)
-                .bg(theme.bg_elevated())
-                .child(render_glyph(glyph, px(glyph_px), theme.accent_bright()));
-        }
-    }
-
-    card
+        .child(icon)
 }
 
-/// Renders the lifted icon/thumbnail card held directly under the cursor while dragging.
+/// Renders the pure borderless icon/thumbnail held directly under the cursor while dragging.
 pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
     let drag = view.drag.as_ref()?;
     if !drag.armed {
@@ -310,17 +298,12 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
     let scale = 0.86 + 0.14 * ease_out_back(pickup_t);
     let size = HELD_ICON_BASE_PX * scale;
     let lift_y = (1.0 - ease_out_back(pickup_t)) * 6.0;
-    let entrance_opacity = 0.76 + 0.22 * ease_out_cubic(pickup_t);
+    let entrance_opacity = 0.78 + 0.22 * ease_out_cubic(pickup_t);
 
     let x = drag.ghost_pos.0 - size * 0.5;
     let y = drag.ghost_pos.1 - size * 0.5 - lift_y;
-    let border_color = if drag.hover.is_some() {
-        theme.accent_bright()
-    } else {
-        theme.border_strong()
-    };
 
-    let card = render_held_icon_box("drag-ghost-card", visual, size, border_color, theme);
+    let card = render_held_visual("drag-ghost-card", visual, size, theme);
     let badge_text = if drag.copy {
         format!("+{item_count}")
     } else {
@@ -337,41 +320,46 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
         .opacity(entrance_opacity);
 
     if item_count > 1 {
-        stack = stack
-            .child(
+        if let Some(back_src) = drag.sources.get(2) {
+            let back_visual = resolve_held_visual(view, back_src, back_src.is_dir());
+            stack = stack.child(
                 div()
                     .absolute()
                     .top(px(8.0))
                     .left(px(10.0))
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded(RADIUS_LG)
-                    .border_1()
-                    .border_color(theme.border_subtle())
-                    .bg(theme.bg_surface())
-                    .opacity(0.62),
-            )
-            .child(
+                    .opacity(0.45)
+                    .child(render_held_visual(
+                        "drag-ghost-stack-2",
+                        back_visual,
+                        size,
+                        theme,
+                    )),
+            );
+        }
+        if let Some(mid_src) = drag.sources.get(1) {
+            let mid_visual = resolve_held_visual(view, mid_src, mid_src.is_dir());
+            stack = stack.child(
                 div()
                     .absolute()
                     .top(px(4.0))
                     .left(px(5.0))
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded(RADIUS_LG)
-                    .border_1()
-                    .border_color(theme.border_subtle())
-                    .bg(theme.bg_surface())
-                    .opacity(0.84),
+                    .opacity(0.72)
+                    .child(render_held_visual(
+                        "drag-ghost-stack-1",
+                        mid_visual,
+                        size,
+                        theme,
+                    )),
             );
+        }
     }
 
     stack = stack.child(card).child(
         div()
             .id("drag-ghost-badge")
             .absolute()
-            .top(px(-6.0))
-            .right(px(-6.0))
+            .top(px(-2.0))
+            .right(px(-2.0))
             .flex()
             .items_center()
             .justify_center()
@@ -401,7 +389,7 @@ pub fn render_drop_tuck(view: &OnyxExplorer, now: Instant) -> Option<impl IntoEl
     let y = tuck.from.1 - size * 0.5 + y_drop;
 
     let visual = resolve_held_visual(view, &tuck.source, tuck.is_dir);
-    let card = render_held_icon_box("drag-drop-tuck", visual, size, theme.accent_bright(), theme);
+    let card = render_held_visual("drag-drop-tuck", visual, size, theme);
 
     Some(
         deferred(

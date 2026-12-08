@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="onyx-folder-back" x1="256" y1="112" x2="256" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5e5ca2"/>
+      <stop offset="26%" stop-color="#3c3b74"/>
+      <stop offset="68%" stop-color="#23224e"/>
+      <stop offset="100%" stop-color="#171638"/>
+    </linearGradient>
+    <linearGradient id="onyx-folder-back-rim" x1="64" y1="112" x2="448" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8785ca" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#6967ad" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#4e4c92" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="onyx-folder-front" x1="256" y1="176" x2="256" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7c7bc2"/>
+      <stop offset="12%" stop-color="#58569e"/>
+      <stop offset="32%" stop-color="#403e80"/>
+      <stop offset="68%" stop-color="#282658"/>
+      <stop offset="100%" stop-color="#161536"/>
+    </linearGradient>
+    <linearGradient id="onyx-folder-front-sheen" x1="120" y1="176" x2="360" y2="265" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b4b6f0" stop-opacity="0.65"/>
+      <stop offset="45%" stop-color="#8b8ad2" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#58569e" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="onyx-folder-bottom-shade" x1="256" y1="320" x2="256" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#121130" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#0b0a22" stop-opacity="0.52"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Back folder tab and rear body -->
+  <path
+    d="M110 112H190C214 112 224 126 233 138C241 148 249 152 268 152H402C427.4 152 448 172.6 448 198V358C448 386.7 424.7 410 396 410H116C87.3 410 64 386.7 64 358V158C64 132.6 84.6 112 110 112Z"
+    fill="url(#onyx-folder-back)"
+  />
+  <path
+    d="M110 113.5H190C213.2 113.5 222.8 126.9 231.8 138.9C240.2 149.6 248.8 153.5 268 153.5H402C426.6 153.5 446.5 173.4 446.5 198"
+    stroke="url(#onyx-folder-back-rim)"
+    stroke-width="3"
+    stroke-linecap="round"
+  />
+
+  <!-- Front rounded folder pocket -->
+  <rect
+    x="64"
+    y="176"
+    width="384"
+    height="236"
+    rx="44"
+    fill="url(#onyx-folder-front)"
+  />
+  <!-- Soft upper specular highlight -->
+  <path
+    d="M108 176H404C428.3 176 448 195.7 448 220V236C448 214 428.3 200 404 200H108C83.7 200 64 214 64 236V220C64 195.7 83.7 176 108 176Z"
+    fill="url(#onyx-folder-front-sheen)"
+  />
+  <!-- Subtle crisp top rim -->
+  <path
+    d="M108 177.5H404C427.5 177.5 446.5 196.5 446.5 220"
+    stroke="#b7b8ef"
+    stroke-opacity="0.45"
+    stroke-width="2.5"
+    stroke-linecap="round"
+  />
+  <!-- Soft bottom inner depth -->
+  <rect
+    x="64"
+    y="176"
+    width="384"
+    height="236"
+    rx="44"
+    fill="url(#onyx-folder-bottom-shade)"
+  />
+</svg>
