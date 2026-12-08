@@ -4,6 +4,7 @@
 //! active so idle CPU usage stays at zero.
 
 use gpui_kit::SharedString;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Collapse duration for a closing tab slot.
@@ -14,6 +15,8 @@ pub(crate) const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 pub(crate) const MODAL_FADE_DURATION: Duration = Duration::from_millis(120);
 /// Springy pickup lift duration when a drag operation arms.
 pub(crate) const DRAG_PICKUP_DURATION: Duration = Duration::from_millis(150);
+/// Shrink-into-target duration when dropping dragged items onto a destination.
+pub(crate) const DROP_TUCK_DURATION: Duration = Duration::from_millis(190);
 /// Duration for a move/drop confirmation pill sweep.
 pub(crate) const DROP_FEEDBACK_DURATION: Duration = Duration::from_millis(520);
 /// Duration for the Recycle Bin empty confirmation & sidebar sweep.
@@ -118,6 +121,28 @@ impl ActionFeedbackAnim {
     }
 }
 
+/// Visual state for a dropped icon tucking/shrinking into its destination.
+#[derive(Debug, Clone)]
+pub(crate) struct DropTuckAnim {
+    pub source: PathBuf,
+    pub is_dir: bool,
+    pub from: (f32, f32),
+    pub started_at: Instant,
+}
+
+impl DropTuckAnim {
+    #[must_use]
+    pub(crate) fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        (elapsed.as_secs_f32() / DROP_TUCK_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub(crate) fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= DROP_TUCK_DURATION
+    }
+}
+
 /// Active UI transition registry tracked on [`crate::explorer::OnyxExplorer`].
 #[derive(Debug, Default)]
 pub(crate) struct UiAnimations {
@@ -125,6 +150,7 @@ pub(crate) struct UiAnimations {
     pub opening_tabs: Vec<OpeningTabAnim>,
     pub modal_opened_at: Option<Instant>,
     pub action_feedback: Option<ActionFeedbackAnim>,
+    pub drop_tuck: Option<DropTuckAnim>,
 }
 
 impl UiAnimations {
@@ -190,6 +216,23 @@ impl UiAnimations {
         });
     }
 
+    pub(crate) fn trigger_drop_tuck(&mut self, source: PathBuf, is_dir: bool, from: (f32, f32)) {
+        self.drop_tuck = Some(DropTuckAnim {
+            source,
+            is_dir,
+            from,
+            started_at: Instant::now(),
+        });
+    }
+
+    #[must_use]
+    pub(crate) fn active_drop_tuck(&self, now: Instant) -> Option<(&DropTuckAnim, f32)> {
+        self.drop_tuck
+            .as_ref()
+            .filter(|anim| !anim.is_finished(now))
+            .map(|anim| (anim, anim.progress(now)))
+    }
+
     #[must_use]
     pub(crate) fn active_feedback(&self, now: Instant) -> Option<(&ActionFeedbackAnim, f32)> {
         self.action_feedback
@@ -234,6 +277,10 @@ impl UiAnimations {
                 .action_feedback
                 .as_ref()
                 .is_some_and(|anim| !anim.is_finished(now))
+            || self
+                .drop_tuck
+                .as_ref()
+                .is_some_and(|anim| !anim.is_finished(now))
     }
 
     pub(crate) fn prune_finished(&mut self, now: Instant) {
@@ -251,6 +298,13 @@ impl UiAnimations {
             .is_some_and(|anim| anim.is_finished(now))
         {
             self.action_feedback = None;
+        }
+        if self
+            .drop_tuck
+            .as_ref()
+            .is_some_and(|anim| anim.is_finished(now))
+        {
+            self.drop_tuck = None;
         }
     }
 }
@@ -286,6 +340,7 @@ mod tests {
             }],
             modal_opened_at: Some(base),
             action_feedback: None,
+            drop_tuck: None,
         };
 
         let mid = base + Duration::from_millis(80);

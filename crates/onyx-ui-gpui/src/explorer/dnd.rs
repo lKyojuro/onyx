@@ -116,6 +116,8 @@ impl OnyxExplorer {
             if let Some(archive_path) = archive_root
                 && !inner_paths.is_empty()
             {
+                self.ui_anim
+                    .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
                 self.start_operation(
                     FileOperation::ExtractArchiveMembers {
                         archive_path,
@@ -133,6 +135,8 @@ impl OnyxExplorer {
             .any(|src| RemoteVirtualPath::parse(src).is_some())
             || RemoteVirtualPath::parse(&destination_dir).is_some()
         {
+            self.ui_anim
+                .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
             self.handle_remote_drop_to(drag.sources, destination_dir, cx);
             return;
         }
@@ -151,6 +155,8 @@ impl OnyxExplorer {
             }
             return;
         }
+        self.ui_anim
+            .trigger_drop_tuck(drag.source.clone(), drag.is_dir, drag.ghost_pos);
         let kind = if drag.copy {
             TransferKind::Copy
         } else {
@@ -163,6 +169,14 @@ impl OnyxExplorer {
     #[must_use]
     pub fn is_drag_armed(&self) -> bool {
         self.drag.as_ref().is_some_and(|drag| drag.armed)
+    }
+
+    /// Whether `path` is one of the source items currently held in an armed drag.
+    #[must_use]
+    pub(crate) fn is_dragging_path(&self, path: &Path) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.armed && drag.sources.iter().any(|src| same_path(src, path)))
     }
 
     /// Whether `path` is the folder currently highlighted as a drop target.

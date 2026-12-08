@@ -1157,7 +1157,8 @@ pub fn render_file_pane(
                     let git_status = view.entry_git_status(pane_id, &entry.path);
                     let tags = view.tags_for_entry(&entry.path);
                     let (size_label, _) = view.entry_size_info_for(pane_id, entry);
-                    row_el = row_el.child(render_grid_card(
+                    let is_dragging = view.is_dragging_path(&entry.path);
+                    let card = render_grid_card(
                         pane_id,
                         item_idx,
                         total,
@@ -1173,7 +1174,13 @@ pub fn render_file_pane(
                         size_label,
                         view.theme,
                         cx,
-                    ));
+                    );
+                    if is_dragging {
+                        row_el =
+                            row_el.child(div().flex_1().min_w(px(0.0)).opacity(0.28).child(card));
+                    } else {
+                        row_el = row_el.child(card);
+                    }
                 } else {
                     row_el = row_el.child(div().flex_1().h(px(card_h)));
                 }
@@ -1265,31 +1272,34 @@ pub fn render_file_pane(
                 let tags = view.tags_for_entry(&entry.path);
                 let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
                 let (size_label, _) = view.entry_size_info_for(pane_id, entry);
-                els.push(
-                    render_details_row(
-                        pane_id,
-                        idx,
-                        count,
-                        entry,
-                        tree_info,
-                        is_selected,
-                        is_lead,
-                        is_drop_hover,
-                        is_insert_line,
-                        rename_input,
-                        native_icon,
-                        git_status,
-                        tags,
-                        flattened_rel_dir,
-                        size_label,
-                        row_h,
-                        icon_sz,
-                        &layout_cols,
-                        view.theme,
-                        cx,
-                    )
-                    .into_any_element(),
+                let is_dragging = view.is_dragging_path(&entry.path);
+                let row = render_details_row(
+                    pane_id,
+                    idx,
+                    count,
+                    entry,
+                    tree_info,
+                    is_selected,
+                    is_lead,
+                    is_drop_hover,
+                    is_insert_line,
+                    rename_input,
+                    native_icon,
+                    git_status,
+                    tags,
+                    flattened_rel_dir,
+                    size_label,
+                    row_h,
+                    icon_sz,
+                    &layout_cols,
+                    view.theme,
+                    cx,
                 );
+                els.push(if is_dragging {
+                    div().w_full().opacity(0.32).child(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                });
             }
             (count, els)
         } else {

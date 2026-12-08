@@ -11,10 +11,10 @@ use crate::components::animations::{
 };
 use crate::explorer::{OnyxExplorer, PaneId, same_path};
 use crate::icons::{OnyxGlyph, path_icon_key, render_glyph};
-use crate::theme::{FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_XS, RADIUS_LG};
 use gpui_kit::{
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, deferred, div, img, px,
-    relative,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, RenderImage, Styled, deferred, div,
+    img, px, relative,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,9 +22,8 @@ use std::time::Instant;
 
 /// Pointer travel in logical pixels after which a press becomes a drag.
 pub const DRAG_THRESHOLD_PX: f32 = 8.0;
-/// Offset of the drag ghost from the pointer so it never covers the drop target.
-const GHOST_OFFSET: f32 = 14.0;
 const GHOST_LAYER: usize = 40;
+const HELD_ICON_BASE_PX: f32 = 76.0;
 
 /// A possible drop destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +115,7 @@ pub fn validate_drop(source: &Path, destination_dir: &Path) -> Result<PathBuf, D
 }
 
 /// Label of the active drag mode, matching the `Ctrl` modifier convention.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub const fn drag_mode_label(copy: bool) -> &'static str {
     if copy { "Copy" } else { "Move" }
@@ -212,126 +212,128 @@ impl DragState {
     }
 }
 
-/// Renders the floating stacked drag ghost while dragging files.
+enum HeldVisual {
+    Thumbnail(Arc<RenderImage>),
+    ShellIcon(Arc<RenderImage>),
+    FallbackGlyph(OnyxGlyph),
+}
+
+fn resolve_held_visual(view: &OnyxExplorer, source: &Path, is_dir: bool) -> HeldVisual {
+    if let Some(thumb) = view.thumbnails.get(source) {
+        return HeldVisual::Thumbnail(Arc::clone(thumb));
+    }
+    let icon_key = if is_dir {
+        "directory".to_string()
+    } else {
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "exe" || ext == "lnk" || ext == "ico" {
+            path_icon_key(source)
+        } else {
+            format!("extension:{ext}")
+        }
+    };
+    if let Some(icon) = view.icons.get(&icon_key) {
+        return HeldVisual::ShellIcon(Arc::clone(icon));
+    }
+    HeldVisual::FallbackGlyph(if is_dir {
+        OnyxGlyph::Folder
+    } else {
+        OnyxGlyph::File
+    })
+}
+
+fn render_held_icon_box(
+    id: &'static str,
+    visual: HeldVisual,
+    size: f32,
+    border_color: gpui_kit::Hsla,
+    theme: crate::theme::OnyxTheme,
+) -> impl IntoElement {
+    let mut card = div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(size))
+        .h(px(size))
+        .rounded(RADIUS_LG)
+        .overflow_hidden();
+
+    match visual {
+        HeldVisual::Thumbnail(thumb) => {
+            card = card
+                .border_1()
+                .border_color(border_color)
+                .bg(theme.bg_elevated())
+                .child(img(thumb).w(px(size)).h(px(size)));
+        }
+        HeldVisual::ShellIcon(icon) => {
+            let icon_px = size * 0.72;
+            card = card
+                .border_1()
+                .border_color(border_color)
+                .bg(theme.bg_elevated())
+                .child(img(icon).w(px(icon_px)).h(px(icon_px)));
+        }
+        HeldVisual::FallbackGlyph(glyph) => {
+            let glyph_px = size * 0.58;
+            card = card
+                .border_1()
+                .border_color(border_color)
+                .bg(theme.bg_elevated())
+                .child(render_glyph(glyph, px(glyph_px), theme.accent_bright()));
+        }
+    }
+
+    card
+}
+
+/// Renders the lifted icon/thumbnail card held directly under the cursor while dragging.
 pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
     let drag = view.drag.as_ref()?;
     if !drag.armed {
         return None;
     }
     let theme = view.theme;
-    let glyph = if drag.is_dir {
-        OnyxGlyph::Folder
-    } else {
-        OnyxGlyph::File
-    };
-    let icon_key = if drag.is_dir {
-        "directory".to_string()
-    } else {
-        let ext = drag
-            .source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if ext == "exe" || ext == "lnk" || ext == "ico" {
-            path_icon_key(&drag.source)
-        } else {
-            format!("extension:{ext}")
-        }
-    };
-    let shell_icon = view
-        .thumbnails
-        .get(&drag.source)
-        .or_else(|| view.icons.get(&icon_key))
-        .cloned();
-    let mode = drag_mode_label(drag.copy);
+    let visual = resolve_held_visual(view, &drag.source, drag.is_dir);
     let item_count = drag.sources.len();
 
     let pickup_t = drag.armed_at.map_or(1.0, |started| {
         (now.saturating_duration_since(started).as_secs_f32() / DRAG_PICKUP_DURATION.as_secs_f32())
             .clamp(0.0, 1.0)
     });
-    let lift_y = (1.0 - ease_out_back(pickup_t)) * 8.0;
-    let entrance_opacity = 0.78 + 0.18 * ease_out_cubic(pickup_t);
+    let scale = 0.86 + 0.14 * ease_out_back(pickup_t);
+    let size = HELD_ICON_BASE_PX * scale;
+    let lift_y = (1.0 - ease_out_back(pickup_t)) * 6.0;
+    let entrance_opacity = 0.76 + 0.22 * ease_out_cubic(pickup_t);
 
-    let x = drag.ghost_pos.0 + GHOST_OFFSET;
-    let y = drag.ghost_pos.1 + GHOST_OFFSET + lift_y;
-
-    let mut card = div()
-        .id("drag-ghost-card")
-        .relative()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .max_w(px(280.0))
-        .px(px(9.0))
-        .py(px(6.0))
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(if drag.hover.is_some() {
-            theme.accent_bright()
-        } else {
-            theme.border_strong()
-        })
-        .bg(theme.bg_elevated());
-
-    if let Some(icon_img) = shell_icon {
-        card = card.child(
-            img(Arc::clone(&icon_img))
-                .w(px(28.0))
-                .h(px(28.0))
-                .flex_shrink_0(),
-        );
+    let x = drag.ghost_pos.0 - size * 0.5;
+    let y = drag.ghost_pos.1 - size * 0.5 - lift_y;
+    let border_color = if drag.hover.is_some() {
+        theme.accent_bright()
     } else {
-        card = card.child(render_glyph(glyph, px(22.0), theme.accent_bright()));
-    }
+        theme.border_strong()
+    };
 
-    card = card.child(
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_size(FONT_XS)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text_primary())
-            .child(drag.label.clone()),
-    );
-
-    if item_count > 1 {
-        card = card.child(
-            div()
-                .flex_shrink_0()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(RADIUS_SM)
-                .bg(theme.accent_effective())
-                .text_size(FONT_XS)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_on_accent())
-                .child(format!("{item_count}")),
-        );
-    }
-
-    card = card.child(
-        div()
-            .flex_shrink_0()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(RADIUS_SM)
-            .bg(theme.accent_subtle())
-            .text_size(FONT_XS)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.accent_bright())
-            .child(mode),
-    );
+    let card = render_held_icon_box("drag-ghost-card", visual, size, border_color, theme);
+    let badge_text = if drag.copy {
+        format!("+{item_count}")
+    } else {
+        format!("{item_count}")
+    };
 
     let mut stack = div()
         .id("drag-ghost")
         .absolute()
         .top(px(y))
         .left(px(x))
+        .w(px(size))
+        .h(px(size))
         .opacity(entrance_opacity);
 
     if item_count > 1 {
@@ -339,11 +341,11 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
             .child(
                 div()
                     .absolute()
-                    .top(px(9.0))
-                    .left(px(11.0))
-                    .right(px(-11.0))
-                    .bottom(px(-9.0))
-                    .rounded(RADIUS_MD)
+                    .top(px(8.0))
+                    .left(px(10.0))
+                    .w(px(size))
+                    .h(px(size))
+                    .rounded(RADIUS_LG)
                     .border_1()
                     .border_color(theme.border_subtle())
                     .bg(theme.bg_surface())
@@ -352,11 +354,11 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
             .child(
                 div()
                     .absolute()
-                    .top(px(5.0))
-                    .left(px(6.0))
-                    .right(px(-6.0))
-                    .bottom(px(-5.0))
-                    .rounded(RADIUS_MD)
+                    .top(px(4.0))
+                    .left(px(5.0))
+                    .w(px(size))
+                    .h(px(size))
+                    .rounded(RADIUS_LG)
                     .border_1()
                     .border_color(theme.border_subtle())
                     .bg(theme.bg_surface())
@@ -364,7 +366,57 @@ pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoE
             );
     }
 
-    Some(deferred(stack.child(card)).with_priority(GHOST_LAYER))
+    stack = stack.child(card).child(
+        div()
+            .id("drag-ghost-badge")
+            .absolute()
+            .top(px(-6.0))
+            .right(px(-6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(20.0))
+            .h(px(20.0))
+            .px(px(5.0))
+            .rounded(px(10.0))
+            .bg(theme.accent_effective())
+            .text_size(FONT_XS)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_on_accent())
+            .child(badge_text),
+    );
+
+    Some(deferred(stack).with_priority(GHOST_LAYER))
+}
+
+/// Renders the brief shrink-into-folder animation right after dropping held items.
+pub fn render_drop_tuck(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
+    let (tuck, t) = view.ui_anim.active_drop_tuck(now)?;
+    let theme = view.theme;
+    let eased = ease_out_cubic(t);
+    let size = (HELD_ICON_BASE_PX * (1.0 - 0.68 * eased)).max(16.0);
+    let alpha = ((1.0 - eased) * 0.95).clamp(0.0, 1.0);
+    let y_drop = eased * 10.0;
+    let x = tuck.from.0 - size * 0.5;
+    let y = tuck.from.1 - size * 0.5 + y_drop;
+
+    let visual = resolve_held_visual(view, &tuck.source, tuck.is_dir);
+    let card = render_held_icon_box("drag-drop-tuck", visual, size, theme.accent_bright(), theme);
+
+    Some(
+        deferred(
+            div()
+                .id("drag-drop-tuck-wrap")
+                .absolute()
+                .top(px(y))
+                .left(px(x))
+                .w(px(size))
+                .h(px(size))
+                .opacity(alpha)
+                .child(card),
+        )
+        .with_priority(GHOST_LAYER),
+    )
 }
 
 /// Renders a brief bottom-center confirmation pill with a sweep bar after drop/move/trash actions.

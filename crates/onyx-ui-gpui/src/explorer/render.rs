@@ -331,6 +331,9 @@ impl Render for OnyxExplorer {
         if let Some(ghost) = drag_drop::render_drag_ghost(self, now) {
             root = root.child(ghost);
         }
+        if let Some(tuck) = drag_drop::render_drop_tuck(self, now) {
+            root = root.child(tuck);
+        }
         if let Some(pill) = drag_drop::render_action_feedback_pill(self, now) {
             root = root.child(pill);
         }
