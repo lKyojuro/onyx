@@ -205,13 +205,19 @@ impl OnyxExplorer {
         }
     }
 
-    /// Whether either pane's offset is still easing toward its target.
-    pub(super) fn list_scroll_animating(&self) -> bool {
-        let now = Instant::now();
-        self.pane_list_smooth_ref(PaneId::Primary).is_animating(now)
-            || self
-                .pane_list_smooth_ref(PaneId::Secondary)
-                .is_animating(now)
+    /// Steps both panes' scroll easing for the frame being rendered right now (no extra notify lag).
+    pub(super) fn step_list_scroll_for_render(&mut self, now: Instant) -> bool {
+        let mut running = false;
+        for pane in [PaneId::Primary, PaneId::Secondary] {
+            let max = self.list_scroll_max(pane);
+            let smooth = self.pane_list_smooth(pane);
+            smooth.set_max(max);
+            running |= smooth.step(now);
+            let offset = smooth.offset();
+            self.pane_list_scroll(pane)
+                .set_offset(point(px(0.0), px(-offset)));
+        }
+        running
     }
 
     /// Wheel input over the file list or grid: eases the offset instead of jumping.
@@ -251,6 +257,9 @@ impl OnyxExplorer {
         if precise || reduced_motion {
             let next = smooth.offset() + delta;
             smooth.jump_to(next);
+            let settled = smooth.offset();
+            self.pane_list_scroll(pane)
+                .set_offset(point(px(0.0), px(-settled)));
         } else {
             smooth.wheel(delta, now);
         }
@@ -285,31 +294,22 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    /// Arms one frame callback that advances every pane's glide. Called from
-    /// `render` while a glide runs, which keeps the easing on the display's frame
-    /// clock: exactly one step per painted frame, no timer to beat against the
-    /// vsync source and no wakeups once the glide has settled.
+    /// Arms one display-vsync frame callback to keep scrolling locked to the monitor refresh rate.
     pub(super) fn arm_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.scroll_frame_armed {
             return;
         }
         self.scroll_frame_armed = true;
         let this = cx.entity();
-        window.on_next_frame(move |window, cx| {
+        window.on_next_frame(move |_window, cx| {
             this.update(cx, |explorer, cx| {
                 explorer.scroll_frame_armed = false;
-                if explorer.step_list_scroll(Instant::now(), cx) {
-                    explorer.arm_scroll_frame(window, cx);
-                } else {
-                    // The settling step lands exactly on target without
-                    // reporting progress, so repaint that last position.
-                    cx.notify();
-                }
+                cx.notify();
             });
         });
     }
 
-    /// Arms one display frame to step active tab/modal UI animations (0% idle overhead).
+    /// Arms one display frame to step active tab/modal/drag UI animations (0% idle overhead).
     pub(super) fn arm_ui_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ui_anim_frame_armed {
             return;
@@ -321,30 +321,17 @@ impl OnyxExplorer {
                 explorer.ui_anim_frame_armed = false;
                 let now = Instant::now();
                 explorer.ui_anim.prune_finished(now);
+                let mut keep_pumping = explorer.ui_anim.is_active(now);
+                let reduced_motion = cx.reduce_motion();
+                if let Some(drag) = explorer.drag.as_mut() {
+                    keep_pumping |= drag.step_ghost(now, reduced_motion);
+                }
                 cx.notify();
-                if explorer.ui_anim.is_active(now) {
+                if keep_pumping {
                     explorer.arm_ui_anim_frame(window, cx);
                 }
             });
         });
-    }
-
-    /// Advances the scroll easing to `now`; returns `true` while it animates.
-    pub(super) fn step_list_scroll(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
-        let mut running = false;
-        for pane in [PaneId::Primary, PaneId::Secondary] {
-            let max = self.list_scroll_max(pane);
-            let smooth = self.pane_list_smooth(pane);
-            smooth.set_max(max);
-            running |= smooth.step(now);
-            let offset = smooth.offset();
-            self.pane_list_scroll(pane)
-                .set_offset(point(px(0.0), px(-offset)));
-        }
-        if running {
-            cx.notify();
-        }
-        running
     }
 
     #[must_use]

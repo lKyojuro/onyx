@@ -157,6 +157,7 @@ impl SmoothScroll {
     }
 
     /// Whether a glide still has distance to cover at `now`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn is_animating(&self, now: Instant) -> bool {
         self.glide.is_some_and(|glide| glide.running(now))

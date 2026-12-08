@@ -8,7 +8,7 @@ use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
     ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, relative,
 };
 use onyx_config::{
     SIDEBAR_GROUP_CLOUD, SIDEBAR_GROUP_DRIVES, SIDEBAR_GROUP_FAVORITES, SIDEBAR_GROUP_LINUX,
@@ -21,6 +21,7 @@ use onyx_core::{
 use onyx_windows::NetworkConnection;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Renders the collapsible, resizable sidebar matching `sidebar.slint`.
 pub fn render_sidebar(
@@ -228,6 +229,32 @@ pub fn render_sidebar(
         None,
         cx,
     );
+    let recycle_slot = if let Some(sweep_t) = view.ui_anim.recycle_empty_progress(Instant::now()) {
+        let sweep_alpha = if sweep_t > 0.75 {
+            (1.0 - (sweep_t - 0.75) / 0.25).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        div()
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .rounded(RADIUS_SM)
+            .child(recycle_row)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .w(relative(sweep_t))
+                    .h(px(2.0))
+                    .opacity(sweep_alpha)
+                    .bg(theme.warning_text()),
+            )
+            .into_any_element()
+    } else {
+        recycle_row.into_any_element()
+    };
 
     // Partition volumes into Local/Removable Drives, Network Shares, Cloud Storage, and Linux (WSL)
     // so each group can be expanded or collapsed independently.
@@ -713,7 +740,7 @@ pub fn render_sidebar(
         .child(home_row)
         .child(fav_col)
         .child(qa_col)
-        .child(recycle_row)
+        .child(recycle_slot)
         .child(drives_col)
         .child(network_col)
         .child(remote_col)

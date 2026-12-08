@@ -7,13 +7,18 @@ impl Render for OnyxExplorer {
         self.viewport_size = (f32::from(viewport.width), f32::from(viewport.height));
 
         let now = Instant::now();
-        self.ui_anim.prune_finished(now);
-        if self.ui_anim.is_active(now) {
-            self.arm_ui_anim_frame(window, cx);
+        if self.step_list_scroll_for_render(now) {
+            self.arm_scroll_frame(window, cx);
         }
 
-        if self.list_scroll_animating() {
-            self.arm_scroll_frame(window, cx);
+        self.ui_anim.prune_finished(now);
+        let reduced_motion = cx.reduce_motion();
+        let drag_animating = self
+            .drag
+            .as_mut()
+            .is_some_and(|drag| drag.step_ghost(now, reduced_motion));
+        if self.ui_anim.is_active(now) || drag_animating {
+            self.arm_ui_anim_frame(window, cx);
         }
 
         let (frame_pad_left, frame_pad_right, frame_pad_bottom, layout) =
@@ -323,8 +328,11 @@ impl Render for OnyxExplorer {
         if let Some(marquee_box) = selection::render_marquee_overlay(self) {
             root = root.child(marquee_box);
         }
-        if let Some(ghost) = drag_drop::render_drag_ghost(self) {
+        if let Some(ghost) = drag_drop::render_drag_ghost(self, now) {
             root = root.child(ghost);
+        }
+        if let Some(pill) = drag_drop::render_action_feedback_pill(self, now) {
+            root = root.child(pill);
         }
         if let Some(tab_ghost) = tab_bar::render_tab_drag_ghost(self) {
             root = root.child(tab_ghost);

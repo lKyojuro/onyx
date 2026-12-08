@@ -6,14 +6,19 @@
 //! edge an armed drag is handed to `onyx_windows::start_external_file_drag`, so
 //! items can be dropped into Explorer, the desktop or other applications.
 
+use crate::components::animations::{
+    DRAG_PICKUP_DURATION, ease_out_back, ease_out_cubic, spring_follow,
+};
 use crate::explorer::{OnyxExplorer, PaneId, same_path};
 use crate::icons::{OnyxGlyph, path_icon_key, render_glyph};
-use crate::theme::{FONT_XS, RADIUS_MD, RADIUS_SM};
+use crate::theme::{FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
     FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, deferred, div, img, px,
+    relative,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Pointer travel in logical pixels after which a press becomes a drag.
 pub const DRAG_THRESHOLD_PX: f32 = 8.0;
@@ -128,6 +133,9 @@ pub struct DragState {
     pub armed: bool,
     pub copy: bool,
     pub hover: Option<DropTarget>,
+    pub armed_at: Option<Instant>,
+    pub ghost_pos: (f32, f32),
+    pub last_step_at: Option<Instant>,
 }
 
 impl DragState {
@@ -144,6 +152,9 @@ impl DragState {
             armed: false,
             copy: false,
             hover: None,
+            armed_at: None,
+            ghost_pos: origin,
+            last_step_at: None,
         }
     }
 
@@ -164,13 +175,45 @@ impl DragState {
         self.pointer = pointer;
         self.copy = copy;
         if !self.armed && exceeded_threshold(self.origin, pointer) {
+            let now = Instant::now();
             self.armed = true;
+            self.armed_at = Some(now);
+            self.ghost_pos = pointer;
+            self.last_step_at = Some(now);
         }
+    }
+
+    /// Advances the spring-followed ghost position toward `self.pointer`.
+    pub fn step_ghost(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if reduced_motion {
+            self.ghost_pos = self.pointer;
+            self.last_step_at = Some(now);
+            return false;
+        }
+        let dt = self.last_step_at.map_or(0.016, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+        });
+        self.last_step_at = Some(now);
+        self.ghost_pos.0 = spring_follow(self.ghost_pos.0, self.pointer.0, dt, 34.0);
+        self.ghost_pos.1 = spring_follow(self.ghost_pos.1, self.pointer.1, dt, 34.0);
+        let dx = self.pointer.0 - self.ghost_pos.0;
+        let dy = self.pointer.1 - self.ghost_pos.1;
+        let distance = (dx * dx + dy * dy).sqrt();
+        if distance < 0.35 {
+            self.ghost_pos = self.pointer;
+        }
+        let pickup_active = self
+            .armed_at
+            .is_some_and(|t| now.saturating_duration_since(t) < DRAG_PICKUP_DURATION);
+        distance >= 0.35 || pickup_active
     }
 }
 
-/// Renders the floating drag ghost above everything else while dragging.
-pub fn render_drag_ghost(view: &OnyxExplorer) -> Option<impl IntoElement> {
+/// Renders the floating stacked drag ghost while dragging files.
+pub fn render_drag_ghost(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
     let drag = view.drag.as_ref()?;
     if !drag.armed {
         return None;
@@ -202,61 +245,197 @@ pub fn render_drag_ghost(view: &OnyxExplorer) -> Option<impl IntoElement> {
         .or_else(|| view.icons.get(&icon_key))
         .cloned();
     let mode = drag_mode_label(drag.copy);
-    let x = drag.pointer.0 + GHOST_OFFSET;
-    let y = drag.pointer.1 + GHOST_OFFSET;
+    let item_count = drag.sources.len();
 
-    let mut ghost = div()
-        .id("drag-ghost")
-        .absolute()
-        .top(px(y))
-        .left(px(x))
+    let pickup_t = drag.armed_at.map_or(1.0, |started| {
+        (now.saturating_duration_since(started).as_secs_f32() / DRAG_PICKUP_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0)
+    });
+    let lift_y = (1.0 - ease_out_back(pickup_t)) * 8.0;
+    let entrance_opacity = 0.78 + 0.18 * ease_out_cubic(pickup_t);
+
+    let x = drag.ghost_pos.0 + GHOST_OFFSET;
+    let y = drag.ghost_pos.1 + GHOST_OFFSET + lift_y;
+
+    let mut card = div()
+        .id("drag-ghost-card")
+        .relative()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .max_w(px(280.0))
-        .px(px(8.0))
+        .px(px(9.0))
         .py(px(6.0))
         .rounded(RADIUS_MD)
         .border_1()
-        .border_color(theme.accent_bright())
-        .bg(theme.bg_elevated())
-        .opacity(0.94);
+        .border_color(if drag.hover.is_some() {
+            theme.accent_bright()
+        } else {
+            theme.border_strong()
+        })
+        .bg(theme.bg_elevated());
 
     if let Some(icon_img) = shell_icon {
-        ghost = ghost.child(
+        card = card.child(
             img(Arc::clone(&icon_img))
                 .w(px(28.0))
                 .h(px(28.0))
                 .flex_shrink_0(),
         );
     } else {
-        ghost = ghost.child(render_glyph(glyph, px(22.0), theme.accent_bright()));
+        card = card.child(render_glyph(glyph, px(22.0), theme.accent_bright()));
     }
+
+    card = card.child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(FONT_XS)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_primary())
+            .child(drag.label.clone()),
+    );
+
+    if item_count > 1 {
+        card = card.child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(RADIUS_SM)
+                .bg(theme.accent_effective())
+                .text_size(FONT_XS)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_on_accent())
+                .child(format!("{item_count}")),
+        );
+    }
+
+    card = card.child(
+        div()
+            .flex_shrink_0()
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(RADIUS_SM)
+            .bg(theme.accent_subtle())
+            .text_size(FONT_XS)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent_bright())
+            .child(mode),
+    );
+
+    let mut stack = div()
+        .id("drag-ghost")
+        .absolute()
+        .top(px(y))
+        .left(px(x))
+        .opacity(entrance_opacity);
+
+    if item_count > 1 {
+        stack = stack
+            .child(
+                div()
+                    .absolute()
+                    .top(px(9.0))
+                    .left(px(11.0))
+                    .right(px(-11.0))
+                    .bottom(px(-9.0))
+                    .rounded(RADIUS_MD)
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.bg_surface())
+                    .opacity(0.62),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .left(px(6.0))
+                    .right(px(-6.0))
+                    .bottom(px(-5.0))
+                    .rounded(RADIUS_MD)
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.bg_surface())
+                    .opacity(0.84),
+            );
+    }
+
+    Some(deferred(stack.child(card)).with_priority(GHOST_LAYER))
+}
+
+/// Renders a brief bottom-center confirmation pill with a sweep bar after drop/move/trash actions.
+pub fn render_action_feedback_pill(view: &OnyxExplorer, now: Instant) -> Option<impl IntoElement> {
+    let (anim, t) = view.ui_anim.active_feedback(now)?;
+    let theme = view.theme;
+
+    let alpha = if t < 0.22 {
+        ease_out_cubic(t / 0.22)
+    } else if t > 0.72 {
+        1.0 - ease_out_cubic((t - 0.72) / 0.28)
+    } else {
+        1.0
+    };
+    let rise_y = if t < 0.22 {
+        (1.0 - ease_out_back(t / 0.22)) * 14.0
+    } else {
+        0.0
+    };
+    let glyph = match anim.kind {
+        crate::components::animations::ActionFeedbackKind::DropConfirm => OnyxGlyph::SwapHorizontal,
+        crate::components::animations::ActionFeedbackKind::RecycleAdded
+        | crate::components::animations::ActionFeedbackKind::RecycleEmptied => OnyxGlyph::Trash,
+    };
+    let icon_color = match anim.kind {
+        crate::components::animations::ActionFeedbackKind::RecycleEmptied => theme.warning_text(),
+        _ => theme.accent_bright(),
+    };
+    let sweep = ease_out_cubic(t);
+    let left_offset = ((view.viewport_size.0 - 260.0) * 0.5).max(16.0);
 
     Some(
         deferred(
-            ghost
+            div()
+                .id("action-feedback-pill")
+                .absolute()
+                .left(px(left_offset))
+                .bottom(px(46.0 - rise_y))
+                .w(px(260.0))
+                .rounded(RADIUS_LG)
+                .border_1()
+                .border_color(theme.border_strong())
+                .bg(theme.bg_elevated())
+                .overflow_hidden()
+                .opacity(alpha)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(FONT_XS)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary())
-                        .child(drag.label.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .child(render_glyph(glyph, px(15.0), icon_color))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(FONT_XS)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary())
+                                .child(anim.label.clone()),
+                        ),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .px(px(5.0))
-                        .rounded(RADIUS_SM)
-                        .bg(theme.accent_subtle())
-                        .text_size(FONT_XS)
-                        .text_color(theme.accent_bright())
-                        .child(mode),
+                        .w_full()
+                        .h(px(2.5))
+                        .bg(theme.bg_surface())
+                        .child(div().h_full().w(relative(sweep)).bg(icon_color)),
                 ),
         )
         .with_priority(GHOST_LAYER),

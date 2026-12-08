@@ -1979,6 +1979,7 @@ impl OnyxExplorer {
             operation,
             FileOperation::CopyItems { .. } | FileOperation::MoveItems { .. }
         );
+        let is_move_op = matches!(operation, FileOperation::MoveItems { .. });
         let is_undo = matches!(operation, FileOperation::Undo);
         let is_redo = matches!(operation, FileOperation::Redo);
         let is_recycle_delete = matches!(operation, FileOperation::Recycle(_));
@@ -2085,6 +2086,10 @@ impl OnyxExplorer {
                             is_empty_recycle,
                         } => {
                             let succeeded = result.is_ok();
+                            let succeeded_count = match &result {
+                                Ok(Some(report)) => report.succeeded.len(),
+                                _ => 0,
+                            };
                             explorer.active_operation = None;
                             explorer.can_undo = can_undo;
                             explorer.can_redo = can_redo;
@@ -2183,6 +2188,7 @@ impl OnyxExplorer {
                             } else if is_recycle_bin_op {
                                 if is_empty_recycle && succeeded {
                                     explorer.recycle_bin_has_items = false;
+                                    explorer.ui_anim.trigger_recycle_emptied();
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
                                 if explorer.is_recycle_bin_mode() {
@@ -2194,6 +2200,15 @@ impl OnyxExplorer {
                                 if is_recycle_delete && succeeded {
                                     explorer.recycle_bin_has_items = true;
                                     explorer.refresh_recycle_bin_icons(cx);
+                                    if succeeded_count > 0 {
+                                        explorer.ui_anim.trigger_recycle_added(succeeded_count);
+                                    }
+                                } else if is_transfer && succeeded && succeeded_count > 0 {
+                                    let verb = if is_move_op { "Moved" } else { "Copied" };
+                                    explorer.ui_anim.trigger_drop_confirm(format!(
+                                        "{verb} {succeeded_count} item{}",
+                                        if succeeded_count == 1 { "" } else { "s" }
+                                    ));
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
                             }

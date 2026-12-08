@@ -12,12 +12,34 @@ pub(crate) const TAB_CLOSE_DURATION: Duration = Duration::from_millis(160);
 pub(crate) const TAB_OPEN_DURATION: Duration = Duration::from_millis(150);
 /// Subtle entrance fade/settle duration for floating overlays and dialogs.
 pub(crate) const MODAL_FADE_DURATION: Duration = Duration::from_millis(120);
+/// Springy pickup lift duration when a drag operation arms.
+pub(crate) const DRAG_PICKUP_DURATION: Duration = Duration::from_millis(150);
+/// Duration for a move/drop confirmation pill sweep.
+pub(crate) const DROP_FEEDBACK_DURATION: Duration = Duration::from_millis(520);
+/// Duration for the Recycle Bin empty confirmation & sidebar sweep.
+pub(crate) const RECYCLE_EMPTY_DURATION: Duration = Duration::from_millis(680);
 
 /// Smooth cubic ease-out curve in `0.0..=1.0`.
 #[must_use]
 pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
     1.0 - (1.0 - clamped).powi(3)
+}
+
+/// Subtle overshoot ease-out curve for tactile drag pickup lift.
+#[must_use]
+pub(crate) fn ease_out_back(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
+}
+
+/// Frame-rate-independent exponential spring follower for cursor-tracked ghosts.
+#[must_use]
+pub(crate) fn spring_follow(current: f32, target: f32, dt_secs: f32, stiffness: f32) -> f32 {
+    let factor = 1.0 - (-stiffness * dt_secs.max(0.0)).exp();
+    current + (target - current) * factor
 }
 
 /// Visual ghost state for a tab currently collapsing out of the tab strip.
@@ -63,12 +85,46 @@ impl OpeningTabAnim {
     }
 }
 
+/// Category of transient action-feedback pill / sweep animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionFeedbackKind {
+    DropConfirm,
+    RecycleAdded,
+    RecycleEmptied,
+}
+
+/// Visual state for a transient confirmation pill and optional sidebar sweep.
+#[derive(Debug, Clone)]
+pub(crate) struct ActionFeedbackAnim {
+    pub kind: ActionFeedbackKind,
+    pub label: SharedString,
+    pub started_at: Instant,
+    pub duration: Duration,
+}
+
+impl ActionFeedbackAnim {
+    #[must_use]
+    pub(crate) fn progress(&self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub(crate) fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= self.duration
+    }
+}
+
 /// Active UI transition registry tracked on [`crate::explorer::OnyxExplorer`].
 #[derive(Debug, Default)]
 pub(crate) struct UiAnimations {
     pub closing_tabs: Vec<ClosingTabAnim>,
     pub opening_tabs: Vec<OpeningTabAnim>,
     pub modal_opened_at: Option<Instant>,
+    pub action_feedback: Option<ActionFeedbackAnim>,
 }
 
 impl UiAnimations {
@@ -102,6 +158,53 @@ impl UiAnimations {
         self.modal_opened_at = Some(Instant::now());
     }
 
+    pub(crate) fn trigger_drop_confirm(&mut self, label: impl Into<SharedString>) {
+        self.action_feedback = Some(ActionFeedbackAnim {
+            kind: ActionFeedbackKind::DropConfirm,
+            label: label.into(),
+            started_at: Instant::now(),
+            duration: DROP_FEEDBACK_DURATION,
+        });
+    }
+
+    pub(crate) fn trigger_recycle_added(&mut self, count: usize) {
+        let label = if count == 1 {
+            "Moved 1 item to Recycle Bin".to_string()
+        } else {
+            format!("Moved {count} items to Recycle Bin")
+        };
+        self.action_feedback = Some(ActionFeedbackAnim {
+            kind: ActionFeedbackKind::RecycleAdded,
+            label: label.into(),
+            started_at: Instant::now(),
+            duration: DROP_FEEDBACK_DURATION,
+        });
+    }
+
+    pub(crate) fn trigger_recycle_emptied(&mut self) {
+        self.action_feedback = Some(ActionFeedbackAnim {
+            kind: ActionFeedbackKind::RecycleEmptied,
+            label: "Recycle Bin emptied".into(),
+            started_at: Instant::now(),
+            duration: RECYCLE_EMPTY_DURATION,
+        });
+    }
+
+    #[must_use]
+    pub(crate) fn active_feedback(&self, now: Instant) -> Option<(&ActionFeedbackAnim, f32)> {
+        self.action_feedback
+            .as_ref()
+            .filter(|anim| !anim.is_finished(now))
+            .map(|anim| (anim, anim.progress(now)))
+    }
+
+    #[must_use]
+    pub(crate) fn recycle_empty_progress(&self, now: Instant) -> Option<f32> {
+        self.active_feedback(now)
+            .filter(|(anim, _)| anim.kind == ActionFeedbackKind::RecycleEmptied)
+            .map(|(_, t)| t)
+    }
+
     #[must_use]
     pub(crate) fn modal_progress(&self, now: Instant) -> f32 {
         let Some(started_at) = self.modal_opened_at else {
@@ -127,6 +230,10 @@ impl UiAnimations {
             || self
                 .modal_opened_at
                 .is_some_and(|start| now.saturating_duration_since(start) < MODAL_FADE_DURATION)
+            || self
+                .action_feedback
+                .as_ref()
+                .is_some_and(|anim| !anim.is_finished(now))
     }
 
     pub(crate) fn prune_finished(&mut self, now: Instant) {
@@ -137,6 +244,13 @@ impl UiAnimations {
             .is_some_and(|start| now.saturating_duration_since(start) >= MODAL_FADE_DURATION)
         {
             self.modal_opened_at = None;
+        }
+        if self
+            .action_feedback
+            .as_ref()
+            .is_some_and(|anim| anim.is_finished(now))
+        {
+            self.action_feedback = None;
         }
     }
 }
@@ -171,6 +285,7 @@ mod tests {
                 started_at: base,
             }],
             modal_opened_at: Some(base),
+            action_feedback: None,
         };
 
         let mid = base + Duration::from_millis(80);
@@ -188,5 +303,36 @@ mod tests {
         assert!(anims.opening_tabs.is_empty());
         assert!(anims.modal_opened_at.is_none());
         assert_eq!(anims.modal_progress(end), 1.0);
+    }
+
+    #[test]
+    fn ease_out_back_and_spring_follow_behave_smoothly() {
+        assert_eq!(ease_out_back(0.0), 0.0);
+        assert!((ease_out_back(1.0) - 1.0).abs() < 1e-5);
+        assert!(ease_out_back(0.6) > 1.0);
+
+        let next = spring_follow(0.0, 100.0, 0.016, 34.0);
+        assert!(next > 35.0 && next < 60.0);
+        assert_eq!(spring_follow(100.0, 100.0, 0.016, 34.0), 100.0);
+    }
+
+    #[test]
+    fn action_feedback_lifecycle_and_recycle_sweep() {
+        let mut anims = UiAnimations::default();
+        anims.trigger_recycle_emptied();
+        let start = anims.action_feedback.as_ref().map(|a| a.started_at);
+        assert!(start.is_some());
+        if let Some(t0) = start {
+            assert!(anims.is_active(t0));
+            assert!(
+                anims
+                    .recycle_empty_progress(t0 + Duration::from_millis(120))
+                    .is_some()
+            );
+            let end = t0 + RECYCLE_EMPTY_DURATION + Duration::from_millis(10);
+            assert!(!anims.is_active(end));
+            anims.prune_finished(end);
+            assert!(anims.action_feedback.is_none());
+        }
     }
 }
