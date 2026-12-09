@@ -8,11 +8,15 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ### Added
 - **Embedded ConPTY Terminal Panel** (`onyx-terminal`, `onyx-windows::conpty`, `onyx-ui-gpui`, `onyx-config`):
-  - New UI-free `onyx-terminal` crate: incremental VT parser (CSI/SGR/OSC/DECSET, UTF-8 split across reads, alternate screen), styled grid with `2,000`-line scrollback and cursor shapes, and `encode_key` for keystroke -> byte encoding.
+  - New UI-free `onyx-terminal` crate: incremental VT parser (CSI/SGR/OSC/DECSET, UTF-8 split across reads, alternate screen, bracketed-paste state), styled grid with `2,000`-line scrollback and cursor shapes, and `encode_key` / `encode_paste` for keystroke and clipboard -> byte encoding.
   - `onyx-windows::conpty` wraps `CreatePseudoConsole` with RAII handles, `64 KiB` non-inheritable pipes, `ResizePseudoConsole`, and a non-blocking `try_wait` exit poll.
   - Dockable panel (`Bottom`/`Left`/`Right`) with shell label, folder badge, `Clear`, `Restart shell here`, dock-cycle and close buttons, cell-accurate grid rendering with one repaint per output batch (`25 ms` generation poll), and splitter resize (`96–800 px` tall, `240–720 px` wide).
-  - Reachable from the toolbar, `Ctrl+Shift+´` and the palette (`Open Terminal Panel`, `Terminal: Dock …`, `Terminal: Restart Shell in This Folder`); `Esc` hands the keyboard back to the file pane.
+  - Reachable from the toolbar, `Ctrl+Shift+´` and the palette (`Open Terminal Panel`, `Terminal: Dock …`, `Terminal: Restart Shell in This Folder`); `Esc` clears a selection first and then hands the keyboard back to the file pane.
   - The shell follows the active folder by typing `Set-Location -LiteralPath '…'` / `cd /d "…"` while it is unfocused and idle for `700 ms` (setting `terminal_follow_folder`, on by default).
+  - Clipboard: `Ctrl+V`, `Ctrl+Shift+V` and `Shift+Insert` paste through `onyx_terminal::encode_paste` — every line break becomes the one `\r` a terminal sends, one trailing break is dropped so a paste never runs itself, and `CSI 200~`/`CSI 201~` are added only when the shell asked for bracketed paste with `?2004` (`Screen::bracketed_paste_enabled`).
+  - Selection and copy: left-drag selects cells, double-click a word, triple-click a row, `Ctrl+A` the visible screen; one rect per selected row, `Ctrl+Shift+C` copies `\r\n`-joined text with trailing blanks trimmed, and `Ctrl+C` without `Shift` still sends SIGINT.
+  - Panel context menu (right-click): `Copy`, `Paste`, `Open this folder in the explorer`, `Restart shell here`, `Clear` — the panel's own menu on top of `onyx-terminal`, not the file-pane context menu component.
+  - `AltGr` input: `KeyDownEvent::prefer_character_input` is forwarded as `KeyMods::character_input`, so `@ € { } [ ] \ | ~` type as characters on a German layout instead of encoding as control bytes.
   - Dock side, panel size and visibility persist in the session file; the shell process is started per window and never outlives it.
   - Documented in `docs/ARCHITECTURE.md`, `docs/decisions/0005-embedded-conpty-terminal.md`, and a manual click-through script in `docs/TERMINAL-MANUAL.md` (the GUI path is still unverified by hand).
 - **Switchable Custom Vector Folder Styles** (`onyx-core::FolderIconStyle`, `onyx-config::AppConfig`, `onyx-ui-gpui`):
