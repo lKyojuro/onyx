@@ -37,6 +37,7 @@ pub fn render_toolbar(
     let can_undo = view.can_undo();
     let can_redo = view.can_redo();
     let can_restore = view.can_restore_selection();
+    let terminal_visible = view.terminal_visible;
     let can_empty_recycle_bin = view.can_empty_recycle_bin();
     let viewport_w: f32 = window.viewport_size().width.into();
     let compact_labels = viewport_w < 1020.0;
@@ -733,7 +734,7 @@ pub fn render_toolbar(
                     glyph: Some(OnyxGlyph::Terminal),
                     trailing_glyph: None,
                     label: None,
-                    active: false,
+                    active: terminal_visible,
                     primary: false,
                     danger: false,
                     enabled: true,
@@ -741,11 +742,11 @@ pub fn render_toolbar(
                     min_width: px(28.0),
                 },
                 theme,
-                cx.listener(|explorer, _, _, cx| explorer.open_terminal(cx)),
+                cx.listener(|explorer, _, window, cx| explorer.toggle_terminal_panel(window, cx)),
             )
-            .aria_label("Open terminal here"),
-            "Open terminal here",
-            Some("Ctrl+Shift+T"),
+            .aria_label("Toggle the terminal panel"),
+            "Terminal",
+            Some("Ctrl+Shift+´"),
             theme,
         ))
         .child(with_tooltip(
