@@ -27,8 +27,13 @@
 
 use super::*;
 use crate::components::terminal_panel::{
-    self, TerminalCellMetrics, TerminalCellPos, TerminalKeyAction, TerminalMenuAction,
-    TerminalMenuState, TerminalRun, TerminalSelection, classify_terminal_key, group_row_runs,
+    self, TERMINAL_CURSOR_BLINK_INTERVAL, TerminalCellMetrics, TerminalCellPos, TerminalKeyAction,
+    TerminalMenuAction, TerminalMenuState, TerminalRun, TerminalSelection, classify_terminal_key,
+    group_row_runs, terminal_snap_to_glyph,
+};
+use onyx_config::{
+    DEFAULT_TERMINAL_FONT_SIZE, TerminalFontFamily, clamp_terminal_font_size,
+    step_terminal_font_size,
 };
 use onyx_terminal::{
     Cursor, KeyMods, Screen, ShellKind, TerminalSession, TerminalSize, encode_key,
@@ -358,17 +363,26 @@ impl OnyxExplorer {
     }
 
     /// Re-measures the monospace cell and resizes the pseudo console to the panel.
+    ///
+    /// This is the one path a zoom level has to touch: the cell metrics are shaped for the
+    /// configured font size, and the pseudo console is resized afterwards from the metrics that
+    /// came out, exactly as it is after a dock or splitter change.
     pub(crate) fn refresh_terminal_size(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_none() {
             return;
         }
         let box_size = self.terminal_panel_box();
+        let font_size = self.config.clamped_terminal_font_size();
+        let family = self.config.terminal_font_family;
         let remeasure = self.terminal_measured_box.is_none_or(|last| {
             (last.0 - box_size.0).abs() > 0.5 || (last.1 - box_size.1).abs() > 0.5
-        });
+        }) || (self.terminal_measured_font_size - font_size).abs() > 0.001
+            || self.terminal_measured_font_family != family;
         if remeasure {
-            self.terminal_cell_metrics = measure_terminal_cell_metrics(cx);
+            self.terminal_cell_metrics = measure_terminal_cell_metrics(cx, font_size, family);
             self.terminal_measured_box = Some(box_size);
+            self.terminal_measured_font_size = font_size;
+            self.terminal_measured_font_family = family;
         }
         // An exited shell also pays for its footer row, so the grid keeps its last line.
         let footer_h = if self.terminal_rows_cache.exited {
@@ -462,6 +476,11 @@ impl OnyxExplorer {
                     // A `cd` that was held back lands here, one tick after the shell quiets
                     // down.
                     explorer.try_apply_terminal_cwd(cx);
+                    // The cursor blink rides on this same tick: one notify per phase flip,
+                    // never a second timer.
+                    if explorer.advance_terminal_cursor_blink(Instant::now(), cx.reduce_motion()) {
+                        cx.notify();
+                    }
                     true
                 }) else {
                     // The explorer was dropped; stop polling.
@@ -524,6 +543,12 @@ impl OnyxExplorer {
             TerminalKeyAction::Copy => self.copy_terminal_selection(cx),
             TerminalKeyAction::Paste => self.paste_terminal_clipboard(cx),
             TerminalKeyAction::SelectAll => self.select_terminal_screen(cx),
+            // Zooming is handled here, before the explorer root sees the keystroke, so
+            // Ctrl+plus never steps the file grid while the shell holds the keyboard. Outside
+            // the panel the same chords keep their existing meaning.
+            TerminalKeyAction::ZoomIn => self.zoom_terminal_font(1, cx),
+            TerminalKeyAction::ZoomOut => self.zoom_terminal_font(-1, cx),
+            TerminalKeyAction::ZoomReset => self.reset_terminal_font_size(cx),
             TerminalKeyAction::ClearSelection => {
                 if self.terminal_selection.is_some() {
                     self.clear_terminal_selection(cx);
@@ -597,6 +622,94 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    /// Sets the grid font size, re-measuring the cell and resizing the pseudo console.
+    ///
+    /// The size is clamped (see [`clamp_terminal_font_size`]), persisted with the rest of the
+    /// config, and turned into a new grid size through
+    /// [`OnyxExplorer::refresh_terminal_size`] - the same path a dock change or a splitter drag
+    /// takes, so a zoom can never leave the shell's column count behind the painted one.
+    pub fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let size = clamp_terminal_font_size(size);
+        if (self.config.clamped_terminal_font_size() - size).abs() < f32::EPSILON {
+            return;
+        }
+        self.config.terminal_font_size = size;
+        self.persist_config();
+        self.refresh_terminal_size(cx);
+        self.status_message = Some(format!("Terminal font size: {size} px."));
+        cx.notify();
+    }
+
+    /// Picks the monospace face of the grid, re-measuring the cell and resizing the console.
+    ///
+    /// The advance width differs between faces, so this takes the same re-measure path a zoom
+    /// does instead of assuming the grid keeps its columns.
+    pub fn set_terminal_font_family(&mut self, family: TerminalFontFamily, cx: &mut Context<Self>) {
+        if self.config.terminal_font_family == family {
+            return;
+        }
+        self.config.terminal_font_family = family;
+        self.persist_config();
+        self.refresh_terminal_size(cx);
+        self.status_message = Some(format!("Terminal font: {}.", family.label()));
+        cx.notify();
+    }
+
+    /// Moves the grid font size `steps` zoom steps, one pixel each.
+    pub fn zoom_terminal_font(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let size = step_terminal_font_size(self.config.clamped_terminal_font_size(), steps);
+        self.set_terminal_font_size(size, cx);
+    }
+
+    /// Puts the grid font size back to [`DEFAULT_TERMINAL_FONT_SIZE`], the reset entry.
+    pub fn reset_terminal_font_size(&mut self, cx: &mut Context<Self>) {
+        if (self.config.clamped_terminal_font_size() - DEFAULT_TERMINAL_FONT_SIZE).abs()
+            < f32::EPSILON
+        {
+            self.status_message = Some("Terminal font size is already at its default.".to_string());
+            cx.notify();
+            return;
+        }
+        self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+    }
+
+    /// Advances the cursor blink phase, and reports whether the painted phase changed.
+    ///
+    /// The cursor blinks only while the panel holds the keyboard, the shell is alive and motion
+    /// is allowed ([`Context::reduce_motion`]); otherwise it stays solid, so a reduced-motion
+    /// theme gets a steady block and an unfocused panel has nothing to repaint. Called from the
+    /// existing 25 ms wake loop, so a blink costs one `notify` per phase - twice a second - and
+    /// never a timer of its own.
+    pub(crate) fn advance_terminal_cursor_blink(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> bool {
+        let shell_alive = self
+            .terminal
+            .as_ref()
+            .is_some_and(|session| !session.is_exited());
+        if !terminal_cursor_blinks(
+            self.terminal_visible && self.terminal_has_focus,
+            shell_alive,
+            reduce_motion,
+        ) {
+            // Nothing to blink: paint a solid cursor and let the next phase start fresh.
+            self.terminal_cursor_blink_at = now;
+            let changed = !self.terminal_cursor_on;
+            self.terminal_cursor_on = true;
+            return changed;
+        }
+        if now.saturating_duration_since(self.terminal_cursor_blink_at)
+            < TERMINAL_CURSOR_BLINK_INTERVAL
+        {
+            return false;
+        }
+        self.terminal_cursor_blink_at = now;
+        self.terminal_cursor_on = !self.terminal_cursor_on;
+        true
+    }
+
     /// Copies the selected cells to the clipboard as text, one `\r\n` separated line per row.
     pub(crate) fn copy_terminal_selection(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.terminal_selection else {
@@ -646,6 +759,11 @@ impl OnyxExplorer {
     }
 
     /// Cell under a window position, from the cell origin the last frame painted.
+    ///
+    /// A pointer on the right half of a wide glyph lands on its continuation column, which
+    /// carries no character; the cell is pulled back to the column the glyph starts at, so a
+    /// click either half behaves the same for selection, word lookup and the copy that
+    /// follows.
     #[must_use]
     pub(crate) fn terminal_pointer_cell(&self, pointer: (f32, f32)) -> Option<TerminalCellPos> {
         let origin = (*self.terminal_grid_origin.borrow())?;
@@ -654,13 +772,15 @@ impl OnyxExplorer {
         if cols == 0 || rows == 0 {
             return None;
         }
-        Some(terminal_panel::terminal_cell_at(
+        let cell = terminal_panel::terminal_cell_at(
             pointer,
             origin,
             self.terminal_cell_metrics,
             cols,
             rows,
-        ))
+        );
+        let session = self.terminal.as_ref()?;
+        Some(session.with_screen(|screen| terminal_snap_to_glyph(screen.row(cell.row), cell)))
     }
 
     /// Starts a selection: a plain press anchors a drag, a double-click selects the word under
@@ -1125,6 +1245,16 @@ pub(crate) fn terminal_cd_command(shell: ShellKind, path: &Path) -> String {
     }
 }
 
+/// Whether the cursor blinks: only while the panel holds the keyboard, the shell is alive and
+/// motion is allowed.
+///
+/// A steady cursor otherwise, so an unfocused or reduced-motion panel never schedules a frame of
+/// its own for the blink.
+#[must_use]
+fn terminal_cursor_blinks(focused: bool, shell_alive: bool, reduce_motion: bool) -> bool {
+    focused && shell_alive && !reduce_motion
+}
+
 /// Whether the shell has been quiet long enough for a `cd` to be safe to type.
 ///
 /// `last_output_at` is the last moment the session generation moved, so "idle" means the
@@ -1134,19 +1264,27 @@ pub(crate) fn terminal_session_is_idle(last_output_at: Instant, now: Instant) ->
     now.saturating_duration_since(last_output_at) >= TERMINAL_IDLE_BEFORE_CD
 }
 
-/// Measures the monospace face the grid paints with.
+/// Measures the monospace face the grid paints with at `font_size`.
 ///
 /// A font-system advance lookup, not shaping and not I/O; the result is memoised in
-/// `terminal_cell_metrics` and only re-measured when the panel's pixel box changes.
-fn measure_terminal_cell_metrics(cx: &mut Context<OnyxExplorer>) -> TerminalCellMetrics {
+/// `terminal_cell_metrics` and only re-measured when the panel's pixel box, the zoom level or
+/// the chosen face changes.
+fn measure_terminal_cell_metrics(
+    cx: &mut Context<OnyxExplorer>,
+    font_size: f32,
+    family: TerminalFontFamily,
+) -> TerminalCellMetrics {
     let text_system = cx.text_system();
-    let font_id = text_system.resolve_font(&terminal_panel::terminal_font());
+    let font_id = text_system.resolve_font(&terminal_panel::terminal_font(family));
     text_system
-        .advance(font_id, px(terminal_panel::TERMINAL_FONT_SIZE), 'M')
+        .advance(font_id, px(font_size), 'M')
         .ok()
-        .map_or_else(TerminalCellMetrics::default, |advance| {
-            TerminalCellMetrics::with_measured_advance(f32::from(advance.width))
-        })
+        .map_or_else(
+            || TerminalCellMetrics::for_font_size(font_size),
+            |advance| {
+                TerminalCellMetrics::with_measured_advance(f32::from(advance.width), font_size)
+            },
+        )
 }
 
 #[cfg(test)]
@@ -1208,6 +1346,18 @@ mod tests {
         assert!(terminal_session_is_idle(now, now + Duration::from_secs(5)));
         // A clock that appears to run backwards is never "idle enough".
         assert!(!terminal_session_is_idle(now + Duration::from_secs(1), now));
+    }
+
+    #[test]
+    fn only_a_focused_live_shell_with_motion_allowed_blinks() {
+        assert!(terminal_cursor_blinks(true, true, false));
+        // An unfocused panel keeps a steady cursor: nothing to repaint twice a second.
+        assert!(!terminal_cursor_blinks(false, true, false));
+        // A dead shell has no cursor to blink at all.
+        assert!(!terminal_cursor_blinks(true, false, false));
+        // Reduced motion wins over everything.
+        assert!(!terminal_cursor_blinks(true, true, true));
+        assert!(!terminal_cursor_blinks(false, false, true));
     }
 
     #[test]

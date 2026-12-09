@@ -421,6 +421,24 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Tools",
     },
     PaletteCommand {
+        id: "terminal-font-larger",
+        title: "Terminal: Increase Font Size",
+        shortcut: "Ctrl++",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal-font-smaller",
+        title: "Terminal: Decrease Font Size",
+        shortcut: "Ctrl+-",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal-font-reset",
+        title: "Terminal: Reset Font Size",
+        shortcut: "Ctrl+0",
+        category: "Tools",
+    },
+    PaletteCommand {
         id: "terminal",
         title: "Open Terminal in Windows Terminal",
         shortcut: "",

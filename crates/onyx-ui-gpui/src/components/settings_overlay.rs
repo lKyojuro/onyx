@@ -17,7 +17,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement, Styled, Window, deferred, div, linear_color_stop,
     linear_gradient, px, rgb,
 };
-use onyx_config::{FolderSizeMode, SplitOrientation, UiDensity};
+use onyx_config::{FolderSizeMode, SplitOrientation, TerminalFontFamily, UiDensity};
 use onyx_core::{FolderIconStyle, GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
@@ -769,6 +769,113 @@ pub fn render_settings_overlay(
         OnyxExplorer::set_terminal_follow_folder,
     );
 
+    // The monospace face the grid shapes with; the advance width differs between the two, so
+    // the panel re-measures its cell when this changes.
+    let font_family_controls: Vec<AnyElement> = TerminalFontFamily::ALL
+        .iter()
+        .map(|&family| {
+            let handle = ring.slot();
+            let active = config.terminal_font_family == family;
+            fluent_chip(
+                format!(
+                    "settings-terminal-font-{}",
+                    family.label().to_ascii_lowercase().replace(' ', "-")
+                )
+                .into(),
+                family.label(),
+                active,
+                true,
+                theme,
+                Some(Box::new(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_terminal_font_family(family, cx);
+                }))),
+            )
+            .role(Role::RadioButton)
+            .aria_label(format!("Terminal font: {}", family.label()))
+            .aria_selected(active)
+            .track_focus(&handle)
+            .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+            .into_any_element()
+        })
+        .collect();
+
+    // Terminal text size: the same two zoom steps the panel's Ctrl+plus / Ctrl+minus take,
+    // plus the reset entry that Ctrl+0 runs.
+    let terminal_font_size = config.clamped_terminal_font_size();
+    let font_smaller_focus = ring.slot();
+    let font_larger_focus = ring.slot();
+    let font_reset_focus = ring.slot();
+    let terminal_font_controls: Vec<AnyElement> = vec![
+        fluent_action_button(
+            ActionButtonProps {
+                id: "settings-terminal-font-smaller".into(),
+                glyph: Some(OnyxGlyph::Minus),
+                trailing_glyph: None,
+                label: None,
+                active: false,
+                primary: false,
+                danger: false,
+                enabled: terminal_font_size > onyx_config::MIN_TERMINAL_FONT_SIZE,
+                compact: true,
+                min_width: px(28.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.zoom_terminal_font(-1, cx)),
+        )
+        .aria_label("Make the terminal font smaller")
+        .track_focus(&font_smaller_focus)
+        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+        .into_any_element(),
+        div()
+            .flex_shrink_0()
+            .min_w(px(52.0))
+            .text_size(FONT_XS)
+            .text_color(theme.text_secondary())
+            .child(format!("{terminal_font_size} px"))
+            .into_any_element(),
+        fluent_action_button(
+            ActionButtonProps {
+                id: "settings-terminal-font-larger".into(),
+                glyph: Some(OnyxGlyph::Plus),
+                trailing_glyph: None,
+                label: None,
+                active: false,
+                primary: false,
+                danger: false,
+                enabled: terminal_font_size < onyx_config::MAX_TERMINAL_FONT_SIZE,
+                compact: true,
+                min_width: px(28.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.zoom_terminal_font(1, cx)),
+        )
+        .aria_label("Make the terminal font larger")
+        .track_focus(&font_larger_focus)
+        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+        .into_any_element(),
+        fluent_action_button(
+            ActionButtonProps {
+                id: "settings-terminal-font-reset".into(),
+                glyph: None,
+                trailing_glyph: None,
+                label: Some("Reset"),
+                active: false,
+                primary: false,
+                danger: false,
+                enabled: (terminal_font_size - onyx_config::DEFAULT_TERMINAL_FONT_SIZE).abs()
+                    > f32::EPSILON,
+                compact: true,
+                min_width: px(58.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| explorer.reset_terminal_font_size(cx)),
+        )
+        .aria_label("Reset the terminal font size to the default")
+        .track_focus(&font_reset_focus)
+        .focus_visible(move |style| a11y::focus_ring_style(theme, style))
+        .into_any_element(),
+    ];
+
     let add_excluded_focus = ring.slot();
     let mut excluded_controls: Vec<AnyElement> = vec![
         fluent_action_button(
@@ -1316,6 +1423,18 @@ pub fn render_settings_overlay(
                         .into_iter()
                         .chain(terminal_cycle_controls)
                         .collect(),
+                ))
+                .child(settings_row(
+                    "Terminal font",
+                    "Monospace face of the docked shell's grid. Ligatures stay off, so a cell is always one character.",
+                    theme,
+                    font_family_controls,
+                ))
+                .child(settings_row(
+                    "Terminal text size",
+                    "Size of the docked shell's grid. Ctrl+plus / Ctrl+minus zoom it there, Ctrl+0 resets it.",
+                    theme,
+                    terminal_font_controls,
                 ))
                 .child(settings_row(
                     "Keep running in background",

@@ -9,9 +9,27 @@
 //! The panel is a thin renderer over `onyx_terminal`'s [`Screen`]: the explorer owns the
 //! session, measures the grid and rebuilds [`TerminalRun`] rows only when the session
 //! generation changed. Everything that can be decided without a frame lives in the pure
-//! helpers below ([`group_row_runs`], [`terminal_size_for_panel`], [`run_colors`],
-//! [`terminal_cell_at`], [`terminal_selection_text`], [`classify_terminal_key`],
-//! [`terminal_menu_items`]) so it is unit tested instead of clicked through.
+//! helpers below ([`group_row_runs`], [`TerminalPalette::for_theme`], [`run_colors`],
+//! [`terminal_size_for_panel`], [`TerminalCellMetrics`], [`terminal_cell_at`],
+//! [`terminal_snap_to_glyph`], [`terminal_selection_text`], [`terminal_painted_span`],
+//! [`classify_terminal_key`], [`terminal_menu_items`]) so it is unit tested instead of clicked
+//! through.
+//!
+//! # Columns, not characters
+//!
+//! A row holds one cell per *column*. A CJK glyph or an emoji is a wide cell plus a continuation
+//! cell that carries no character of its own, so a run is painted `columns * cell_w` wide and
+//! the continuation contributes neither text nor a column: that is what keeps an `ls` of emoji
+//! file names column-true. Selection, hit-testing and copy work in the same column space and
+//! snap to glyph boundaries ([`terminal_snap_to_glyph`], [`glyph_start_col`]), so half a wide
+//! glyph is never selected, highlighted or copied.
+//!
+//! # Appearance
+//!
+//! Colours come from the Onyx theme rather than the fixed xterm table ([`TerminalPalette`]),
+//! the cursor takes the shape `DECSCUSR` asked for, and both the font size (the `Ctrl+plus` /
+//! `Ctrl+minus` / `Ctrl+0` zoom) and the row box follow the configured size through
+//! [`TerminalCellMetrics`].
 //!
 //! # Selection, clipboard and the panel's own menu
 //!
@@ -38,22 +56,33 @@ use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
 use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_SM};
 use gpui_kit::{
-    AnyElement, Context, Font, FontFallbacks, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Role,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
-    point, prelude::FluentBuilder, px, rgb, transparent_black,
+    AnyElement, Context, Font, FontFallbacks, FontFeatures, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, point, prelude::FluentBuilder, px, rgb, transparent_black,
 };
-use onyx_config::TerminalDock;
+use onyx_config::{TerminalDock, TerminalFontFamily};
+use onyx_terminal::grid::CellWidth;
 use onyx_terminal::{Cell, Color, Cursor, CursorShape, Screen, TerminalSize, palette_color};
+use std::sync::Arc;
+use std::time::Duration;
 
-/// Monospace face of the grid; shipped with Windows Terminal on Windows 11.
-pub const TERMINAL_FONT_FAMILY: &str = "Cascadia Mono";
-/// Face used when Cascadia Mono is not installed; every Windows has it.
-pub const TERMINAL_FALLBACK_FONT_FAMILY: &str = "Consolas";
-/// Font size of one grid cell.
-pub const TERMINAL_FONT_SIZE: f32 = 12.5;
-/// Fixed line box of one grid row. Rendering and measurement share it so rows never drift.
+/// Font size of one grid cell at the default zoom level.
+///
+/// The live value is [`onyx_config::AppConfig::terminal_font_size`], which the panel's zoom
+/// shortcuts rewrite; this constant is what the config field defaults to, so a fresh profile
+/// paints exactly the size the panel always had.
+pub const TERMINAL_FONT_SIZE: f32 = onyx_config::DEFAULT_TERMINAL_FONT_SIZE;
+/// Line box of one grid row at the default font size. Rendering and measurement share it so
+/// rows never drift.
 pub const TERMINAL_LINE_HEIGHT: f32 = 16.0;
+/// Ratio of the row box to the font size: `1.28`, the line box Cascadia Mono needs at the
+/// default size. A zoom keeps the ratio, so a cell never clips the glyph it holds.
+const TERMINAL_LINE_HEIGHT_RATIO: f32 = TERMINAL_LINE_HEIGHT / TERMINAL_FONT_SIZE;
+/// Thickness of a `Bar` or `Underline` cursor, in pixels.
+pub const TERMINAL_CURSOR_THICKNESS: f32 = 2.0;
+/// Length of one cursor blink phase. Two phases make the classic ~1 Hz blink.
+pub const TERMINAL_CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// Advance width assumed until the face has been measured, `0.6 em` of Cascadia Mono.
 pub const TERMINAL_CELL_WIDTH_ESTIMATE: f32 = 7.5;
 /// Height of the panel header chrome.
@@ -71,40 +100,78 @@ pub const TERMINAL_MENU_ROW_HEIGHT: f32 = 30.0;
 /// Height of the hairline that separates the clipboard rows from the shell rows.
 const TERMINAL_MENU_SEPARATOR_HEIGHT: f32 = 9.0;
 
-/// Width of one cell and of one row of the monospace grid, in pixels.
+/// Width of one cell and of one row of the monospace grid, in pixels, at the zoom level the
+/// grid paints with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalCellMetrics {
+    /// Advance width of one narrow cell.
     pub cell_w: f32,
+    /// Height of one grid row.
     pub cell_h: f32,
+    /// Font size the grid shapes and paints with, in logical pixels.
+    pub font_size: f32,
 }
 
 impl Default for TerminalCellMetrics {
     fn default() -> Self {
-        Self {
-            cell_w: TERMINAL_CELL_WIDTH_ESTIMATE,
-            cell_h: TERMINAL_LINE_HEIGHT,
-        }
+        Self::for_font_size(TERMINAL_FONT_SIZE)
     }
 }
 
 impl TerminalCellMetrics {
-    /// Metrics for a measured `M` advance width.
+    /// Metrics for `font_size` before the face has been measured.
     ///
-    /// The line box stays at [`TERMINAL_LINE_HEIGHT`]: the grid sets it explicitly, so
-    /// taking the font's own ascent + descent would only desynchronize rows from the PTY's
-    /// row count.
+    /// The row box follows the font size (see [`terminal_line_height`]); the advance width
+    /// stays the `0.6 em` estimate until [`TerminalCellMetrics::with_measured_advance`] hands
+    /// in the shaped value.
     #[must_use]
-    pub fn with_measured_advance(advance_w: f32) -> Self {
+    pub fn for_font_size(font_size: f32) -> Self {
+        let font_size = sane_font_size(font_size);
+        Self {
+            cell_w: TERMINAL_CELL_WIDTH_ESTIMATE * font_size / TERMINAL_FONT_SIZE,
+            cell_h: terminal_line_height(font_size),
+            font_size,
+        }
+    }
+
+    /// Metrics for a measured `M` advance width at `font_size`.
+    ///
+    /// The line box follows the font size instead of the font's own ascent + descent: the grid
+    /// sets it explicitly, so taking the face's metrics would only desynchronize rows from the
+    /// PTY's row count.
+    #[must_use]
+    pub fn with_measured_advance(advance_w: f32, font_size: f32) -> Self {
+        let font_size = sane_font_size(font_size);
         let cell_w = if advance_w.is_finite() && advance_w >= 1.0 {
             advance_w
         } else {
-            TERMINAL_CELL_WIDTH_ESTIMATE
+            TERMINAL_CELL_WIDTH_ESTIMATE * font_size / TERMINAL_FONT_SIZE
         };
         Self {
             cell_w,
-            cell_h: TERMINAL_LINE_HEIGHT,
+            cell_h: terminal_line_height(font_size),
+            font_size,
         }
     }
+}
+
+/// A font size the grid can paint with: falls back to [`TERMINAL_FONT_SIZE`] for junk and for
+/// values below one pixel.
+fn sane_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() && font_size >= 1.0 {
+        font_size
+    } else {
+        TERMINAL_FONT_SIZE
+    }
+}
+
+/// Height of one grid row for `font_size`, keeping the default row box's ratio to its glyph.
+///
+/// Rounded to whole pixels so a row never lands on a half pixel, where GPUI would smear the
+/// box drawing characters `ls` and `mc` paint.
+#[must_use]
+pub fn terminal_line_height(font_size: f32) -> f32 {
+    (sane_font_size(font_size) * TERMINAL_LINE_HEIGHT_RATIO).round()
 }
 
 /// Inner pixel box of the grid inside a panel that is `panel_w` × `panel_h` pixels.
@@ -181,10 +248,31 @@ impl TerminalRunStyle {
 pub struct TerminalRun {
     pub text: SharedString,
     pub style: TerminalRunStyle,
-    pub cells: u16,
+    /// Grid columns the run covers, which is not its character count: a double-width glyph
+    /// covers two columns, and its continuation cell covers none of its own.
+    pub columns: u16,
+}
+
+/// Columns one cell occupies: `Narrow` 1, `Wide` 2, `Continuation` none.
+///
+/// The renderer multiplies columns by the cell width, so this is the only place the two have to
+/// agree with [`onyx_terminal::grid::CellWidth`].
+#[must_use]
+pub fn cell_columns(cell: &Cell) -> u16 {
+    match cell.width {
+        CellWidth::Narrow => 1,
+        CellWidth::Wide => 2,
+        CellWidth::Continuation => 0,
+    }
 }
 
 /// Groups one screen row into runs of identical style.
+///
+/// Runs count *columns*, not cells: the second column of a CJK or emoji glyph is a
+/// `Continuation` cell with no character of its own, so it contributes no text and one column
+/// that belongs to the wide glyph before it. A wide glyph therefore paints `2 * cell_w` and
+/// everything after it stays aligned with the grid, which is what keeps `ls` column-true in a
+/// folder of emoji file names.
 ///
 /// Trailing spaces with the default background are dropped: they paint nothing, and a
 /// full-width run of them would force a text element per row for no visible gain.
@@ -194,30 +282,37 @@ pub fn group_row_runs(cells: &[Cell]) -> Vec<TerminalRun> {
     let mut pending: Option<(TerminalRunStyle, String, u16)> = None;
 
     for cell in painted_cells(cells) {
+        if cell.is_continuation() {
+            // The right half of the glyph the previous cell started. The wide cell before it
+            // already counted both columns, so this one adds neither a column nor a character.
+            continue;
+        }
         let style = TerminalRunStyle::from_cell(cell);
+        let columns = cell_columns(cell).max(1);
         let extends = pending
             .as_ref()
             .is_some_and(|(pending_style, _, _)| *pending_style == style);
         if extends {
             if let Some((_, text, count)) = pending.as_mut() {
                 text.push(cell.ch);
-                *count = count.saturating_add(1);
+                *count = count.saturating_add(columns);
             }
             continue;
         }
-        if let Some((style, text, count)) = pending.replace((style, String::from(cell.ch), 1)) {
+        if let Some((style, text, count)) = pending.replace((style, String::from(cell.ch), columns))
+        {
             runs.push(TerminalRun {
                 text: text.into(),
                 style,
-                cells: count,
+                columns: count,
             });
         }
     }
-    if let Some((style, text, count)) = pending {
+    if let Some((style, text, columns)) = pending {
         runs.push(TerminalRun {
             text: text.into(),
             style,
-            cells: count,
+            columns,
         });
     }
     runs
@@ -236,18 +331,272 @@ fn painted_cells(cells: &[Cell]) -> &[Cell] {
     cells.get(..end).unwrap_or(&[])
 }
 
-/// Resolves a terminal colour against the panel's default foreground or background.
-#[must_use]
-pub fn resolve_color(color: Color, default: Hsla) -> Hsla {
-    match color {
-        Color::Default => default,
-        Color::Indexed(index) => rgb_from(palette_color(index)),
-        Color::Rgb(r, g, b) => rgb_from((r, g, b)),
+/// Number of ANSI colours derived from the Onyx theme. Indices `16..=255` keep the xterm cube
+/// from [`palette_color`], so 256-colour output looks the same in every theme.
+pub const TERMINAL_ANSI_BASE_LEN: usize = 16;
+/// How far the twelve colour slots lean from the conventional ANSI hue towards the theme's own
+/// semantic colour of that meaning: enough for the panel to look like Onyx, not enough to stop
+/// `ESC[34m` being blue.
+const TERMINAL_PALETTE_TINT: f32 = 0.35;
+/// Angle of the colour wheel, as a fraction of it, within which that lean applies at all.
+const TERMINAL_PALETTE_TINT_REACH: f32 = 0.25;
+
+/// Grid colours for one Onyx theme: the default foreground and background plus the 16 base
+/// ANSI entries.
+///
+/// The panel used to paint the fixed xterm table, which is wrong in two ways: `ESC[33m` came out
+/// as a bright yellow that is illegible on the light theme, and none of the sixteen had anything
+/// to do with the Onyx palette. [`TerminalPalette::for_theme`] derives them instead:
+///
+/// - Slots `0`, `7`, `8` and `15` are a grey ramp between the theme's background and its text
+///   colour, ordered black → bright black → white → bright white. On a light theme the same
+///   four steps come out as dark greys, because a near-white `white` on a pale surface is
+///   unreadable and the xterm table has no answer for it.
+/// - Slots `1..=6` and `9..=14` keep the conventional hue wheel (red, green, yellow, blue,
+///   magenta, cyan) and lean each hue towards the theme's semantic colour of the same meaning -
+///   `danger` for red and magenta, `success` for green, `warning` for yellow, the accent for
+///   blue and cyan. Each slot's *relative luminance* is then fixed per theme mode instead of
+///   its HSL lightness, because the hue wheel is not equally bright: a green at 40% lightness is
+///   twice as luminous as a blue at 40%. That is what makes all twelve equally readable, and
+///   what `bold` moves to the bright half of.
+/// - The default foreground and background are the theme's text and code colours, so unstyled
+///   output matches the rest of the panel in every palette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalPalette {
+    /// Default foreground, painted for [`Color::Default`] in a cell.
+    pub default_fg: Hsla,
+    /// Default background, the colour of the grid cell itself.
+    pub default_bg: Hsla,
+    /// The 16 base ANSI entries as RGB.
+    base: [(u8, u8, u8); TERMINAL_ANSI_BASE_LEN],
+}
+
+impl TerminalPalette {
+    /// Derives the palette from `theme`; see the type documentation for the rules.
+    #[must_use]
+    pub fn for_theme(theme: OnyxTheme) -> Self {
+        let default_fg = theme.text_primary();
+        let default_bg = theme.bg_code();
+        let bg = rgb8_of(default_bg);
+        let fg = rgb8_of(default_fg);
+        // A grey `t` of the way from the background towards the text colour.
+        let grey = |t: f32| mix_rgb(bg, fg, t);
+        // Distance from the background towards the text colour, black first and bright white
+        // last. On a pale theme the same four steps come out as dark greys, which is what keeps
+        // `black` and `white` readable instead of painting near-white on near-white.
+        let (black, bright_black, white, bright_white) = if theme.dark_mode {
+            (0.36, 0.52, 0.78, 1.0)
+        } else {
+            (1.0, 0.70, 0.60, 0.52)
+        };
+        // The conventional hue wheel (red, green, yellow, blue, magenta, cyan), each leaned
+        // towards the theme's own semantic colour of that meaning. The lean is a blend rather
+        // than a copy: a user with a red accent must still get a blue `ESC[34m`, or half the
+        // coloured output in a shell would come out the same colour.
+        let accent = rgb_hue(rgb8_of(theme.accent_color()));
+        let danger = rgb_hue(rgb8_of(theme.danger()));
+        let hues = [
+            tint_hue(0.00, danger),
+            tint_hue(0.33, rgb_hue(rgb8_of(theme.success()))),
+            tint_hue(0.16, rgb_hue(rgb8_of(theme.warning()))),
+            tint_hue(0.64, accent),
+            tint_hue(0.85, danger),
+            tint_hue(0.50, accent),
+        ];
+        // Saturation and *relative luminance* per half, not HSL lightness: the hue wheel is not
+        // equally bright - a green at 40% lightness is twice as luminous as a blue at 40% - and
+        // only a luminance target keeps all twelve colour slots equally readable.
+        let (normal, bright) = if theme.dark_mode {
+            ((0.62, 0.30), (0.80, 0.50))
+        } else {
+            ((0.64, 0.21), (0.80, 0.10))
+        };
+        let mut base = [(0u8, 0u8, 0u8); TERMINAL_ANSI_BASE_LEN];
+        base[0] = grey(black);
+        base[7] = grey(white);
+        base[8] = grey(bright_black);
+        base[15] = grey(bright_white);
+        for (slot, hue) in hues.iter().enumerate() {
+            // Slots 1-6 are the normal half, 9-14 the bright half of the same hue wheel.
+            if let Some(index) = slot.checked_add(1) {
+                base[index] = hue_at_luminance(*hue, normal.0, normal.1);
+            }
+            if let Some(index) = slot.checked_add(9) {
+                base[index] = hue_at_luminance(*hue, bright.0, bright.1);
+            }
+        }
+        separate_collisions(&mut base);
+        Self {
+            default_fg,
+            default_bg,
+            base,
+        }
+    }
+
+    /// Any of the 256 ANSI indices: `0..=15` from the theme, the rest from the xterm cube.
+    #[must_use]
+    pub fn color(&self, index: u8) -> (u8, u8, u8) {
+        match self.base.get(usize::from(index)) {
+            Some(color) => *color,
+            None => palette_color(index),
+        }
+    }
+
+    /// Resolves a cell colour, falling back to `default` for [`Color::Default`].
+    #[must_use]
+    pub fn resolve(&self, color: Color, default: Hsla) -> Hsla {
+        match color {
+            Color::Default => default,
+            Color::Indexed(index) => rgb_from(self.color(index)),
+            Color::Rgb(r, g, b) => rgb_from((r, g, b)),
+        }
     }
 }
 
 fn rgb_from((r, g, b): (u8, u8, u8)) -> Hsla {
     rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into()
+}
+
+/// One of the theme's colours as 8-bit RGB, which is the space the palette maths works in.
+fn rgb8_of(color: Hsla) -> (u8, u8, u8) {
+    let rgba = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (channel(rgba.r), channel(rgba.g), channel(rgba.b))
+}
+
+/// `from` blended `t` of the way towards `to`, per channel.
+fn mix_rgb(from: (u8, u8, u8), to: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |a: u8, b: u8| {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (
+        blend(from.0, to.0),
+        blend(from.1, to.1),
+        blend(from.2, to.2),
+    )
+}
+
+/// Relative luminance of an 8-bit RGB colour, on the WCAG scale where black is `0.0` and white
+/// is `1.0`.
+fn relative_luminance((r, g, b): (u8, u8, u8)) -> f32 {
+    let channel = |value: u8| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.039_28 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// A colour of `hue` and `saturation` at a target relative luminance.
+///
+/// The lightness that lands on the target is binary-searched: luminance rises monotonically
+/// with lightness, so eighteen halvings are exact to a fraction of a percent and the palette
+/// stays deterministic (no sampling, no randomness).
+fn hue_at_luminance(hue: f32, saturation: f32, target: f32) -> (u8, u8, u8) {
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..18 {
+        let mid = (low + high) / 2.0;
+        if relative_luminance(hsl_rgb(hue, saturation, mid)) < target {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    hsl_rgb(hue, saturation, (low + high) / 2.0)
+}
+
+/// Leans the conventional ANSI hue `conventional` towards `theme_hue`.
+///
+/// The lean fades out with the distance between the two: an accent that happens to sit where
+/// the slot already is (a cyan accent for `blue`) tints the palette recognisably, while an
+/// accent of a different colour altogether is ignored instead of repainting `blue` orange.
+fn tint_hue(conventional: f32, theme_hue: f32) -> f32 {
+    let mut delta = (theme_hue - conventional).rem_euclid(1.0);
+    if delta > 0.5 {
+        delta -= 1.0;
+    }
+    let closeness = 1.0 - (delta.abs() / TERMINAL_PALETTE_TINT_REACH).min(1.0);
+    (conventional + delta * TERMINAL_PALETTE_TINT * closeness).rem_euclid(1.0)
+}
+
+/// Hue of an RGB colour as a fraction of the colour wheel, `0.0..1.0`.
+fn rgb_hue((r, g, b): (u8, u8, u8)) -> f32 {
+    let (r, g, b) = (
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let chroma = max - min;
+    if chroma <= f32::EPSILON {
+        return 0.0;
+    }
+    let hue = if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    };
+    (hue / 6.0).rem_euclid(1.0)
+}
+
+/// HSL to RGB for the palette maths; `h` is a fraction of the wheel, `s` and `l` are `0..=1`.
+fn hsl_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(1.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let second = chroma * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+    let base = match (h * 6.0) as u32 {
+        0 => (chroma, second, 0.0),
+        1 => (second, chroma, 0.0),
+        2 => (0.0, chroma, second),
+        3 => (0.0, second, chroma),
+        4 => (second, 0.0, chroma),
+        _ => (chroma, 0.0, second),
+    };
+    let m = l - chroma / 2.0;
+    let channel = |value: f32| ((value + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    (channel(base.0), channel(base.1), channel(base.2))
+}
+
+/// Nudges base entries apart until all sixteen are distinct.
+///
+/// A theme whose accent, `success` and `warning` hues coincide (a monochrome custom theme, say)
+/// would otherwise collapse several slots onto one colour, and two `ls` file kinds would become
+/// indistinguishable. The nudge only moves lightness by a few percent, so the colour keeps its
+/// meaning.
+fn separate_collisions(base: &mut [(u8, u8, u8); TERMINAL_ANSI_BASE_LEN]) {
+    for index in 1..base.len() {
+        let mut attempt: u32 = 0;
+        while base[..index].contains(&base[index]) && attempt < 12 {
+            attempt += 1;
+            let step = u8::try_from(attempt).map_or(12, |value| value.saturating_mul(6));
+            let (r, g, b) = base[index];
+            // Away from mid grey, so the nudge makes the entry more readable, never flatter.
+            base[index] = if u16::from(r) + u16::from(g) + u16::from(b) > 3 * 128 {
+                (
+                    r.saturating_sub(step),
+                    g.saturating_sub(step),
+                    b.saturating_sub(step),
+                )
+            } else {
+                (
+                    r.saturating_add(step),
+                    g.saturating_add(step),
+                    b.saturating_add(step),
+                )
+            };
+        }
+    }
 }
 
 /// Bold brightens the eight base palette entries, the way a VT does.
@@ -261,14 +610,14 @@ fn brightened(color: Color) -> Color {
 /// Foreground and background a run paints with; `inverse` swaps them and `dim` fades the
 /// foreground.
 #[must_use]
-pub fn run_colors(style: TerminalRunStyle, default_fg: Hsla, default_bg: Hsla) -> (Hsla, Hsla) {
+pub fn run_colors(style: TerminalRunStyle, palette: TerminalPalette) -> (Hsla, Hsla) {
     let fg_color = if style.bold {
         brightened(style.fg)
     } else {
         style.fg
     };
-    let fg = resolve_color(fg_color, default_fg);
-    let bg = resolve_color(style.bg, default_bg);
+    let fg = palette.resolve(fg_color, palette.default_fg);
+    let bg = palette.resolve(style.bg, palette.default_bg);
     let (fg, bg) = if style.inverse { (bg, fg) } else { (fg, bg) };
     let fg = if style.dim { fg.opacity(0.65) } else { fg };
     (fg, bg)
@@ -432,25 +781,109 @@ fn is_word_char(ch: char) -> bool {
 }
 
 /// The character painted in `col` of `cells`, treating columns past the row as blanks.
+///
+/// A continuation column reports the blank it stores, so callers that read text walk glyphs with
+/// [`glyph_start_col`] instead.
 fn char_in_row(cells: &[Cell], col: u16) -> char {
     cells.get(usize::from(col)).map_or(' ', |cell| cell.ch)
+}
+
+/// First column of the glyph covering `col`.
+///
+/// A wide glyph is stored as two cells, and its second one carries no character, so a position
+/// inside it has to be pulled back to the column the glyph starts at before anything reads the
+/// character, the style, or the selection text. A narrow column is its own start.
+#[must_use]
+pub fn glyph_start_col(cells: &[Cell], col: u16) -> u16 {
+    let mut col = col;
+    while col > 0
+        && cells
+            .get(usize::from(col))
+            .is_some_and(Cell::is_continuation)
+    {
+        col -= 1;
+    }
+    col
+}
+
+/// Last column of the glyph covering `col`; the second column of a wide glyph, or `col` itself.
+#[must_use]
+pub fn glyph_end_col(cells: &[Cell], col: u16) -> u16 {
+    cells.get(usize::from(col)).map_or(col, |cell| {
+        col.saturating_add(cell_columns(cell).saturating_sub(1))
+    })
+}
+
+/// `end`, an exclusive column bound, pushed past any continuation columns it stops on.
+///
+/// Selection spans and copy ranges are column ranges, and a wide glyph's second column is not a
+/// glyph of its own: half of it would highlight without copying, or copy without highlighting.
+fn glyph_span_end(cells: &[Cell], end: u16, cols: u16) -> u16 {
+    let mut end = end;
+    while end < cols
+        && cells
+            .get(usize::from(end))
+            .is_some_and(Cell::is_continuation)
+    {
+        end += 1;
+    }
+    end
+}
+
+/// The columns a selection paints in `row`, widened so a wide glyph is never half selected.
+///
+/// `first` is pulled back to the first column of the glyph it lands in and `last` (exclusive)
+/// is pushed past that glyph's continuation column, so the highlighted rectangle covers exactly
+/// the characters [`terminal_selection_text`] copies.
+#[must_use]
+pub fn terminal_painted_span(
+    cells: &[Cell],
+    selection: TerminalSelection,
+    row: u16,
+    cols: u16,
+) -> Option<(u16, u16)> {
+    let (first, last) = selection.span_in_row(row, cols)?;
+    let first = glyph_start_col(cells, first);
+    Some((first, glyph_span_end(cells, last, cols)))
+}
+
+/// `pos` pulled back onto the first column of the glyph it landed on.
+///
+/// Hit-testing maps a pointer position to a column, and a click on the right half of a CJK
+/// glyph or an emoji lands on its continuation column. Selections, word lookups and the copy
+/// path all start on the glyph's own column, so clicking either half behaves the same.
+#[must_use]
+pub fn terminal_snap_to_glyph(cells: &[Cell], pos: TerminalCellPos) -> TerminalCellPos {
+    TerminalCellPos::new(pos.row, glyph_start_col(cells, pos.col))
+}
+
+/// The glyph covering `col` is a word character; a continuation column asks about its own glyph.
+fn is_word_col(cells: &[Cell], col: u16) -> bool {
+    is_word_char(char_in_row(cells, glyph_start_col(cells, col)))
 }
 
 /// The word under `pos`, or the blank run when the cell is empty.
 ///
 /// A "word" is a maximal run of non-blank characters, so paths and URLs come out whole; the
-/// run is clamped to the row, never wrapping into the next line.
+/// run is clamped to the row, never wrapping into the next line. Both ends land on glyph
+/// boundaries, so double-clicking either half of a CJK character or an emoji selects the whole
+/// glyph rather than half of it.
 #[must_use]
 pub fn terminal_word_at(cells: &[Cell], pos: TerminalCellPos) -> TerminalSelection {
-    let word = is_word_char(char_in_row(cells, pos.col));
-    let mut first = pos.col;
-    while first > 0 && is_word_char(char_in_row(cells, first - 1)) == word {
-        first -= 1;
+    let start = glyph_start_col(cells, pos.col);
+    let word = is_word_col(cells, start);
+    let mut first = start;
+    while first > 0 {
+        let previous = glyph_start_col(cells, first - 1);
+        if is_word_col(cells, previous) != word {
+            break;
+        }
+        first = previous;
     }
-    let mut last = pos.col;
+    let mut last = glyph_end_col(cells, start);
     let end = u16::try_from(cells.len()).unwrap_or(u16::MAX);
-    while last + 1 < end && is_word_char(char_in_row(cells, last + 1)) == word {
-        last += 1;
+    while last + 1 < end && is_word_col(cells, last + 1) == word {
+        last = glyph_end_col(cells, last + 1);
     }
     TerminalSelection::new(
         TerminalCellPos::new(pos.row, first),
@@ -492,6 +925,9 @@ impl TerminalRowSource for Vec<Vec<Cell>> {
 /// pasting it into an editor or a command line never runs anything by itself. Trailing rows
 /// that turned out blank are dropped, which is what makes a drag past the prompt copy the
 /// command output only. An empty string means "nothing to copy".
+///
+/// A continuation column contributes no character: it is the second half of the wide glyph to
+/// its left, which the clipboard receives once, with nothing inserted after it.
 #[must_use]
 pub fn terminal_selection_text(
     source: &impl TerminalRowSource,
@@ -510,9 +946,17 @@ pub fn terminal_selection_text(
             continue;
         };
         let cells = source.row_cells(row);
-        let mut line = String::with_capacity(usize::from(last - first));
+        // A range that starts or ends inside a wide glyph copies the whole glyph: half of one
+        // is not text anyone meant to select.
+        let first = glyph_start_col(cells, first);
+        let last = glyph_span_end(cells, last, cols);
+        let mut line = String::with_capacity(usize::from(last.saturating_sub(first)));
         for col in first..last {
-            line.push(char_in_row(cells, col));
+            match cells.get(usize::from(col)) {
+                Some(cell) if cell.is_continuation() => {}
+                Some(cell) => line.push(cell.ch),
+                None => line.push(' '),
+            }
         }
         while line.ends_with(' ') {
             line.pop();
@@ -547,6 +991,12 @@ pub enum TerminalKeyAction {
     SelectAll,
     /// Drop the selection before anything else happens (`Escape`).
     ClearSelection,
+    /// One zoom step up (`Ctrl+=`, `Ctrl++`, `Ctrl+plus`).
+    ZoomIn,
+    /// One zoom step down (`Ctrl+-`, `Ctrl+minus`).
+    ZoomOut,
+    /// Back to the default font size (`Ctrl+0`).
+    ZoomReset,
     /// Everything else: the keystroke belongs to the shell, including `Ctrl+C` (SIGINT).
     SendToShell,
 }
@@ -581,6 +1031,11 @@ pub fn classify_terminal_key(
         "v" if ctrl => TerminalKeyAction::Paste,
         "insert" if shift && !ctrl => TerminalKeyAction::Paste,
         "a" if ctrl && !shift => TerminalKeyAction::SelectAll,
+        // Zoom, the way Windows Terminal spells it: the plus may arrive as the shifted equals
+        // key, as a `+` character, or as the numeric keypad's own `add` key.
+        "=" | "+" | "plus" | "add" if ctrl => TerminalKeyAction::ZoomIn,
+        "-" | "minus" | "subtract" if ctrl => TerminalKeyAction::ZoomOut,
+        "0" if ctrl && !shift => TerminalKeyAction::ZoomReset,
         _ => TerminalKeyAction::SendToShell,
     }
 }
@@ -723,11 +1178,21 @@ impl TerminalMenuState {
     }
 }
 
-pub(crate) fn terminal_font() -> Font {
+/// The grid's font at the configured family.
+///
+/// The other face is always the fallback, so a machine without Cascadia Mono (or without
+/// Consolas) still gets a monospace grid instead of a proportional one. Programming ligatures
+/// are switched off on purpose: a terminal must paint exactly the characters the shell wrote, and
+/// `->` turning into an arrow glyph breaks column alignment in a grid measured per character.
+pub(crate) fn terminal_font(family: TerminalFontFamily) -> Font {
     Font {
-        family: SharedString::from(TERMINAL_FONT_FAMILY),
+        family: SharedString::from(family.family()),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
-            TERMINAL_FALLBACK_FONT_FAMILY.to_string(),
+            family.fallback().to_string(),
+        ])),
+        features: FontFeatures(Arc::new(vec![
+            (String::from("calt"), 0),
+            (String::from("liga"), 0),
         ])),
         ..Font::default()
     }
@@ -1047,7 +1512,12 @@ fn render_terminal_grid(
     let cols = cache.cols;
     // Built once per frame: a run only clones the (Arc-backed) font, it never rebuilds the
     // fallback list.
-    let font = terminal_font();
+    let font = terminal_font(explorer.config.terminal_font_family);
+    // One palette per frame, derived from the theme the panel paints with.
+    let palette = TerminalPalette::for_theme(theme);
+    // The painted selection is glyph-aligned, which needs the row's cells; one screen read per
+    // frame while something is selected, instead of one per row.
+    let selection_spans = terminal_selection_spans(explorer, cols);
 
     // The painted rows are the only exact source for where cell (0, 0) is on screen; the
     // pointer handlers need it to turn a window position into a cell.
@@ -1140,31 +1610,56 @@ fn render_terminal_grid(
             .h(px(metrics.cell_h));
         // The row's slice of the selection is the row's first child, so the text runs paint on
         // top of it and stay fully opaque. One rect per selected row, never one per cell.
-        if let Some(selection) = explorer.terminal_selection
-            && let Ok(row_index) = u16::try_from(index)
-            && let Some((first, last)) = selection.span_in_row(row_index, cols)
-        {
-            row = row.child(render_terminal_selection_span(first, last, metrics, theme));
+        if let Some(Some((first, last))) = selection_spans.get(index) {
+            row = row.child(render_terminal_selection_span(
+                *first, *last, metrics, theme,
+            ));
         }
         for run in runs {
-            row = row.child(render_terminal_run(run, metrics, theme, &font));
+            row = row.child(render_terminal_run(run, metrics, &font, palette));
         }
         grid = grid.child(row);
     }
 
     // The cursor block only means something while typing into the panel, and only when the
-    // viewport shows the line the shell is writing to.
-    if focused && cache.cursor.visible && cache.scroll_offset == 0 && !cache.exited {
+    // viewport shows the line the shell is writing to. Its blink phase is owned by the wake
+    // loop, so a frame never has to read the clock here.
+    if focused
+        && cache.cursor.visible
+        && cache.scroll_offset == 0
+        && !cache.exited
+        && explorer.terminal_cursor_on
+    {
         grid = grid.child(render_terminal_cursor(&cache.cursor, metrics, theme));
     }
 
     grid.into_any_element()
 }
 
+/// The selection's painted spans, one entry per visible row, glyph-aligned.
+///
+/// Reads the screen once for the whole frame and only while something is selected; without a
+/// selection the loop over the rows has nothing to draw and no lock is taken at all.
+fn terminal_selection_spans(explorer: &OnyxExplorer, cols: u16) -> Vec<Option<(u16, u16)>> {
+    let Some(selection) = explorer.terminal_selection else {
+        return Vec::new();
+    };
+    let rows = explorer.terminal_rows_cache.rows;
+    let Some(session) = explorer.terminal.as_ref() else {
+        return Vec::new();
+    };
+    session.with_screen(|screen| {
+        (0..rows)
+            .map(|row| terminal_painted_span(screen.row(row), selection, row, cols))
+            .collect()
+    })
+}
+
 /// One row's slice of the selection, painted behind that row's text.
 ///
 /// `first` is inclusive and `last` exclusive, both in columns, and both already clamped to the
-/// row, so the rect needs no padding maths of its own: it is laid out inside the row.
+/// row and widened to whole glyphs, so the rect needs no padding maths of its own: it is laid
+/// out inside the row.
 fn render_terminal_selection_span(
     first: u16,
     last: u16,
@@ -1183,24 +1678,30 @@ fn render_terminal_selection_span(
         .into_any_element()
 }
 
+/// One run of same-styled cells.
+///
+/// The box is `columns * cell_w` wide, not `chars * cell_w`: a wide glyph covers two columns
+/// with one character, so a CJK or emoji line keeps every following column where the grid says
+/// it is. The font size comes from the same metrics the cell width was measured at, so a zoom
+/// level paints glyphs and boxes from one source.
 fn render_terminal_run(
     run: &TerminalRun,
     metrics: TerminalCellMetrics,
-    theme: OnyxTheme,
     font: &Font,
+    palette: TerminalPalette,
 ) -> AnyElement {
-    let (fg, bg) = run_colors(run.style, theme.text_primary(), theme.bg_code());
+    let (fg, bg) = run_colors(run.style, palette);
     let mut cell = div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .h(px(metrics.cell_h))
-        .w(px(f32::from(run.cells) * metrics.cell_w))
+        .w(px(f32::from(run.columns) * metrics.cell_w))
         .overflow_hidden()
         .whitespace_nowrap()
         .font(font.clone())
-        .text_size(px(TERMINAL_FONT_SIZE))
-        .line_height(px(TERMINAL_LINE_HEIGHT))
+        .text_size(px(metrics.font_size))
+        .line_height(px(metrics.cell_h))
         .text_color(fg);
     if run_paints_background(run.style) {
         cell = cell.bg(bg);
@@ -1220,6 +1721,12 @@ fn render_terminal_run(
     cell.child(run.text.clone()).into_any_element()
 }
 
+/// The cursor, in the shape the shell asked for with `DECSCUSR`.
+///
+/// `Block` fills the cell, `Bar` is a [`TERMINAL_CURSOR_THICKNESS`] wide bar on the cell's left
+/// edge (where the next character will land) and `Underline` the same thickness along its
+/// bottom. All three sit in the cell box the grid already laid out, so they follow a zoom level
+/// and the dock side without any arithmetic of their own.
 fn render_terminal_cursor(
     cursor: &Cursor,
     metrics: TerminalCellMetrics,
@@ -1228,20 +1735,27 @@ fn render_terminal_cursor(
     let left = TERMINAL_GRID_PAD_X + f32::from(cursor.col) * metrics.cell_w;
     let top = TERMINAL_GRID_PAD_Y + f32::from(cursor.row) * metrics.cell_h;
     let color = theme.accent_effective();
-    let block = div()
-        .absolute()
-        .left(px(left))
-        .top(px(top))
-        .rounded(px(1.0));
+    let thickness = TERMINAL_CURSOR_THICKNESS;
+    let block = div().absolute().left(px(left)).top(px(top));
     let block = match cursor.shape {
-        CursorShape::Bar => block.left(px(left - 1.0)).w(px(2.0)).h(px(metrics.cell_h)),
+        CursorShape::Bar => block
+            .w(px(thickness))
+            .h(px(metrics.cell_h))
+            // A bar is drawn as a full block of its own colour, not a faded one: at 2 px the
+            // translucency of the block shape would read as a grey smear.
+            .bg(color.opacity(0.9)),
         CursorShape::Underline => block
-            .top(px(top + metrics.cell_h - 2.0))
+            .top(px(top + metrics.cell_h - thickness))
             .w(px(metrics.cell_w))
-            .h(px(2.0)),
-        CursorShape::Block => block.w(px(metrics.cell_w)).h(px(metrics.cell_h)),
+            .h(px(thickness))
+            .bg(color.opacity(0.9)),
+        CursorShape::Block => block
+            .rounded(px(1.0))
+            .w(px(metrics.cell_w))
+            .h(px(metrics.cell_h))
+            .bg(color.opacity(0.55)),
     };
-    block.bg(color.opacity(0.55)).into_any_element()
+    block.into_any_element()
 }
 
 fn render_terminal_error(message: &str, theme: OnyxTheme) -> AnyElement {
@@ -1473,6 +1987,7 @@ fn render_terminal_menu_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemePalette;
 
     fn cell(ch: char, fg: Color, bg: Color) -> Cell {
         Cell {
@@ -1493,7 +2008,7 @@ mod tests {
         let runs = group_row_runs(&cells);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text.as_ref(), "hello");
-        assert_eq!(runs[0].cells, 5);
+        assert_eq!(runs[0].columns, 5);
         assert_eq!(runs[0].style, TerminalRunStyle::default());
     }
 
@@ -1507,9 +2022,9 @@ mod tests {
         assert_eq!(runs.len(), 3);
         assert_eq!(runs[0].text.as_ref(), "a");
         assert_eq!(runs[1].text.as_ref(), "bc");
-        assert_eq!(runs[1].cells, 2);
+        assert_eq!(runs[1].columns, 2);
         assert!(runs[2].style.underline);
-        assert_eq!(runs.iter().map(|run| run.cells).sum::<u16>(), 4);
+        assert_eq!(runs.iter().map(|run| run.columns).sum::<u16>(), 4);
     }
 
     #[test]
@@ -1518,16 +2033,34 @@ mod tests {
         let runs = group_row_runs(&cells);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text.as_ref(), "ls");
-        assert_eq!(runs[0].cells, 2);
+        assert_eq!(runs[0].columns, 2);
 
         // A coloured background keeps its trailing spaces, they paint.
         let mut coloured = row("x  ");
         coloured[2].bg = Color::Indexed(4);
         let runs = group_row_runs(&coloured);
-        assert_eq!(runs.iter().map(|run| run.cells).sum::<u16>(), 3);
+        assert_eq!(runs.iter().map(|run| run.columns).sum::<u16>(), 3);
 
         assert!(group_row_runs(&row("     ")).is_empty());
         assert!(group_row_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_grid_font_pairs_the_chosen_face_and_switches_ligatures_off() {
+        for family in TerminalFontFamily::ALL {
+            let font = terminal_font(family);
+            assert_eq!(font.family.as_ref(), family.family());
+            let fallbacks = font
+                .fallbacks
+                .as_ref()
+                .map(FontFallbacks::fallback_list)
+                .unwrap_or_default();
+            assert_eq!(fallbacks, [family.fallback().to_string()]);
+            // Ligatures stay off: `->` must render as two cells, not one arrow.
+            let features = font.features.tag_value_list();
+            assert!(features.contains(&(String::from("liga"), 0)));
+            assert!(features.contains(&(String::from("calt"), 0)));
+        }
     }
 
     #[test]
@@ -1547,26 +2080,70 @@ mod tests {
         let wide = terminal_size_for_panel(
             1200.0,
             240.0,
-            TerminalCellMetrics::with_measured_advance(15.0),
+            TerminalCellMetrics::with_measured_advance(15.0, TERMINAL_FONT_SIZE),
         );
         assert!(wide.cols < size.cols);
     }
 
     #[test]
-    fn measured_advance_rejects_junk_and_keeps_the_fixed_line_box() {
-        assert!((TerminalCellMetrics::with_measured_advance(8.4).cell_w - 8.4).abs() < 1e-4);
+    fn measured_advance_rejects_junk_and_keeps_the_line_box_on_the_font_size() {
+        let measured = TerminalCellMetrics::with_measured_advance(8.4, TERMINAL_FONT_SIZE);
+        assert!((measured.cell_w - 8.4).abs() < 1e-4);
         assert_eq!(
-            TerminalCellMetrics::with_measured_advance(f32::NAN).cell_w,
+            TerminalCellMetrics::with_measured_advance(f32::NAN, TERMINAL_FONT_SIZE).cell_w,
             TERMINAL_CELL_WIDTH_ESTIMATE
         );
         assert_eq!(
-            TerminalCellMetrics::with_measured_advance(0.0).cell_w,
+            TerminalCellMetrics::with_measured_advance(0.0, TERMINAL_FONT_SIZE).cell_w,
             TERMINAL_CELL_WIDTH_ESTIMATE
         );
         assert!(
-            (TerminalCellMetrics::with_measured_advance(9.0).cell_h - TERMINAL_LINE_HEIGHT).abs()
+            (TerminalCellMetrics::with_measured_advance(9.0, TERMINAL_FONT_SIZE).cell_h
+                - TERMINAL_LINE_HEIGHT)
+                .abs()
                 < 1e-4
         );
+    }
+
+    #[test]
+    fn a_zoom_level_scales_the_cell_box_with_the_font() {
+        // The default zoom reproduces the fixed metrics the panel always had.
+        let base = TerminalCellMetrics::for_font_size(TERMINAL_FONT_SIZE);
+        assert_eq!(base, TerminalCellMetrics::default());
+        assert!((base.cell_h - TERMINAL_LINE_HEIGHT).abs() < 1e-4);
+        assert!((base.cell_w - TERMINAL_CELL_WIDTH_ESTIMATE).abs() < 1e-4);
+        assert!((base.font_size - 12.5).abs() < 1e-4);
+
+        // Twice the font size is twice the row box and twice the unmeasured advance.
+        let doubled = TerminalCellMetrics::for_font_size(TERMINAL_FONT_SIZE * 2.0);
+        assert!((doubled.cell_h - TERMINAL_LINE_HEIGHT * 2.0).abs() < 1e-4);
+        assert!((doubled.cell_w - TERMINAL_CELL_WIDTH_ESTIMATE * 2.0).abs() < 1e-4);
+        assert!((doubled.font_size - 25.0).abs() < 1e-4);
+
+        // The row box stays on whole pixels, and junk falls back to the default zoom.
+        assert!((terminal_line_height(8.0) - 10.0).abs() < 1e-4);
+        assert!((terminal_line_height(28.0) - 36.0).abs() < 1e-4);
+        assert!((terminal_line_height(13.0) - 17.0).abs() < 1e-4);
+        assert!((terminal_line_height(f32::NAN) - TERMINAL_LINE_HEIGHT).abs() < 1e-4);
+        assert!(
+            (TerminalCellMetrics::for_font_size(0.0).font_size - TERMINAL_FONT_SIZE).abs() < 1e-4
+        );
+    }
+
+    #[test]
+    fn a_bigger_font_fits_fewer_columns_and_rows_in_the_same_panel() {
+        let small = terminal_size_for_panel(
+            1_200.0,
+            240.0,
+            TerminalCellMetrics::with_measured_advance(7.5, TERMINAL_FONT_SIZE),
+        );
+        let large = terminal_size_for_panel(
+            1_200.0,
+            240.0,
+            TerminalCellMetrics::with_measured_advance(15.0, 25.0),
+        );
+        assert!(large.cols < small.cols);
+        assert!(large.rows < small.rows);
     }
 
     #[test]
@@ -1586,62 +2163,66 @@ mod tests {
 
     #[test]
     fn inverse_swaps_foreground_and_background() {
-        let theme_fg: Hsla = rgb(0x00ff00).into();
-        let theme_bg: Hsla = rgb(0x000000).into();
+        let palette = TerminalPalette::for_theme(OnyxTheme::new(true));
         let plain = TerminalRunStyle::default();
-        let (fg, bg) = run_colors(plain, theme_fg, theme_bg);
-        assert_eq!(fg, theme_fg);
-        assert_eq!(bg, theme_bg);
+        let (fg, bg) = run_colors(plain, palette);
+        assert_eq!(fg, palette.default_fg);
+        assert_eq!(bg, palette.default_bg);
 
         let inverse = TerminalRunStyle {
             inverse: true,
             ..plain
         };
-        let (fg, bg) = run_colors(inverse, theme_fg, theme_bg);
-        assert_eq!(fg, theme_bg);
-        assert_eq!(bg, theme_fg);
+        let (fg, bg) = run_colors(inverse, palette);
+        assert_eq!(fg, palette.default_bg);
+        assert_eq!(bg, palette.default_fg);
         assert!(run_paints_background(inverse));
         assert!(!run_paints_background(plain));
     }
 
     #[test]
     fn bold_brightens_only_base_palette_entries() {
+        let palette = TerminalPalette::for_theme(OnyxTheme::new(true));
         let style = TerminalRunStyle {
             fg: Color::Indexed(1),
             bold: true,
             ..TerminalRunStyle::default()
         };
-        let (fg, _) = run_colors(style, rgb(0xffffff).into(), rgb(0x000000).into());
-        assert_eq!(fg, resolve_color(Color::Indexed(9), rgb(0xffffff).into()));
+        let (fg, _) = run_colors(style, palette);
+        assert_eq!(fg, palette.resolve(Color::Indexed(9), palette.default_fg));
 
         let truecolor = TerminalRunStyle {
             fg: Color::Rgb(10, 20, 30),
             bold: true,
             ..TerminalRunStyle::default()
         };
-        let (fg, _) = run_colors(truecolor, rgb(0xffffff).into(), rgb(0x000000).into());
+        let (fg, _) = run_colors(truecolor, palette);
         assert_eq!(
             fg,
-            resolve_color(Color::Rgb(10, 20, 30), rgb(0xffffff).into())
+            palette.resolve(Color::Rgb(10, 20, 30), palette.default_fg)
         );
 
         let dimmed = TerminalRunStyle {
             dim: true,
             ..TerminalRunStyle::default()
         };
-        let (fg, _) = run_colors(dimmed, rgb(0xffffff).into(), rgb(0x000000).into());
+        let (fg, _) = run_colors(dimmed, palette);
         assert!(fg.a < 1.0);
     }
 
     #[test]
     fn palette_colors_resolve_to_rgb() {
+        let palette = TerminalPalette::for_theme(OnyxTheme::new(true));
         let default: Hsla = rgb(0x123456).into();
-        assert_eq!(resolve_color(Color::Default, default), default);
-        let (r, g, b) = palette_color(9);
-        let expected: Hsla = rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into();
-        assert_eq!(resolve_color(Color::Indexed(9), default), expected);
+        assert_eq!(palette.resolve(Color::Default, default), default);
+        // Indices above the theme-derived base keep the xterm cube untouched.
+        for index in [16u8, 88, 196, 232, 255] {
+            let (r, g, b) = palette_color(index);
+            let cube: Hsla = rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into();
+            assert_eq!(palette.resolve(Color::Indexed(index), default), cube);
+        }
         let truecolor: Hsla = rgb(0x0a141e).into();
-        assert_eq!(resolve_color(Color::Rgb(10, 20, 30), default), truecolor);
+        assert_eq!(palette.resolve(Color::Rgb(10, 20, 30), default), truecolor);
     }
 
     #[test]
@@ -1717,6 +2298,7 @@ mod tests {
         let broken = TerminalCellMetrics {
             cell_w: 0.0,
             cell_h: f32::NAN,
+            font_size: TERMINAL_FONT_SIZE,
         };
         assert_eq!(
             terminal_cell_at((120.0, 60.0), origin, broken, 0, 0),
@@ -1827,7 +2409,9 @@ mod tests {
 
     #[test]
     fn key_classification_keeps_ctrl_c_as_sigint_and_altgr_as_text() {
-        use TerminalKeyAction::{ClearSelection, Copy, Paste, SelectAll, SendToShell};
+        use TerminalKeyAction::{
+            ClearSelection, Copy, Paste, SelectAll, SendToShell, ZoomIn, ZoomOut, ZoomReset,
+        };
         // The panel's own chords.
         assert_eq!(classify_terminal_key("c", true, false, true, false), Copy);
         assert_eq!(classify_terminal_key("v", true, false, false, false), Paste);
@@ -1877,6 +2461,45 @@ mod tests {
         );
         assert_eq!(
             classify_terminal_key("c", true, true, true, false),
+            SendToShell
+        );
+
+        // Zoom: every spelling a Windows keyboard reports for the plus and minus keys.
+        for plus in ["=", "+", "plus", "add"] {
+            assert_eq!(
+                classify_terminal_key(plus, true, false, true, false),
+                ZoomIn
+            );
+            assert_eq!(
+                classify_terminal_key(plus, true, false, false, false),
+                ZoomIn
+            );
+        }
+        for minus in ["-", "minus", "subtract"] {
+            assert_eq!(
+                classify_terminal_key(minus, true, false, false, false),
+                ZoomOut
+            );
+        }
+        assert_eq!(
+            classify_terminal_key("0", true, false, false, false),
+            ZoomReset
+        );
+        // Without Ctrl they are just characters for the shell, and AltGr still types text.
+        for key in ["=", "+", "-", "0"] {
+            assert_eq!(
+                classify_terminal_key(key, false, false, false, false),
+                SendToShell
+            );
+            assert_eq!(
+                classify_terminal_key(key, true, true, false, true),
+                SendToShell
+            );
+        }
+        // A shell `Ctrl+-` (used by some editors to undo) stays the shell's while it is typed
+        // without Ctrl; the panel only claims the chord with Ctrl held.
+        assert_eq!(
+            classify_terminal_key("-", false, false, true, false),
             SendToShell
         );
     }
@@ -1965,5 +2588,247 @@ mod tests {
         full.move_focus(1, &all);
         assert_eq!(full.focused, Some(0));
         assert_eq!(full.focused_action(&all), Some(TerminalMenuAction::Copy));
+    }
+
+    // ---- Theme-derived palette ---------------------------------------------------
+
+    /// WCAG contrast ratio between two colours, `1.0` for a colour against itself.
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+        let (first, second) = (relative_luminance(a), relative_luminance(b));
+        let (high, low) = if first > second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    #[test]
+    fn the_base_palette_comes_from_the_theme_and_stays_readable() {
+        for theme in [
+            OnyxTheme::new(true),
+            OnyxTheme::new(false),
+            OnyxTheme::oled(),
+            OnyxTheme::from_palette(ThemePalette::Umbra),
+        ] {
+            let palette = TerminalPalette::for_theme(theme);
+            // Unstyled output paints with the theme's own text and code colours.
+            assert_eq!(palette.default_fg, theme.text_primary());
+            assert_eq!(palette.default_bg, theme.bg_code());
+
+            // The sixteen base entries are distinct, so `ls` never paints two file kinds the
+            // same colour.
+            let base = palette.base;
+            for first in 0..base.len() {
+                for second in (first + 1)..base.len() {
+                    assert_ne!(
+                        base[first], base[second],
+                        "entries {first} and {second} collide in {:?}",
+                        theme
+                    );
+                }
+            }
+
+            // The colour slots read against the theme's own background, in dark and light.
+            let background = rgb8_of(palette.default_bg);
+            for index in [1u8, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
+                let color = palette.color(index);
+                assert!(
+                    contrast(color, background) >= 3.0,
+                    "entry {index} ({color:?}) is too close to {background:?} in {theme:?}"
+                );
+            }
+
+            // The four grey slots are ordered black -> bright black -> white -> bright white
+            // in luminance, in both themes, so a script that dims or brightens text keeps the
+            // same relative order whichever theme is active.
+            let ramp = [base[0], base[8], base[7], base[15]];
+            let ordered = ramp
+                .windows(2)
+                .all(|pair| match (pair.first(), pair.get(1)) {
+                    (Some(first), Some(second)) => {
+                        relative_luminance(*first) < relative_luminance(*second)
+                    }
+                    _ => false,
+                });
+            assert!(ordered, "grey ramp out of order in {theme:?}: {ramp:?}");
+
+            // Every index stays resolvable, and the xterm cube is untouched.
+            for index in 0..=255u8 {
+                let expected = if index < 16 {
+                    base[usize::from(index)]
+                } else {
+                    palette_color(index)
+                };
+                assert_eq!(palette.color(index), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn the_colour_slots_keep_their_meaning_for_any_accent() {
+        // Whatever colour the user picked as an accent, `red` stays red and `blue` stays blue.
+        let near = |actual: f32, expected: f32| {
+            let delta = (actual - expected).rem_euclid(1.0);
+            delta.min(1.0 - delta) < 0.10
+        };
+        for accent in [0x0060_cdff, 0xff3b30, 0x4ade80, 0xb48eff, 0x808080] {
+            let mut theme = OnyxTheme::new(true);
+            theme.accent_rgb = accent;
+            let palette = TerminalPalette::for_theme(theme);
+            for (slot, expected) in [
+                (1u8, 0.0f32),
+                (2, 0.33),
+                (3, 0.16),
+                (4, 0.64),
+                (5, 0.85),
+                (6, 0.50),
+            ] {
+                let hue = rgb_hue(palette.color(slot));
+                assert!(
+                    near(hue, expected),
+                    "accent {accent:#08x}: slot {slot} has hue {hue}, expected {expected}"
+                );
+                // The bright half repeats the hue at a higher luminance.
+                let bright = slot.saturating_add(8);
+                assert!(near(rgb_hue(palette.color(bright)), expected));
+                assert!(
+                    relative_luminance(palette.color(bright))
+                        > relative_luminance(palette.color(slot))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_monochrome_theme_still_gets_sixteen_distinct_entries() {
+        // The accent, `success` and `warning` hues all collapse onto one grey here; the palette
+        // has to separate them anyway.
+        let mut theme = OnyxTheme::new(true);
+        theme.accent_rgb = 0x808080;
+        let palette = TerminalPalette::for_theme(theme);
+        let base = palette.base;
+        for first in 0..base.len() {
+            for second in (first + 1)..base.len() {
+                assert_ne!(base[first], base[second]);
+            }
+        }
+    }
+
+    // ---- Wide cells -------------------------------------------------------------
+
+    /// A row as the model stores `text`: a `Wide` cell plus its `Continuation` for every wide
+    /// glyph, one `Narrow` cell for everything else.
+    fn stored_row(text: &str) -> Vec<Cell> {
+        let mut cells = Vec::new();
+        for ch in text.chars() {
+            if onyx_terminal::grid::char_width(ch) == CellWidth::Wide {
+                cells.push(Cell {
+                    width: CellWidth::Wide,
+                    ..Cell::blank(ch)
+                });
+                cells.push(Cell {
+                    width: CellWidth::Continuation,
+                    ..Cell::blank(' ')
+                });
+            } else {
+                cells.push(Cell::blank(ch));
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn wide_glyphs_take_two_columns_and_continuations_take_none() {
+        let cells = stored_row("a日b");
+        assert_eq!(cells.len(), 4, "the row holds one cell per column");
+        let runs = group_row_runs(&cells);
+        assert_eq!(runs.len(), 1);
+        // The continuation cell contributes no character, but its column belongs to the glyph.
+        assert_eq!(runs[0].text.as_ref(), "a日b");
+        assert_eq!(runs[0].columns, 4);
+
+        // A style change after the wide glyph splits the run, and the splits add up to the
+        // whole row: this is what keeps a coloured `ls` line column-true.
+        let mut styled = stored_row("日ab");
+        styled[3].fg = Color::Indexed(1);
+        let runs = group_row_runs(&styled);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text.as_ref(), "日a");
+        assert_eq!(runs[0].columns, 3);
+        assert_eq!(runs[1].text.as_ref(), "b");
+        assert_eq!(runs[1].columns, 1);
+        assert_eq!(
+            runs.iter().map(|run| run.columns).sum::<u16>(),
+            u16::try_from(styled.len()).unwrap_or(0)
+        );
+
+        assert_eq!(cell_columns(&Cell::blank('x')), 1);
+        assert_eq!(
+            cell_columns(&Cell {
+                width: CellWidth::Wide,
+                ..Cell::blank('日')
+            }),
+            2
+        );
+        assert_eq!(
+            cell_columns(&Cell {
+                width: CellWidth::Continuation,
+                ..Cell::blank(' ')
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn copied_text_never_grows_a_space_where_a_wide_glyph_sits() {
+        let grid = vec![stored_row("日本 x"), stored_row("ls")];
+        let cols = u16::try_from(grid[0].len()).unwrap_or(0);
+        let everything = TerminalSelection::new(
+            TerminalCellPos::new(0, 0),
+            TerminalCellPos::new(1, cols.saturating_sub(1)),
+        );
+        assert_eq!(
+            terminal_selection_text(&grid, everything, cols, 2),
+            "日本 x\r\nls"
+        );
+
+        // Selecting only the second column of `日` still copies the whole glyph, and a range
+        // that stops on it keeps both of its columns.
+        let latch_half =
+            TerminalSelection::new(TerminalCellPos::new(0, 1), TerminalCellPos::new(0, 1));
+        assert_eq!(terminal_selection_text(&grid, latch_half, cols, 2), "日");
+        let head = TerminalSelection::new(TerminalCellPos::new(0, 0), TerminalCellPos::new(0, 0));
+        assert_eq!(terminal_selection_text(&grid, head, cols, 2), "日");
+    }
+
+    #[test]
+    fn a_pointer_on_a_continuation_column_selects_its_wide_glyph() {
+        let cells = stored_row("ls 日本");
+        // Columns: `l` 0, `s` 1, blank 2, `日` 3-4, `本` 5-6.
+        assert_eq!(glyph_start_col(&cells, 0), 0);
+        assert_eq!(glyph_start_col(&cells, 4), 3);
+        assert_eq!(glyph_end_col(&cells, 3), 4);
+        assert_eq!(glyph_end_col(&cells, 9), 9);
+
+        assert_eq!(
+            terminal_snap_to_glyph(&cells, TerminalCellPos::new(0, 4)),
+            TerminalCellPos::new(0, 3)
+        );
+
+        // Double-clicking either half selects both characters in full.
+        for column in [3u16, 4] {
+            assert_eq!(
+                terminal_word_at(&cells, TerminalCellPos::new(0, column)),
+                TerminalSelection::new(TerminalCellPos::new(0, 3), TerminalCellPos::new(0, 6))
+            );
+        }
+
+        // The painted rectangle covers whole glyphs, matching what a copy produces.
+        let half = TerminalSelection::new(TerminalCellPos::new(0, 3), TerminalCellPos::new(0, 3));
+        assert_eq!(terminal_painted_span(&cells, half, 0, 10), Some((3, 5)));
+        let all = TerminalSelection::new(TerminalCellPos::new(0, 0), TerminalCellPos::new(0, 9));
+        assert_eq!(terminal_painted_span(&cells, all, 0, 10), Some((0, 10)));
+        assert_eq!(terminal_painted_span(&cells, all, 4, 10), None);
     }
 }

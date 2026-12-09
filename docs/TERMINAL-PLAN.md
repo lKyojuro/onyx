@@ -1,6 +1,6 @@
 # Onyx — Implementierungsplan: Eingebettetes Terminal
 
-Stand: Phase 1 und 2 erledigt (Dock unten/links/rechts, Ordner folgen, AltGr, Paste,
+Stand: Phase 1–3 erledigt (Dock unten/links/rechts, Ordner folgen, AltGr, Paste,
 Auswahl/Copy, Kontextmenü), Doku/ADR stehen. Dieser Plan ist die
 Abarbeitungsliste für das eingebettete Terminal — von „benutzbar" zu „daily driver".
 
@@ -87,19 +87,23 @@ Text landet in der Zwischenablage; `Ctrl+C` bricht weiterhin den laufenden Befeh
 
 **Offen aus Phase 2:** IME (T2.3) und das Sanitizing von `ESC[201~` in eingefügtem Text.
 
-## 4. Phase 3 — Grid-Qualität
+## 4. Phase 3 — Grid-Qualität (erledigt)
 
-- [ ] **T3.1** Wide-Chars/Emoji: Zellbreite aus der Schrift messen (`East Asian Width`),
+- [x] **T3.1** Wide-Chars/Emoji: Zellbreite aus der Schrift messen (`East Asian Width`),
       Fortsetzungszelle statt Verschiebung.
-- [ ] **T3.2** Reflow beim Resize (Zeilen umbrechen statt abschneiden), konsistent mit T1.2/T1.3.
-- [ ] **T3.3** Cursorformen aus `DECSCUSR` rendern (Block/Balken/Unterstrich, blinken optional).
-- [ ] **T3.4** Theme-Palette: ANSI 0–15 aus dem Onyx-Theme ableiten statt fester xterm-Farben;
+- [x] **T3.2** Reflow beim Resize (Zeilen umbrechen statt abschneiden), konsistent mit T1.2/T1.3.
+- [x] **T3.3** Cursorformen aus `DECSCUSR` rendern (Block/Balken/Unterstrich, blinken optional).
+- [x] **T3.4** Theme-Palette: ANSI 0–15 aus dem Onyx-Theme ableiten statt fester xterm-Farben;
       Lesbarkeit (Kontrast) für beide Themes prüfen.
-- [ ] **T3.5** Schriftgröße/Zoom (Ctrl+Plus/Minus im Panel), Schriftwahl aus den Settings,
+- [x] **T3.5** Schriftgröße/Zoom (Ctrl+Plus/Minus im Panel), Schriftwahl aus den Settings,
       Ligaturen bewusst aus.
 
 **Akzeptanz:** `ls` in einem Ordner mit Emoji-Dateinamen bleibt spaltentreu; Resize bricht um,
 ohne Inhalt zu verlieren; Farben passen in Dark und Light.
+
+**Offen aus Phase 3:** Die Zellbreite kommt ohne Shaping aus — die Box einer Wide-Zelle ist
+spaltengenau, der Vorschub innerhalb eines Runs hängt an der Schrift (CJK fällt auf einen
+Fallback zurück). Kombinierende Zeichen belegen eine eigene Zelle.
 
 ## 5. Phase 4 — Shell-Integration (echtes „folgt dem Ordner")
 
@@ -159,7 +163,7 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
 |---|---|---|
 | 1 | Dock-Seiten + Ordner folgen | erledigt |
 | 2 | AltGr, Paste, Copy, Kontextmenü (IME offen) | erledigt |
-| 3 | Wide-Chars, Reflow, Palette, Zoom | 2–3 Tage |
+| 3 | Wide-Chars, Reflow, Palette, Zoom | erledigt |
 | 4 | Shell-Integration, Session-Restore | 2–3 Tage |
 | 5 | Tabs, Suche, Links, Mouse, Elevated | 4–6 Tage |
 | 6 | Robustheit, Performance, Benchmarks | 2 Tage |

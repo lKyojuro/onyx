@@ -6,14 +6,17 @@
 //!
 //! # What is understood
 //!
-//! - Printable UTF-8 (every `char` fills exactly one cell, see [`crate::grid`]).
+//! - Printable UTF-8. A character fills one cell, or two when it is wide or an emoji with a
+//!   wide presentation, in which case it occupies its cell plus a continuation cell; see
+//!   [`crate::grid::char_width`] and [`crate::grid::CellWidth`].
 //! - C0 controls: BEL (ignored), BS, HT (8-column tab stops), LF, VT, FF, CR, ESC, and
 //!   CAN/SUB which abort a sequence in progress.
 //! - CSI with parameters, sub-parameters and intermediates: CUU, CUD, CUF, CUB, CNL, CPL,
 //!   CHA, VPA, CUP, HVP, ED, EL, ECH, ICH, DCH, IL, DL, SU, SD, DECSTBM, SGR, DECSCUSR,
-//!   SCOSC/SCORC (`CSI s` / `CSI u`) and DECSET/DECRST for the private modes `?25`
-//!   (cursor visible), `?47`/`?1047`/`?1049` (alternate screen) plus `?1048`, and `?2004`
-//!   (bracketed paste, read back through [`Screen::bracketed_paste_enabled`]).
+//!   SCOSC/SCORC (`CSI s` / `CSI u`) and DECSET/DECRST for the private modes `?7`
+//!   (autowrap), `?25` (cursor visible), `?47`/`?1047`/`?1049` (alternate screen) plus
+//!   `?1048`, and `?2004` (bracketed paste, read back through
+//!   [`Screen::bracketed_paste_enabled`]).
 //! - OSC for the window title (codes 0 and 2), terminated by BEL or ST.
 //! - ESC sequences DECSC, DECRC, IND, NEL, RI and RIS.
 //!
@@ -25,14 +28,17 @@
 //!   no write path to the shell, and answering from here would need a channel the session
 //!   owns. The shells Onyx runs (cmd, PowerShell) do not need them to start.
 //! - No origin mode (`?6`), so CUP is always absolute; no insert mode, no mouse reporting,
-//!   no sixel, no reflow. Bracketed paste (`?2004`) is *reported* but never sent: the
-//!   marker bytes come from [`crate::input::encode_paste`] when the UI pastes.
+//!   no sixel, no double-width/height lines. Autowrap (`?7`) *is* honoured: `?7l` makes the
+//!   last column the end of the line, so further glyphs overwrite it instead of wrapping.
+//!   Reflow on resize is not a parser concern; the grid owns it. Bracketed paste (`?2004`)
+//!   is *reported* but never sent: the marker bytes come from
+//!   [`crate::input::encode_paste`] when the UI pastes.
 //! - No charset designators (ESC `(B` and friends are consumed and ignored), no keypad
-//!   modes, no tab-stop setting, no double-width/height lines.
+//!   modes, no tab-stop setting.
 //! - Unknown or malformed sequences are consumed up to and including their final byte and
 //!   then dropped, so the text after them still lands on the grid.
 
-use crate::grid::{Cell, Color, CursorShape, Screen};
+use crate::grid::{Cell, CellWidth, Color, CursorShape, Screen};
 
 /// Maximum number of CSI parameters kept; the rest of a longer sequence is dropped.
 const MAX_PARAMS: usize = 32;
@@ -432,9 +438,13 @@ impl Parser {
     }
 
     /// The pen with its glyph cleared, used as the fill for erase and scroll operations.
+    ///
+    /// The width is [`CellWidth::Narrow`]: a fill cell paints no glyph, so it must not claim
+    /// two columns.
     fn blank_pen(&self) -> Cell {
         let mut cell = self.pen;
         cell.ch = ' ';
+        cell.width = CellWidth::Narrow;
         cell
     }
 
@@ -556,6 +566,7 @@ impl Parser {
         let modes: Vec<u16> = self.params.iter().flatten().copied().collect();
         for mode in modes {
             match mode {
+                7 => screen.set_autowrap(enabled),
                 25 => screen.set_cursor_visible(enabled),
                 2004 => screen.set_bracketed_paste(enabled),
                 47 | 1047 | 1049 => {
@@ -572,7 +583,7 @@ impl Parser {
                         self.restore_cursor(screen);
                     }
                 }
-                // Cursor keys, wrap, insert and mouse modes are not honoured.
+                // Cursor keys, insert and mouse modes are not honoured.
                 _ => {}
             }
         }
@@ -718,9 +729,15 @@ mod tests {
         Parser::new().advance(screen, input);
     }
 
-    /// Text of one visible row, right-trimmed.
+    /// Text of one visible row, right-trimmed, with continuation cells skipped the way a
+    /// renderer walks a row.
     fn text(screen: &Screen, row: u16) -> String {
-        let mut line: String = screen.row(row).iter().map(|cell| cell.ch).collect();
+        let mut line: String = screen
+            .row(row)
+            .iter()
+            .filter(|cell| !cell.is_continuation())
+            .map(|cell| cell.ch)
+            .collect();
         while line.ends_with(' ') {
             line.pop();
         }
@@ -1229,13 +1246,108 @@ mod tests {
     }
 
     #[test]
-    fn wide_characters_take_one_cell() {
-        // Documented limitation: each char advances one cell, so a wide glyph does not
-        // overflow the row and the following text still lands in the next cell.
+    fn wide_characters_take_two_columns() {
         let mut screen = Screen::new(4, 1);
         run(&mut screen, "あい".as_bytes());
         assert_eq!(screen.row(0)[0].ch, 'あ');
-        assert_eq!(screen.row(0)[1].ch, 'い');
-        assert_eq!(screen.cursor().col, 2);
+        assert_eq!(screen.row(0)[0].width, CellWidth::Wide);
+        assert_eq!(screen.row(0)[1].width, CellWidth::Continuation);
+        assert!(screen.row(0)[1].is_continuation());
+        assert_eq!(screen.row(0)[2].ch, 'い');
+        assert_eq!(screen.row(0)[2].width, CellWidth::Wide);
+        assert_eq!(screen.row(0)[3].width, CellWidth::Continuation);
+        // Two glyphs of two columns each fill the four-column row exactly.
+        assert_eq!(screen.cursor().col, 3);
+        assert_eq!(text(&screen, 0), "あい");
+    }
+
+    #[test]
+    fn a_wide_glyph_wraps_whole_at_the_margin() {
+        let mut screen = Screen::new(3, 2);
+        // Two columns of ASCII are left, so the wide glyph moves to the next line.
+        run(&mut screen, "abあx".as_bytes());
+        assert_eq!(text(&screen, 0), "ab");
+        assert_eq!(text(&screen, 1), "あx");
+        assert_eq!(screen.row(0)[2].ch, ' ');
+        assert_eq!(screen.row(1)[0].width, CellWidth::Wide);
+        assert_eq!(screen.row(1)[1].width, CellWidth::Continuation);
+        assert_eq!(screen.row(1)[2].ch, 'x');
+    }
+
+    #[test]
+    fn emoji_output_keeps_the_columns_of_the_next_glyph() {
+        let mut screen = Screen::new(10, 2);
+        run(&mut screen, "🦀ok\r\n📁test".as_bytes());
+        assert_eq!(text(&screen, 0), "🦀ok");
+        assert_eq!(text(&screen, 1), "📁test");
+        // `ok` starts at column 2, `test` after a two-column folder glyph at column 2.
+        assert_eq!(screen.row(0)[2].ch, 'o');
+        assert_eq!(screen.row(1)[2].ch, 't');
+    }
+
+    #[test]
+    fn decawm_off_keeps_writing_on_the_last_column() {
+        let mut screen = Screen::new(4, 2);
+        run(&mut screen, b"\x1b[?7labcdef");
+        // The last column is overwritten instead of wrapping to the next line.
+        assert_eq!(text(&screen, 0), "abcf");
+        assert_eq!(text(&screen, 1), "");
+        // `?7h` turns wrapping back on.
+        run(&mut screen, b"\x1b[?7h");
+        run(&mut screen, b"\x1b[1;4H");
+        run(&mut screen, b"xy");
+        assert_eq!(text(&screen, 1), "y");
+        // Unknown private modes around it stay inert.
+        run(&mut screen, b"\x1b[?7;9999l\x1b[2;1Hzz");
+        assert_eq!(text(&screen, 1), "zz");
+    }
+
+    /// Cheap local check of the half-glyph rules from the grid documentation.
+    fn assert_rows_are_whole(screen: &Screen) {
+        for row in 0..screen.rows() {
+            let cells = screen.row(row);
+            for (col, cell) in cells.iter().enumerate() {
+                match cell.width {
+                    CellWidth::Wide => {
+                        assert!(
+                            col + 1 < cells.len(),
+                            "wide at the last column of row {row}"
+                        );
+                        assert_eq!(cells[col + 1].width, CellWidth::Continuation);
+                    }
+                    CellWidth::Continuation => {
+                        assert!(col > 0, "continuation at column 0 of row {row}");
+                        assert_eq!(cells[col - 1].width, CellWidth::Wide);
+                        assert_eq!(cell.ch, ' ');
+                    }
+                    CellWidth::Narrow => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn escape_sequences_never_leave_half_a_glyph() {
+        // A grab bag of the operations that move or overwrite single columns.
+        let mut screen = Screen::new(8, 3);
+        run(&mut screen, "日本語abc\r\nあ".as_bytes());
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[1;2H\x1b[2P");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[1;1H\x1b[1@");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[1;3H\x1b[2X");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[1;1H\x1b[1K");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[2;1H\x1b[0K");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, "\x1b[1;1Hい\x1b[S".as_bytes());
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[L\x1b[M");
+        assert_rows_are_whole(&screen);
+        run(&mut screen, b"\x1b[2J");
+        assert_rows_are_whole(&screen);
+        assert_eq!(text(&screen, 0), "");
     }
 }

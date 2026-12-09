@@ -80,8 +80,8 @@ use onyx_cache::{
 use onyx_config::{
     AppConfig, ColumnConfig, ConfigStore, CustomThemeEntry, FileColumn, FolderSizeMode,
     FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, SplitOrientation,
-    TerminalDock, UiDensity, WorkspacePreset, discover_custom_themes, is_modifier_key_name,
-    normalize_folder_key, themes_dir_for, write_sample_custom_theme,
+    TerminalDock, TerminalFontFamily, UiDensity, WorkspacePreset, discover_custom_themes,
+    is_modifier_key_name, normalize_folder_key, themes_dir_for, write_sample_custom_theme,
 };
 use onyx_core::{
     ArchiveVirtualPath, DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
@@ -634,6 +634,14 @@ pub struct OnyxExplorer {
     pub(crate) terminal_cell_metrics: TerminalCellMetrics,
     /// Panel pixel box the metrics were measured for, so shaping runs once per resize.
     terminal_measured_box: Option<(f32, f32)>,
+    /// Font size the cached cell metrics were shaped at, so a zoom re-measures them.
+    terminal_measured_font_size: f32,
+    /// Face the cached cell metrics were shaped with, so a font change re-measures them.
+    terminal_measured_font_family: TerminalFontFamily,
+    /// Whether the cursor paints on this frame; the wake loop flips it while it blinks.
+    pub(crate) terminal_cursor_on: bool,
+    /// When the cursor blink phase last flipped.
+    terminal_cursor_blink_at: Instant,
     /// Generation poll; only alive while the panel is visible.
     terminal_wake_task: Option<gpui_kit::Task<()>>,
     /// Cell range selected in the grid, painted as one rect per selected row.
@@ -1048,6 +1056,10 @@ impl OnyxExplorer {
             terminal_has_focus: false,
             terminal_cell_metrics: TerminalCellMetrics::default(),
             terminal_measured_box: None,
+            terminal_measured_font_size: onyx_config::DEFAULT_TERMINAL_FONT_SIZE,
+            terminal_measured_font_family: TerminalFontFamily::default(),
+            terminal_cursor_on: true,
+            terminal_cursor_blink_at: Instant::now(),
             terminal_wake_task: None,
             terminal_selection: None,
             terminal_selection_anchor: None,

@@ -154,11 +154,23 @@ pub struct AppConfig {
     /// Whether the docked shell follows the active folder by writing a `cd` when it is idle.
     #[serde(default = "default_true")]
     pub terminal_follow_folder: bool,
+    /// Font size of the docked terminal's grid in logical pixels, rewritten by the panel's zoom
+    /// shortcuts and clamped to
+    /// `[MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE]` whenever it is read.
+    #[serde(default = "default_terminal_font_size_value")]
+    pub terminal_font_size: f32,
+    /// Monospace face of the docked terminal's grid.
+    #[serde(default)]
+    pub terminal_font_family: TerminalFontFamily,
     pub recent_locations: Vec<PathBuf>,
 }
 
 fn default_terminal_value() -> String {
     DEFAULT_TERMINAL.to_string()
+}
+
+fn default_terminal_font_size_value() -> f32 {
+    DEFAULT_TERMINAL_FONT_SIZE
 }
 
 const fn default_true() -> bool {
@@ -193,6 +205,8 @@ impl Default for AppConfig {
             open_folder_apps: Vec::new(),
             verify_transfers: false,
             terminal_follow_folder: true,
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            terminal_font_family: TerminalFontFamily::default(),
             recent_locations: Vec::new(),
         }
     }
@@ -219,6 +233,12 @@ impl AppConfig {
     pub fn set_folder_size_mode(&mut self, mode: FolderSizeMode) {
         self.folder_size_mode = Some(mode);
         self.calculate_folder_sizes = mode != FolderSizeMode::Off;
+    }
+
+    /// Font size of the docked terminal's grid, clamped into the supported zoom range.
+    #[must_use]
+    pub fn clamped_terminal_font_size(&self) -> f32 {
+        clamp_terminal_font_size(self.terminal_font_size)
     }
 
     /// Returns the normalized terminal profile identifier (`"wt"`, `"pwsh"`, or `"cmd"`).
@@ -325,6 +345,65 @@ pub const DEFAULT_TERMINAL_WIDTH: f32 = 380.0;
 pub const MIN_TERMINAL_WIDTH: f32 = 240.0;
 /// Maximum logical width of a side-docked terminal panel in pixels.
 pub const MAX_TERMINAL_WIDTH: f32 = 720.0;
+
+/// Monospace face the docked terminal's grid paints with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalFontFamily {
+    /// Cascadia Mono, shipped with Windows Terminal on Windows 11.
+    #[default]
+    CascadiaMono,
+    /// Consolas, present on every Windows install.
+    Consolas,
+}
+
+impl TerminalFontFamily {
+    /// Every choice, in the order the settings overlay offers them.
+    pub const ALL: [Self; 2] = [Self::CascadiaMono, Self::Consolas];
+
+    /// Family name handed to the text system.
+    #[must_use]
+    pub const fn family(self) -> &'static str {
+        match self {
+            Self::CascadiaMono => "Cascadia Mono",
+            Self::Consolas => "Consolas",
+        }
+    }
+
+    /// Family painted when [`family`](Self::family) is not installed; the two are each other's
+    /// fallback, so a grid always has a monospace face.
+    #[must_use]
+    pub const fn fallback(self) -> &'static str {
+        match self {
+            Self::CascadiaMono => Self::Consolas.family(),
+            Self::Consolas => Self::CascadiaMono.family(),
+        }
+    }
+
+    /// Label shown in the settings overlay.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.family()
+    }
+
+    /// The other choice, for the "cycle" control.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::CascadiaMono => Self::Consolas,
+            Self::Consolas => Self::CascadiaMono,
+        }
+    }
+}
+
+/// Default font size of the docked terminal's grid, in logical pixels.
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 12.5;
+/// Smallest font size the terminal grid zooms down to; below this a cell stops being legible.
+pub const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
+/// Largest font size the terminal grid zooms up to; above this a side dock holds too few columns.
+pub const MAX_TERMINAL_FONT_SIZE: f32 = 28.0;
+/// Font size one zoom-in or zoom-out keystroke adds or removes, in logical pixels.
+pub const TERMINAL_FONT_SIZE_STEP: f32 = 1.0;
 
 /// Default split ratio between the primary and secondary file panes.
 pub const DEFAULT_PANE_SPLIT_RATIO: f32 = 0.5;
@@ -567,6 +646,32 @@ pub fn clamp_terminal_width(width: Option<f32>) -> Option<f32> {
     width
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(MIN_TERMINAL_WIDTH, MAX_TERMINAL_WIDTH))
+}
+
+/// Clamps a terminal font size to `[MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE]`, falling
+/// back to [`DEFAULT_TERMINAL_FONT_SIZE`] if non-finite.
+///
+/// A `config.toml` written by hand (or by an older build) can hold anything, and the font size
+/// drives both the shaped cell metrics and the pseudo console's column count, so it is clamped
+/// on every read instead of being trusted.
+#[must_use]
+pub fn clamp_terminal_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+    } else {
+        DEFAULT_TERMINAL_FONT_SIZE
+    }
+}
+
+/// Font size `steps` zoom steps away from `current`, clamped into the supported range.
+///
+/// Zoom step counting lives here so the panel's shortcuts, the settings row and its reset entry
+/// cannot drift apart: `Ctrl+plus` is one step up, `Ctrl+minus` one step down and `Ctrl+0` is
+/// [`DEFAULT_TERMINAL_FONT_SIZE`] directly, not a step.
+#[must_use]
+pub fn step_terminal_font_size(current: f32, steps: i32) -> f32 {
+    let step = TERMINAL_FONT_SIZE_STEP * steps as f32;
+    clamp_terminal_font_size(clamp_terminal_font_size(current) + step)
 }
 
 /// Clamps a dual-pane split ratio to `[MIN_PANE_SPLIT_RATIO, MAX_PANE_SPLIT_RATIO]`,
@@ -1446,6 +1551,91 @@ mod tests {
         session.terminal_width = Some(f32::NAN);
         session.sanitize();
         assert_eq!(session.terminal_width, None);
+    }
+
+    #[test]
+    fn terminal_font_size_clamps_steps_and_survives_a_legacy_config() {
+        // The default is what the panel painted before the setting existed.
+        assert_eq!(AppConfig::default().clamped_terminal_font_size(), 12.5);
+        assert_eq!(
+            AppConfig::default().clamped_terminal_font_size(),
+            DEFAULT_TERMINAL_FONT_SIZE
+        );
+
+        // A hand-written file can hold anything; reads clamp instead of trusting it.
+        assert_eq!(clamp_terminal_font_size(14.0), 14.0);
+        assert_eq!(clamp_terminal_font_size(0.5), MIN_TERMINAL_FONT_SIZE);
+        assert_eq!(clamp_terminal_font_size(1_000.0), MAX_TERMINAL_FONT_SIZE);
+        assert_eq!(
+            clamp_terminal_font_size(f32::NAN),
+            DEFAULT_TERMINAL_FONT_SIZE
+        );
+        assert_eq!(
+            clamp_terminal_font_size(f32::INFINITY),
+            DEFAULT_TERMINAL_FONT_SIZE
+        );
+
+        // Zoom steps move by one pixel and stop at the ends of the range.
+        assert_eq!(step_terminal_font_size(12.5, 1), 13.5);
+        assert_eq!(step_terminal_font_size(13.5, -1), 12.5);
+        assert_eq!(step_terminal_font_size(14.0, 3), 17.0);
+        assert_eq!(
+            step_terminal_font_size(MAX_TERMINAL_FONT_SIZE, 1),
+            MAX_TERMINAL_FONT_SIZE
+        );
+        assert_eq!(
+            step_terminal_font_size(MIN_TERMINAL_FONT_SIZE, -4),
+            MIN_TERMINAL_FONT_SIZE
+        );
+        // A single keystroke is one step, never a jump.
+        assert_eq!(
+            step_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, 1) - DEFAULT_TERMINAL_FONT_SIZE,
+            TERMINAL_FONT_SIZE_STEP
+        );
+        assert_eq!(
+            step_terminal_font_size(f32::NAN, 1),
+            DEFAULT_TERMINAL_FONT_SIZE + TERMINAL_FONT_SIZE_STEP
+        );
+
+        // Config files written before the field existed load with the default size, and a
+        // saved zoom level round-trips.
+        let legacy: AppConfig = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert_eq!(legacy.terminal_font_size, DEFAULT_TERMINAL_FONT_SIZE);
+        let zoomed: AppConfig = toml::from_str("terminal_font_size = 18.0\n").unwrap();
+        assert_eq!(zoomed.clamped_terminal_font_size(), 18.0);
+        let serialized = toml::to_string_pretty(&zoomed).unwrap();
+        assert!(serialized.contains("terminal_font_size = 18.0"));
+    }
+
+    #[test]
+    fn the_terminal_font_family_pairs_itself_with_the_other_face() {
+        assert_eq!(
+            TerminalFontFamily::default(),
+            TerminalFontFamily::CascadiaMono
+        );
+        assert_eq!(TerminalFontFamily::ALL.len(), 2);
+        for family in TerminalFontFamily::ALL {
+            // Each choice falls back to the other, so the grid always gets a monospace face.
+            assert_ne!(family.family(), family.fallback());
+            assert_eq!(family.next().family(), family.fallback());
+            assert_eq!(family.next().next(), family);
+            assert_eq!(family.label(), family.family());
+        }
+        // A config file written before the field existed keeps Cascadia Mono, and a saved
+        // choice round-trips through TOML.
+        let legacy: AppConfig = toml::from_str("terminal_font_size = 14.0").unwrap();
+        assert_eq!(
+            legacy.terminal_font_family,
+            TerminalFontFamily::CascadiaMono
+        );
+        let config = AppConfig {
+            terminal_font_family: TerminalFontFamily::Consolas,
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(serialized.contains("terminal_font_family = \"consolas\""));
+        let reloaded: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.terminal_font_family, TerminalFontFamily::Consolas);
     }
 
     #[test]
