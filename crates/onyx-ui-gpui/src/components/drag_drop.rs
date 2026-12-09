@@ -103,8 +103,9 @@ pub fn validate_drop(source: &Path, destination_dir: &Path) -> Result<PathBuf, D
     if same_path(source, destination_dir) {
         return Err(DropReject::SameItem);
     }
-    let is_dir = source.is_dir();
-    if is_dir && destination_dir.starts_with(source) {
+    // `starts_with` is a pure component comparison, so the metadata call only happens for the
+    // rare drop inside the dragged folder itself instead of once per dragged item.
+    if destination_dir.starts_with(source) && source.is_dir() {
         return Err(DropReject::IntoItself);
     }
     if source

@@ -1318,6 +1318,8 @@ pub fn render_file_pane(
                 &[]
             };
             let rows = visible_rows(offset, viewport, row_h, count);
+            // Hoisted out of the row loop: recomputing this per row rescanned every pane entry.
+            let pane_max_bytes = view.pane_max_entry_bytes(pane_id);
             let mut els = Vec::with_capacity(rows.len());
             for idx in rows {
                 let (entry, tree_info) = if tree_active {
@@ -1346,7 +1348,7 @@ pub fn render_file_pane(
                 let git_status = view.entry_git_status(pane_id, &entry.path);
                 let tags = view.tags_for_entry(&entry.path);
                 let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
-                let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                let (size_label, size_ratio) = view.entry_size_info_with_max(entry, pane_max_bytes);
                 let folder_full =
                     is_drop_hover || (entry.is_dir() && view.is_folder_non_empty(&entry.path));
                 let anim = entry_anim_state(view, &entry.path, anim_now, reduced_motion);
@@ -1425,6 +1427,8 @@ pub fn render_file_pane(
             }
             let total_rows = flat.len();
             let rows = visible_rows(offset, viewport, row_h, total_rows);
+            // Hoisted out of the row loop: recomputing this per row rescanned every pane entry.
+            let pane_max_bytes = view.pane_max_entry_bytes(pane_id);
             let mut els = Vec::with_capacity(rows.len());
             for row_idx in rows {
                 match &flat[row_idx] {
@@ -1508,7 +1512,8 @@ pub fn render_file_pane(
                         let git_status = view.entry_git_status(pane_id, &entry.path);
                         let tags = view.tags_for_entry(&entry.path);
                         let flattened_rel_dir = view.entry_flattened_rel_dir(pane_id, entry);
-                        let (size_label, size_ratio) = view.entry_size_info_for(pane_id, entry);
+                        let (size_label, size_ratio) =
+                            view.entry_size_info_with_max(entry, pane_max_bytes);
                         let folder_full = is_drop_hover
                             || (entry.is_dir() && view.is_folder_non_empty(&entry.path));
                         let anim = entry_anim_state(view, &entry.path, anim_now, reduced_motion);

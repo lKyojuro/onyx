@@ -550,8 +550,33 @@ impl OnyxExplorer {
             self.pending_key_chord = None;
         }
 
+        // A focused text input must not receive file-pane commands, so resolve that state before
+        // any dispatch — including the customizable chord table below.
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let text_input_focused = self.address_editing || search_focused;
+
+        // Ctrl+L / Ctrl+F stay live while typing: they are how the user leaves a text input.
+        if mods.control && key == "l" {
+            self.begin_address_edit(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if mods.control && key == "f" && !mods.shift {
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
         let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
-        if !is_modifier_key_name(key) && (chord.ctrl || chord.alt || chord.is_function_key()) {
+        if !text_input_focused
+            && !is_modifier_key_name(key)
+            && (chord.ctrl || chord.alt || chord.is_function_key())
+        {
             let pending_first = self.pending_key_chord.as_ref().map(|(c, _)| c).cloned();
             let resolved = match self
                 .config
@@ -583,17 +608,10 @@ impl OnyxExplorer {
             }
         }
 
-        if mods.control && key == "l" {
-            self.begin_address_edit(window, cx);
-            cx.stop_propagation();
+        if text_input_focused {
             return;
         }
-        if mods.control && key == "f" && !mods.shift {
-            self.search_input
-                .update(cx, |input, cx| input.focus(window, cx));
-            cx.stop_propagation();
-            return;
-        }
+
         if mods.alt && key == "enter" {
             self.show_properties(cx);
             cx.stop_propagation();
@@ -612,16 +630,6 @@ impl OnyxExplorer {
         if mods.alt && key == "up" {
             self.go_up(cx);
             cx.stop_propagation();
-            return;
-        }
-
-        // Ignore file-pane navigation & file-operation keys while a text input is focused
-        let search_focused = self
-            .search_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        if self.address_editing || search_focused {
             return;
         }
 
