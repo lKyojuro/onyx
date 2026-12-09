@@ -393,7 +393,7 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: "terminal-panel",
         title: "Open Terminal Panel",
-        shortcut: "Ctrl+`",
+        shortcut: "Ctrl+Shift+´",
         category: "Tools",
     },
     PaletteCommand {

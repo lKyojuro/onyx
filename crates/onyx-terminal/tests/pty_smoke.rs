@@ -19,7 +19,13 @@ fn wait_for_screen(
     loop {
         let text = session.with_screen(|screen| {
             (0..screen.rows())
-                .map(|row| screen.row(row).iter().map(|cell| cell.ch).collect::<String>())
+                .map(|row| {
+                    screen
+                        .row(row)
+                        .iter()
+                        .map(|cell| cell.ch)
+                        .collect::<String>()
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         });
@@ -84,6 +90,8 @@ fn resize_reaches_the_shell() {
     });
 
     session.write(b"echo resized\r\n").expect("write");
-    wait_for_screen(&session, Duration::from_secs(5), |text| text.contains("resized"))
-        .expect("shell kept working after the resize");
+    wait_for_screen(&session, Duration::from_secs(5), |text| {
+        text.contains("resized")
+    })
+    .expect("shell kept working after the resize");
 }

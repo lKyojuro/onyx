@@ -20,7 +20,17 @@ const TERMINAL_WAKE_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const WORKSPACE_CHROME_HEIGHT: f32 = 178.0;
 
 /// Keys a Windows keyboard can report for the grave/backquote key.
+///
+/// German layouts have no dedicated grave key: the key next to Backspace is a dead acute
+/// (`´`) and Shift turns it into a backquote, so the acute names are accepted too. The raw
+/// character is checked as well, because the reported key name differs between layouts.
 const TERMINAL_GRAVE_KEYS: [&str; 4] = ["`", "grave", "backquote", "dead_grave"];
+
+/// Whether `ev` is the toggle chord's key on this layout.
+fn is_terminal_toggle_key(ev: &KeyDownEvent) -> bool {
+    TERMINAL_GRAVE_KEYS.contains(&ev.keystroke.key.as_str())
+        || matches!(ev.keystroke.key_char.as_deref(), Some("`" | "´"))
+}
 
 /// Rows of the grid, rebuilt only when the session generation (or the exit flag) changes.
 #[derive(Debug, Default)]
@@ -333,6 +343,9 @@ impl OnyxExplorer {
 
     /// Global Ctrl+grave toggle, dispatched in the capture phase from the explorer root so it
     /// works from the file panes, the sidebar and the terminal itself.
+    ///
+    /// Ctrl+Plus and Ctrl+Minus stay with the font-size shortcuts; on a German keyboard the
+    /// chord is Ctrl+Shift+` (the acute key next to Backspace).
     pub(crate) fn handle_terminal_shortcut(
         &mut self,
         ev: &KeyDownEvent,
@@ -342,7 +355,7 @@ impl OnyxExplorer {
         let mods = &ev.keystroke.modifiers;
         if !mods.control
             || mods.alt
-            || !TERMINAL_GRAVE_KEYS.contains(&ev.keystroke.key.as_str())
+            || !is_terminal_toggle_key(ev)
             || self.active_modal_surface().is_some()
         {
             return false;
@@ -500,11 +513,30 @@ mod tests {
         assert!(!cache.is_stale(1, true));
     }
 
-    #[test]
-    fn grave_shortcut_matches_the_keys_windows_reports() {
-        for key in TERMINAL_GRAVE_KEYS {
-            assert!(TERMINAL_GRAVE_KEYS.contains(&key));
+    /// Builds a key-down event the way the platform would report one.
+    fn key_down(key: &str, key_char: Option<&str>) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui_kit::Keystroke {
+                key: key.into(),
+                key_char: key_char.map(Into::into),
+                ..gpui_kit::Keystroke::default()
+            },
+            is_held: false,
+            prefer_character_input: false,
         }
-        assert!(!TERMINAL_GRAVE_KEYS.contains(&"tab"));
+    }
+
+    #[test]
+    fn toggle_chord_accepts_us_grave_and_german_acute() {
+        // US layout: the dedicated grave key.
+        assert!(is_terminal_toggle_key(&key_down("`", None)));
+        assert!(is_terminal_toggle_key(&key_down("grave", None)));
+        // German layout: Shift turns the acute key next to Backspace into a backquote.
+        assert!(is_terminal_toggle_key(&key_down("acute", Some("`"))));
+        assert!(is_terminal_toggle_key(&key_down("dead_acute", Some("´"))));
+        // The font-size keys must not toggle the panel.
+        assert!(!is_terminal_toggle_key(&key_down("=", Some("+"))));
+        assert!(!is_terminal_toggle_key(&key_down("-", Some("-"))));
+        assert!(!is_terminal_toggle_key(&key_down("tab", None)));
     }
 }
