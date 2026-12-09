@@ -30,6 +30,17 @@
 //! Restarting the shell in the active folder ([`OnyxExplorer::restart_terminal_shell`]) stays the
 //! escape hatch for a shell that reports nothing at all.
 //!
+//! # What may be written into the shell
+//!
+//! Only two features write without a keystroke from the user: the follow-the-folder `cd` and the
+//! panel's Clear ([`OnyxExplorer::clear_terminal_screen`]). Both pass the same gate - the prompt
+//! state and the quiet window ([`terminal_cd_is_safe`], [`terminal_session_is_idle`]) plus the
+//! keyboard (the panel never writes while it holds the focus) - because a command spliced into a
+//! running program's stdin, or appended to a half-typed line at a prompt, is exactly the defect
+//! the gate exists to prevent. A refused Clear therefore writes no command at all: it either
+//! sends the redraw byte (`Ctrl+L`) that a program handles, or nothing, and says which in the
+//! status bar ([`terminal_clear_route`]).
+//!
 //! # Pointer routing
 //!
 //! A program that asked for mouse reports (DEC `?9`, `?1000`, `?1002`, `?1003`) gets every press,
@@ -80,6 +91,14 @@ pub(crate) const TERMINAL_IDLE_BEFORE_CD: Duration = Duration::from_millis(700);
 /// panes' budget agree.
 pub(crate) const WORKSPACE_CHROME_HEIGHT: f32 = 178.0;
 
+/// Byte a keyboard sends for `Ctrl+L`: form feed.
+///
+/// This is what Clear writes when it may not type a command. A line editor (PowerShell's
+/// PSReadLine binds it to `ClearScreen`) and every full-screen program (`vim`, `less`, `htop`)
+/// read it as "redraw the screen", and it can never turn into a command line: there is no
+/// carriage return in it.
+const TERMINAL_REDRAW_BYTE: u8 = 0x0C;
+
 /// Keys a Windows keyboard can report for the grave/backquote key.
 ///
 /// German layouts have no dedicated grave key: the key next to Backspace is a dead acute
@@ -101,6 +120,21 @@ pub(crate) enum TerminalPointerRoute {
     Report,
     /// The panel keeps the event: focus, selection, its own menu or the scrollback.
     Local,
+}
+
+/// What a Clear request may do with the shell it found.
+///
+/// The three outcomes of [`terminal_clear_route`], in the order the gate tries them: type the
+/// shell's own clear command, redraw through it, or leave it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalClearRoute {
+    /// Type the shell's own clear command (`cls` / `Clear-Host`).
+    ShellCommand,
+    /// Write the redraw byte `Ctrl+L`: a program and a line editor handle it, and it can never
+    /// become a command line.
+    Redraw,
+    /// Write nothing at all, because the only byte left would land in a line the user is typing.
+    HoldBack,
 }
 
 /// The modifiers one mouse report carries.
@@ -525,15 +559,27 @@ impl OnyxExplorer {
         }
     }
 
-    /// Sends raw bytes to the shell's stdin.
-    pub(crate) fn write_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    /// Sends raw bytes to the shell's stdin and reports whether that failed.
+    ///
+    /// A failed write leaves the session running, so it is reported instead of painted over the
+    /// grid. The caller decides when to repaint, which is what lets the 25 ms wake loop fold a
+    /// failed `cd` into the one `notify` it owes per tick.
+    fn send_terminal_input(&mut self, bytes: &[u8]) -> bool {
         let Some(session) = self.terminal.as_ref() else {
-            return;
+            return false;
         };
-        if let Err(error) = session.write(bytes) {
-            // A failed write leaves the session running, so it is reported, not painted over
-            // the grid.
-            self.status_message = Some(format!("Terminal input failed: {error}"));
+        match session.write(bytes) {
+            Ok(()) => false,
+            Err(error) => {
+                self.status_message = Some(format!("Terminal input failed: {error}"));
+                true
+            }
+        }
+    }
+
+    /// Sends raw bytes to the shell's stdin, repainting only when the write failed.
+    pub(crate) fn write_terminal_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.send_terminal_input(bytes) {
             cx.notify();
         }
     }
@@ -568,9 +614,11 @@ impl OnyxExplorer {
 
     /// Polls the session generation while the panel is visible.
     ///
-    /// One `cx.notify()` per tick at most, instead of one per output chunk: the reader thread
-    /// bumps the counter for every read, and a `cargo build` would otherwise schedule
-    /// thousands of frames a second.
+    /// One `cx.notify()` per tick, whatever the tick found to do - never one per output chunk and
+    /// never one per signal: the reader thread bumps the counter for every read, and a
+    /// `cargo build` would otherwise schedule thousands of frames a second. Every step below only
+    /// raises a `dirty` flag, and the single `notify` at the end turns the whole tick into at
+    /// most one frame.
     fn start_terminal_wake_loop(&mut self, cx: &mut Context<Self>) {
         if self.terminal_wake_task.is_some() || self.terminal.is_none() {
             return;
@@ -587,25 +635,34 @@ impl OnyxExplorer {
                     };
                     let generation = session.generation();
                     let exited = session.poll_exited();
+                    // Everything the tick discovers lands in this one flag, so the documented
+                    // "at most one notify per tick" stays true whatever the tick had to do.
+                    let mut dirty = false;
                     if generation != explorer.terminal_generation
                         || exited != explorer.terminal_rows_cache.exited
                     {
                         explorer.terminal_generation = generation;
                         // Fresh output: the shell is busy, so a following `cd` has to wait.
                         explorer.terminal_last_output_at = Instant::now();
-                        cx.notify();
+                        dirty = true;
                     }
                     // A shell that reports its own folder through `OSC 7` is the truth about
                     // where it is; adopting it here keeps the header and the follow logic from
                     // going stale after a `cd` typed into the shell.
                     if explorer.adopt_terminal_reported_cwd() {
-                        cx.notify();
+                        dirty = true;
                     }
                     // A `cd` that was held back lands here, one tick after the shell is free.
-                    explorer.try_apply_terminal_cwd(cx);
+                    // It repaints too when the queued folder is gone: the header shows it.
+                    if explorer.try_apply_terminal_cwd() {
+                        dirty = true;
+                    }
                     // The cursor blink rides on this same tick: one notify per phase flip,
                     // never a second timer.
                     if explorer.advance_terminal_cursor_blink(Instant::now(), cx.reduce_motion()) {
+                        dirty = true;
+                    }
+                    if dirty {
                         cx.notify();
                     }
                     true
@@ -947,6 +1004,31 @@ impl OnyxExplorer {
             .or_else(|| self.terminal_cwd.clone())
     }
 
+    /// Whether the running shell can report its own working directory.
+    ///
+    /// `false` means [`OnyxExplorer::terminal_cwd`] - and with it the folder the panel shows - is
+    /// only where Onyx last *sent* the shell, not where the shell is: a `cd` typed by hand, a
+    /// script or a `git checkout` moves the shell without the UI hearing about it. A hint that
+    /// claims a folder should use this to say "last known folder" instead of stating a fact.
+    #[must_use]
+    pub(crate) fn terminal_shell_reports_folder(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|session| terminal_shell_has_prompt_hook(session.shell()))
+    }
+
+    /// Folder the shell still has to move to, while a queued `cd` waits for the shell to be quiet.
+    ///
+    /// This is what the panel's header renders as a "waits for the shell" hint next to the folder
+    /// it shows. With follow-the-folder on and a chatty shell - a build, a watch task, a prompt
+    /// script that prints - the queued folder can wait a long time, and without the hint the
+    /// panel would keep showing the old folder with no sign that a move is pending, which is how
+    /// a silently stuck `cd` looked.
+    #[must_use]
+    pub(crate) fn terminal_pending_folder(&self) -> Option<&Path> {
+        self.terminal_pending_cwd.as_deref()
+    }
+
     /// The shell's own idea of its working directory, when it reports one.
     #[must_use]
     fn reported_terminal_cwd(&self) -> Option<PathBuf> {
@@ -958,34 +1040,33 @@ impl OnyxExplorer {
     /// Adopts the shell's own working directory, so a `cd` typed into the shell, a script or a
     /// `git checkout` cannot leave Onyx's idea of the folder behind.
     ///
-    /// Returns whether the recorded folder changed. A shell without the integration hook reports
-    /// nothing and the typed-`cd` bookkeeping stays exactly as it was; a report for a folder that
-    /// no longer exists is ignored, because it would name a directory the following `cd` cannot
-    /// enter.
+    /// Returns whether the panel has something new to show: the recorded folder moved, or a
+    /// queued `cd` was dropped because the shell already sits there. A shell without the
+    /// integration hook reports nothing and the typed-`cd` bookkeeping stays exactly as it was.
+    ///
+    /// # No filesystem check on this path
+    ///
+    /// This runs from both the wake loop and [`OnyxExplorer::sync_terminal_for_render`], so it is
+    /// a per-frame function, and it used to call `is_dir()` on the report. On a mapped drive
+    /// whose server has gone away that call is an SMB round trip that blocks the UI thread for
+    /// the whole timeout - once per frame, from a value the shell itself just printed. The check
+    /// is gone rather than cached: a report is the shell's statement about *itself*, and
+    /// second-guessing it cannot make it truer (the shell stays where it is whether or not the
+    /// folder still answers). Everything that does need a usable local folder validates it on a
+    /// path that is not per-frame - [`OnyxExplorer::terminal_working_directory`] before spawning,
+    /// the `Open folder here` menu entry, and the shell's own refused `cd`, whose write failure
+    /// [`OnyxExplorer::send_terminal_input`] reports. Caching per generation would only shrink
+    /// the stall to once per output burst, which is still one blocking round trip inside a
+    /// frame while the shell is busy.
     fn adopt_terminal_reported_cwd(&mut self) -> bool {
         let Some(reported) = self.reported_terminal_cwd() else {
             return false;
         };
-        if !reported.is_dir() {
-            return false;
-        }
-        let key = normalize_folder_key(&reported);
-        let changed = self
-            .terminal_cwd
-            .as_deref()
-            .is_none_or(|cwd| normalize_folder_key(cwd) != key);
-        if changed {
-            self.terminal_cwd = Some(reported);
-        }
-        // A `cd` queued for the folder the shell already sits in has nothing left to do.
-        if self
-            .terminal_pending_cwd
-            .as_deref()
-            .is_some_and(|pending| normalize_folder_key(pending) == key)
-        {
-            self.terminal_pending_cwd = None;
-        }
-        changed
+        adopt_reported_folder(
+            &mut self.terminal_cwd,
+            &mut self.terminal_pending_cwd,
+            &reported,
+        )
     }
 
     /// Remembers the modifier keys for the pointer paths that cannot read the window.
@@ -1471,8 +1552,15 @@ impl OnyxExplorer {
             self.terminal_pending_cwd = None;
             return;
         }
+        if self.terminal_pending_folder() == Some(target.as_path()) {
+            // The same folder is already queued and the wake loop retries it: re-queueing it
+            // would only rewrite the hint the panel renders.
+            return;
+        }
         self.terminal_pending_cwd = Some(target);
-        self.try_apply_terminal_cwd(cx);
+        if self.try_apply_terminal_cwd() {
+            cx.notify();
+        }
     }
 
     /// Writes the pending `cd` once the shell may take one and the panel is not focused.
@@ -1483,22 +1571,28 @@ impl OnyxExplorer {
     /// current, but it cannot prove the shell sits at a prompt, so [`PromptState::Ready`] and
     /// [`PromptState::Unknown`] both wait for the quiet window and [`PromptState::Running`]
     /// never writes ([`terminal_cd_is_safe`]).
-    pub(super) fn try_apply_terminal_cwd(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether the panel has something new to show. A refused write returns `false` and
+    /// changes nothing, so the wake loop can treat a quiet tick as no work at all; anything that
+    /// moves [`OnyxExplorer::terminal_cwd`] or drops the queued folder - the folder the panel and
+    /// the "waits for the shell" hint render - returns `true`. The repaint itself is the caller's:
+    /// the tick folds this into its single `notify`.
+    fn try_apply_terminal_cwd(&mut self) -> bool {
         let Some(target) = self.terminal_pending_cwd.clone() else {
-            return;
+            return false;
         };
         if !self.config.terminal_follow_folder || !self.terminal_visible {
             self.terminal_pending_cwd = None;
-            return;
+            return true;
         }
         if self.terminal_has_focus {
             // Typing into the shell: wait until the keyboard is elsewhere.
-            return;
+            return false;
         }
         let idle = terminal_session_is_idle(self.terminal_last_output_at, Instant::now());
         if !terminal_cd_is_safe(self.terminal_prompt_state(), idle) {
             // The shell is running a command, or it is still printing and reports no prompt.
-            return;
+            return false;
         }
         let Some(shell) = self
             .terminal
@@ -1507,14 +1601,17 @@ impl OnyxExplorer {
             .map(TerminalSession::shell)
         else {
             self.terminal_pending_cwd = None;
-            return;
+            return true;
         };
         let command = terminal_cd_command(shell, &target);
-        self.write_terminal_input(command.as_bytes(), cx);
+        // A failed write is reported by the send itself; the folder bookkeeping moves either way
+        // and the panel has to repaint for it.
+        self.send_terminal_input(command.as_bytes());
         self.terminal_cwd = Some(target);
         self.terminal_pending_cwd = None;
         // The shell echoes the command, so treat it as busy again for the idle gate.
         self.terminal_last_output_at = Instant::now();
+        true
     }
 
     /// Drops the running shell and starts a fresh one in the active folder.
@@ -1552,25 +1649,74 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    /// Runs the shell's own clear command; cheaper than clearing the grid behind its back.
+    /// Clears the grid through the shell, under the same gate the typed `cd` uses.
+    ///
+    /// Clear is the second and last feature that writes without a keystroke, so it asks exactly
+    /// the question [`OnyxExplorer::try_apply_terminal_cwd`] asks: the keyboard is elsewhere, the
+    /// shell is not running a command, and it has been quiet for [`TERMINAL_IDLE_BEFORE_CD`].
+    /// Only then is `cls` / `Clear-Host` typed. A refused Clear never types a command at all -
+    /// `cls\r` handed to a running `npm run dev` is input, and `cls\r` appended to a half-typed
+    /// line runs that garbage - it either writes the redraw byte `Ctrl+L`, which a line editor
+    /// and a full-screen program handle as "redraw", or nothing ([`terminal_clear_route`]). The
+    /// status bar says which, so a Clear that did not clear is never silent.
+    ///
+    /// The screen *content* is not Onyx's to clear: [`TerminalSession::with_screen`] hands out an
+    /// immutable [`Screen`], so the grid behind the shell's back is not reachable from here -
+    /// hence the redraw byte rather than a local wipe.
     pub(crate) fn clear_terminal_screen(&mut self, cx: &mut Context<Self>) {
-        let Some((shell, scroll_offset)) = self.terminal.as_ref().map(|session| {
+        let Some((shell, scroll_offset, exited)) = self.terminal.as_ref().map(|session| {
             (
                 session.shell(),
                 session.with_screen(|screen| screen.scroll_offset()),
+                session.is_exited(),
             )
         }) else {
             return;
         };
         if scroll_offset > 0 {
+            // Scrolled back: the first Clear returns to the live line, as it always did.
             self.scroll_terminal_to_bottom(cx);
             return;
         }
-        let command = match shell {
-            ShellKind::Cmd => "cls\r",
-            ShellKind::PowerShell => "Clear-Host\r",
-        };
-        self.write_terminal_input(command.as_bytes(), cx);
+        if exited {
+            // Nothing can be written into a dead pipe, and claiming otherwise would be the one
+            // thing this panel is not allowed to do.
+            self.status_message =
+                Some("The shell has exited; restart it to clear the screen.".to_string());
+            cx.notify();
+            return;
+        }
+        let idle = terminal_session_is_idle(self.terminal_last_output_at, Instant::now());
+        let route = terminal_clear_route(
+            self.terminal_prompt_state(),
+            idle,
+            self.terminal_has_focus,
+            self.terminal_shell_reports_folder(),
+        );
+        match route {
+            TerminalClearRoute::ShellCommand => {
+                let command = terminal_clear_command(shell);
+                self.write_terminal_input(command.as_bytes(), cx);
+                // The shell echoes the command, so treat it as busy again for the idle gate.
+                self.terminal_last_output_at = Instant::now();
+                self.status_message = Some(format!("Cleared the screen with {}.", shell.label()));
+            }
+            TerminalClearRoute::Redraw => {
+                self.write_terminal_input(&[TERMINAL_REDRAW_BYTE], cx);
+                self.status_message = Some(
+                    "The shell is busy or holds the keyboard, so Onyx sent Ctrl+L instead of a \
+                     clear command."
+                        .to_string(),
+                );
+            }
+            TerminalClearRoute::HoldBack => {
+                self.status_message = Some(
+                    "The shell holds the keyboard, and a redraw byte would land in the line being \
+                     typed; nothing was written."
+                        .to_string(),
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -1672,6 +1818,94 @@ pub(crate) fn terminal_cd_command(shell: ShellKind, path: &Path) -> String {
 #[must_use]
 fn terminal_cursor_blinks(focused: bool, shell_alive: bool, reduce_motion: bool) -> bool {
     focused && shell_alive && !reduce_motion
+}
+
+/// Applies one `OSC 7` report to the panel's folder bookkeeping, without touching the filesystem.
+///
+/// `reported` is adopted as it stands; see
+/// [`OnyxExplorer::adopt_terminal_reported_cwd`] for why this path must not call `is_dir()`.
+/// Returns whether anything the panel renders changed: the recorded folder moved, or a `cd`
+/// queued for exactly that folder was dropped because the shell already sits there (the
+/// "waits for the shell" hint disappears).
+#[must_use]
+fn adopt_reported_folder(
+    cwd: &mut Option<PathBuf>,
+    pending: &mut Option<PathBuf>,
+    reported: &Path,
+) -> bool {
+    let key = normalize_folder_key(reported);
+    let moved = cwd
+        .as_deref()
+        .is_none_or(|current| normalize_folder_key(current) != key);
+    if moved {
+        *cwd = Some(reported.to_path_buf());
+    }
+    let queued_done = pending
+        .as_deref()
+        .is_some_and(|queued| normalize_folder_key(queued) == key);
+    if queued_done {
+        *pending = None;
+    }
+    moved || queued_done
+}
+
+/// The clear command of `shell`, terminated by the carriage return a keystroke would add.
+///
+/// `cls` is a `cmd.exe` builtin and `Clear-Host` PowerShell's function for the same thing; both
+/// clear the scrollback of the console they run in, which is what makes them cheaper than
+/// repainting a grid the shell would overwrite on its next line anyway.
+#[must_use]
+fn terminal_clear_command(shell: ShellKind) -> String {
+    match shell {
+        ShellKind::Cmd => "cls\r".to_string(),
+        ShellKind::PowerShell => "Clear-Host\r".to_string(),
+    }
+}
+
+/// What Clear may do with the shell, given the same inputs the `cd` gate reads.
+///
+/// - The shell's own clear command needs the *whole* `cd` gate to pass: the panel is not holding
+///   the keyboard and [`terminal_cd_is_safe`] agrees, i.e. no command is running and the screen
+///   has been quiet for [`TERMINAL_IDLE_BEFORE_CD`]. That is the fix for a Clear that typed
+///   `cls\r` into whatever happened to be reading stdin.
+/// - The redraw byte `Ctrl+L` needs no such promise, because it is not a command line: a
+///   full-screen program repaints on it, and PowerShell's line editor binds it to `ClearScreen`,
+///   which clears the screen and keeps the line the user has typed so far. It is written
+///   whenever the refusal cannot be about a split prompt line - a command is running
+///   ([`PromptState::Running`]), or the shell is one whose line editor survives the byte
+///   (`redraw_keeps_prompt_line`).
+/// - Otherwise nothing is written. That is the `cmd.exe` case with the keyboard in the panel and
+///   no command running: `cmd.exe` has no line editor of its own, so a form feed would be
+///   inserted into the half-typed command line and could end up inside the command the user
+///   runs. A Clear that writes nothing and says so is better than one that corrupts input.
+#[must_use]
+fn terminal_clear_route(
+    prompt: PromptState,
+    idle: bool,
+    focused: bool,
+    redraw_keeps_prompt_line: bool,
+) -> TerminalClearRoute {
+    if !focused && terminal_cd_is_safe(prompt, idle) {
+        return TerminalClearRoute::ShellCommand;
+    }
+    if prompt == PromptState::Running || redraw_keeps_prompt_line {
+        return TerminalClearRoute::Redraw;
+    }
+    TerminalClearRoute::HoldBack
+}
+
+/// Whether `shell` is started with Onyx's prompt hook, so it reports its own folder.
+///
+/// Only PowerShell is spawned with `POWERSHELL_PROMPT_HOOK` (`ShellKind::command` in
+/// `onyx-terminal`): it overrides the `prompt` function to emit `OSC 7` and `OSC 133`.
+/// `cmd.exe` has no prompt function to override and a `PROMPT` that can only print literal text,
+/// so it reports neither its folder nor its prompt state and Onyx has to guess.
+///
+/// The same session is the one whose line editor binds `Ctrl+L` to `ClearScreen` without throwing
+/// away the typed line, which is why [`terminal_clear_route`] asks the same question.
+#[must_use]
+fn terminal_shell_has_prompt_hook(shell: ShellKind) -> bool {
+    matches!(shell, ShellKind::PowerShell)
 }
 
 /// Whether the shell has been quiet long enough for a `cd` to be safe.
@@ -1980,5 +2214,111 @@ mod tests {
         // A running command never gets a `cd`, however quiet it has been.
         assert!(!terminal_cd_is_safe(PromptState::Running, false));
         assert!(!terminal_cd_is_safe(PromptState::Running, true));
+    }
+
+    #[test]
+    fn clear_types_a_command_only_under_the_very_gate_the_cd_uses() {
+        // Whatever the prompt state, the quiet window and the keyboard, Clear types the shell's
+        // own clear command exactly when the `cd` gate would authorise a write - and never into
+        // a shell that holds the keyboard.
+        for prompt in [
+            PromptState::Ready,
+            PromptState::Unknown,
+            PromptState::Running,
+        ] {
+            for idle in [false, true] {
+                for focused in [false, true] {
+                    for hook in [false, true] {
+                        let route = terminal_clear_route(prompt, idle, focused, hook);
+                        let cd_may_write = !focused && terminal_cd_is_safe(prompt, idle);
+                        assert_eq!(
+                            route == TerminalClearRoute::ShellCommand,
+                            cd_may_write,
+                            "{prompt:?}, idle {idle}, focused {focused}, hook {hook}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_clear_writes_a_redraw_or_nothing_but_never_a_command() {
+        // A running command has stdin it may answer to: the redraw byte goes to the program.
+        assert_eq!(
+            terminal_clear_route(PromptState::Running, false, false, false),
+            TerminalClearRoute::Redraw
+        );
+        assert_eq!(
+            terminal_clear_route(PromptState::Running, true, true, false),
+            TerminalClearRoute::Redraw
+        );
+        // PowerShell's line editor survives the byte, so even with the keyboard in the panel a
+        // redraw clears the screen and keeps the half-typed line.
+        assert_eq!(
+            terminal_clear_route(PromptState::Ready, true, true, true),
+            TerminalClearRoute::Redraw
+        );
+        // A busy screen on a shell that reports its folder: redraw rather than a command.
+        assert_eq!(
+            terminal_clear_route(PromptState::Ready, false, false, true),
+            TerminalClearRoute::Redraw
+        );
+        // cmd.exe at a prompt with the keyboard in the panel: cmd has no line editor of its own,
+        // so a form feed could land inside the command the user is typing. Nothing is written.
+        assert_eq!(
+            terminal_clear_route(PromptState::Unknown, true, true, false),
+            TerminalClearRoute::HoldBack
+        );
+        assert_eq!(
+            terminal_clear_route(PromptState::Unknown, false, true, false),
+            TerminalClearRoute::HoldBack
+        );
+    }
+
+    #[test]
+    fn a_clear_command_matches_the_shell_it_is_written_to() {
+        assert_eq!(terminal_clear_command(ShellKind::Cmd), "cls\r");
+        assert_eq!(
+            terminal_clear_command(ShellKind::PowerShell),
+            "Clear-Host\r"
+        );
+        // The redraw byte is a form feed, and carries no carriage return that could run anything.
+        assert_eq!(TERMINAL_REDRAW_BYTE, 0x0C);
+    }
+
+    #[test]
+    fn only_the_shell_with_the_prompt_hook_can_report_its_folder() {
+        // PowerShell is spawned with `POWERSHELL_PROMPT_HOOK`, which is what reports `OSC 7`.
+        assert!(terminal_shell_has_prompt_hook(ShellKind::PowerShell));
+        // cmd.exe has no prompt function to override: its badge only knows where Onyx sent it.
+        assert!(!terminal_shell_has_prompt_hook(ShellKind::Cmd));
+    }
+
+    #[test]
+    fn a_reported_folder_is_adopted_without_asking_the_filesystem() {
+        // `Q:` is not a drive on a test machine and stands for the share that does not answer:
+        // the report is adopted as it stands, because a `is_dir()` on this path is exactly the
+        // SMB stall that used to sit in the frame path.
+        let reported = Path::new(r"Q:\share\gone");
+        let mut cwd = Some(PathBuf::from(r"C:\elsewhere"));
+        // The queued `cd` targets the folder the shell now reports.
+        let mut pending = Some(PathBuf::from(r"Q:\share\gone"));
+        assert!(adopt_reported_folder(&mut cwd, &mut pending, reported));
+        assert_eq!(cwd.as_deref(), Some(reported));
+        // The queued `cd` is dropped: the shell is there, nothing left to type.
+        assert_eq!(pending, None);
+        // A second report of the same folder changes nothing, so the wake loop stays quiet.
+        assert!(!adopt_reported_folder(&mut cwd, &mut pending, reported));
+        // A queued folder the shell now sits in is dropped even when the record did not move.
+        let mut cwd = Some(PathBuf::from(r"C:\same"));
+        let mut pending = Some(PathBuf::from(r"c:\SAME\"));
+        assert!(adopt_reported_folder(
+            &mut cwd,
+            &mut pending,
+            Path::new(r"C:\same")
+        ));
+        assert_eq!(pending, None);
+        assert_eq!(cwd.as_deref(), Some(Path::new(r"C:\same")));
     }
 }

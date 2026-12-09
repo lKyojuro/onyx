@@ -623,8 +623,15 @@ pub struct OnyxExplorer {
     /// Human readable spawn/write failure, shown instead of the grid.
     pub(crate) terminal_error: Option<String>,
     /// Folder the running shell was started in, shown in the panel header.
+    ///
+    /// For a shell with the prompt hook this is also where the shell *is*
+    /// ([`OnyxExplorer::terminal_shell_reports_folder`]); for `cmd.exe` it is only the folder
+    /// Onyx last sent it to, because a `cd` typed by hand moves the shell without telling Onyx.
     pub(crate) terminal_cwd: Option<PathBuf>,
     /// Folder the shell still has to move to; set while a `cd` has to wait.
+    ///
+    /// Read through [`OnyxExplorer::terminal_pending_folder`], which is what the panel shows as
+    /// a "waits for the shell" hint: without it a queued `cd` behind a chatty shell is invisible.
     terminal_pending_cwd: Option<PathBuf>,
     /// When the shell last produced output, for the idle gate before writing a `cd`.
     terminal_last_output_at: Instant,

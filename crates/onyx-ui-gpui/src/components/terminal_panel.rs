@@ -12,8 +12,24 @@
 //! helpers below ([`group_row_runs`], [`TerminalPalette::for_theme`], [`run_colors`],
 //! [`terminal_size_for_panel`], [`TerminalCellMetrics`], [`terminal_cell_at`],
 //! [`terminal_snap_to_glyph`], [`terminal_selection_text`], [`terminal_painted_span`],
-//! [`classify_terminal_key`], [`terminal_menu_items`]) so it is unit tested instead of clicked
-//! through.
+//! [`classify_terminal_key`], [`classify_terminal_selection_key`], [`terminal_menu_items`],
+//! [`TerminalHeaderLayout`], [`split_run_at_column`], [`terminal_selection_slice_in`]) so it is
+//! unit tested instead of clicked through.
+//!
+//! # The keyboard belongs to the shell
+//!
+//! The panel claims only the chords a Windows Terminal user expects it to: `Ctrl+Shift+C`
+//! copies, `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` paste, `Ctrl+Shift+A` selects the screen
+//! and `Ctrl+plus` / `Ctrl+minus` / `Ctrl+0` zoom. Everything else - `Ctrl+C` as `SIGINT`,
+//! `Ctrl+A` as readline's line start, `Ctrl+D`, `Tab`, plain `Escape` - is the shell's.
+//!
+//! Beyond that table, three chords are the panel's own and none of them takes a key a shell
+//! program needs. Handing the keyboard back to the file list moved off `Escape` onto
+//! [`TERMINAL_RELEASE_FOCUS_SHORTCUT`] ([`is_terminal_release_focus_key`]), so `vim` can leave
+//! insert mode and `less` can close its help. The other two read the selection and are
+//! classified by [`classify_terminal_selection_key`] in front of the table above: with a
+//! selection `Ctrl+C` copies it and `Escape` drops it, and without one both keys reach the
+//! shell.
 //!
 //! # Columns, not characters
 //!
@@ -33,12 +49,16 @@
 //!
 //! # Selection, clipboard and the panel's own menu
 //!
-//! Text selection is a pair of grid cells ([`TerminalSelection`]) painted as one rect per
-//! selected row inside that row, so the grid keeps its one-element-per-line layout with grouped
-//! style runs. The pointer maps to a cell through [`terminal_cell_at`], fed with the origin of
-//! cell `(0, 0)` that the painted rows report every frame. Copy turns the cells into text with
-//! [`terminal_selection_text`] and paste hands clipboard text to `onyx_terminal::encode_paste`,
-//! both decided here rather than in the panel's paint code.
+//! Text selection is a pair of grid cells ([`TerminalSelection`]) painted into the runs it
+//! covers, so the grid keeps its one-element-per-line layout with grouped style runs. The rect
+//! of a slice sits *inside* the run that owns those columns: above the run's own background, so
+//! a selection stays visible on coloured output (`git diff`, `bat`), and below the run's text,
+//! so the glyphs stay fully opaque. The columns a selection covers past the end of the written
+//! text have no run to live in and are painted as a row-level rect. The pointer maps to a cell
+//! through [`terminal_cell_at`], fed with the origin of cell `(0, 0)` that the painted rows
+//! report every frame. Copy turns the cells into text with [`terminal_selection_text`] and
+//! paste hands clipboard text to `onyx_terminal::encode_paste`, both decided here rather than in
+//! the panel's paint code.
 //!
 //! Every press, move and release on the grid is *also* forwarded to the explorer's pointer
 //! router (`terminal_pointer_press` / `terminal_pointer_move` / `terminal_pointer_release`),
@@ -58,15 +78,16 @@
 //! [`Screen`]: onyx_terminal::Screen
 
 use crate::components::tooltip::with_tooltip;
-use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
+use crate::components::{ClickHandler, FluentButtonProps, fluent_button};
 use crate::explorer::OnyxExplorer;
 use crate::icons::{OnyxGlyph, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_SM};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_PILL, RADIUS_SM};
 use gpui_kit::{
-    AnyElement, Context, Font, FontFallbacks, FontFeatures, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
-    anchored, deferred, div, point, prelude::FluentBuilder, px, rgb, transparent_black,
+    AnyElement, ClickEvent, Context, Font, FontFallbacks, FontFeatures, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Role, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, Window, anchored, deferred, div, point, prelude::FluentBuilder, px, rgb,
+    transparent_black,
 };
 use onyx_config::{TerminalDock, TerminalFontFamily};
 use onyx_terminal::grid::CellWidth;
@@ -94,6 +115,24 @@ pub const TERMINAL_CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const TERMINAL_CELL_WIDTH_ESTIMATE: f32 = 7.5;
 /// Height of the panel header chrome.
 pub const TERMINAL_HEADER_HEIGHT: f32 = 34.0;
+/// Panel width below which the header switches to its compact layout, the one that survives
+/// [`onyx_config::MIN_TERMINAL_WIDTH`].
+///
+/// The full row carries the shell's name, the folder badge and four buttons; at 240 px that
+/// adds up to more than the panel has, and the row's only shrinkable child (the badge) was
+/// squeezed to nothing while the buttons clipped. Below this width the shell's name moves into
+/// the icon's tooltip and the two shell commands move into the overflow menu, which leaves the
+/// folder the room it needs to stay readable.
+pub const TERMINAL_HEADER_COMPACT_WIDTH: f32 = 320.0;
+/// The chord that toggles the whole panel, spelled once so tooltips, key shortcuts and hints
+/// cannot drift apart into the two different spellings the panel used to mix.
+pub const TERMINAL_TOGGLE_SHORTCUT: &str = "Ctrl+`";
+/// The chord that hands the keyboard back to the file list.
+///
+/// It used to be plain `Escape`, which meant the shell never saw one: `vim` stayed in insert
+/// mode and `less` never closed its help. `Ctrl+Shift+Escape` is out of the way of every shell
+/// program and of Windows Terminal's own chords.
+pub const TERMINAL_RELEASE_FOCUS_SHORTCUT: &str = "Ctrl+Shift+Escape";
 /// Height of the "(process exited)" footer.
 pub const TERMINAL_EXIT_FOOTER_HEIGHT: f32 = 22.0;
 /// Horizontal padding around the cell grid.
@@ -346,6 +385,141 @@ fn painted_cells(cells: &[Cell]) -> &[Cell] {
         }
     }
     cells.get(..end).unwrap_or(&[])
+}
+
+/// One painted piece of a [`TerminalRun`]: the run's text, cut where a block cursor sits.
+///
+/// A run paints as one text element, which cannot show a block cursor: the cursor has to invert
+/// exactly one cell of it. So the run is cut into at most three pieces - before the cursor cell,
+/// the cursor cell itself, and after it - and only the middle one is painted with its
+/// foreground and background swapped. Without a cursor on the run there is one piece and the
+/// run paints exactly as it always did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalRunPiece {
+    /// Text of the piece, which is one character for a cursor piece.
+    pub text: SharedString,
+    /// Style of the cells the piece came from, before the cursor's inversion.
+    pub style: TerminalRunStyle,
+    /// Columns the piece covers, which is what the row's box arithmetic adds up.
+    pub columns: u16,
+    /// Whether this piece is the cell a block cursor sits on, and is painted inverted.
+    pub cursor: bool,
+}
+
+/// Columns one character of run text covers: 2 for a wide glyph, 1 for anything else.
+///
+/// A continuation column carries no character of its own - [`group_row_runs`] never puts one in
+/// a run's text - so it cannot occur here.
+fn char_columns(ch: char) -> u16 {
+    match onyx_terminal::grid::char_width(ch) {
+        CellWidth::Wide => 2,
+        _ => 1,
+    }
+}
+
+/// Cuts `run` into pieces so the cell under a block cursor can be painted inverted.
+///
+/// `run_start` is the run's first grid column and `cursor` the column the block cursor sits on,
+/// if it sits on this row at all. A cursor that is outside the run leaves it whole - one piece,
+/// painted exactly as before - and a cursor on the second column of a wide glyph inverts that
+/// glyph rather than half a cell.
+///
+/// The pieces always add up to `run.columns`: the caller lays the row out by adding them, so a
+/// split that would not add up is dropped and the run painted whole.
+#[must_use]
+pub fn split_run_at_column(
+    run: &TerminalRun,
+    run_start: u16,
+    cursor: Option<u16>,
+) -> Vec<TerminalRunPiece> {
+    let whole = |run: &TerminalRun| {
+        vec![TerminalRunPiece {
+            text: run.text.clone(),
+            style: run.style,
+            columns: run.columns,
+            cursor: false,
+        }]
+    };
+    let Some(cursor) = cursor.filter(|column| *column >= run_start) else {
+        return whole(run);
+    };
+
+    let mut before = String::new();
+    let mut before_columns: u16 = 0;
+    let mut cursor_text = String::new();
+    let mut cursor_columns: u16 = 0;
+    let mut after = String::new();
+    let mut after_columns: u16 = 0;
+    let mut columns: u16 = 0;
+    for ch in run.text.chars() {
+        let width = char_columns(ch);
+        let start = run_start.saturating_add(columns);
+        if cursor_text.is_empty() && cursor < start.saturating_add(width) {
+            cursor_text.push(ch);
+            cursor_columns = width;
+        } else if cursor_text.is_empty() {
+            before.push(ch);
+            before_columns = before_columns.saturating_add(width);
+        } else {
+            after.push(ch);
+            after_columns = after_columns.saturating_add(width);
+        }
+        columns = columns.saturating_add(width);
+    }
+    if cursor_text.is_empty()
+        || cursor_columns
+            .saturating_add(before_columns)
+            .saturating_add(after_columns)
+            != run.columns
+    {
+        return whole(run);
+    }
+
+    let mut pieces = Vec::with_capacity(3);
+    if !before.is_empty() {
+        pieces.push(TerminalRunPiece {
+            text: before.into(),
+            style: run.style,
+            columns: before_columns,
+            cursor: false,
+        });
+    }
+    pieces.push(TerminalRunPiece {
+        text: cursor_text.into(),
+        style: run.style,
+        columns: cursor_columns,
+        cursor: true,
+    });
+    if !after.is_empty() {
+        pieces.push(TerminalRunPiece {
+            text: after.into(),
+            style: run.style,
+            columns: after_columns,
+            cursor: false,
+        });
+    }
+    pieces
+}
+
+/// The slice of `[first, last)` that a run covering `run_columns` columns from `run_start`
+/// covers, in columns relative to that run.
+///
+/// A selection is one rect per run, painted inside the run so it lands above the run's own
+/// background and below its text. `None` means the run is not selected at all.
+#[must_use]
+pub fn terminal_selection_slice_in(
+    run_start: u16,
+    run_columns: u16,
+    selection: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    let (first, last) = selection?;
+    let run_end = run_start.saturating_add(run_columns);
+    let start = first.max(run_start);
+    let end = last.min(run_end);
+    if start >= end {
+        return None;
+    }
+    Some((start - run_start, end - run_start))
 }
 
 /// Number of ANSI colours derived from the Onyx theme. Indices `16..=255` keep the xterm cube
@@ -643,6 +817,22 @@ pub fn run_colors(style: TerminalRunStyle, palette: TerminalPalette) -> (Hsla, H
 /// Whether a run paints a background of its own.
 fn run_paints_background(style: TerminalRunStyle) -> bool {
     style.bg != Color::Default || style.inverse
+}
+
+/// Foreground, background and "paints a background" for one painted piece of a run.
+///
+/// A piece under a block cursor is *inverted*: the resolved foreground and background swap, and
+/// the cell always paints that background, so the block is a solid pair of the run's own colours
+/// with the glyph still readable inside it. The previous implementation laid a 55%-opacity block
+/// over the character, which dimmed exactly the glyph the user was looking at.
+#[must_use]
+pub fn piece_colors(piece: &TerminalRunPiece, palette: TerminalPalette) -> (Hsla, Hsla, bool) {
+    let (fg, bg) = run_colors(piece.style, palette);
+    if piece.cursor {
+        (bg, fg, true)
+    } else {
+        (fg, bg, run_paints_background(piece.style))
+    }
 }
 
 // ---- Selection geometry and text ------------------------------------------------
@@ -1000,13 +1190,15 @@ pub fn terminal_paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// What the panel does with one keystroke that reaches it while it has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKeyAction {
-    /// Copy the selected cells to the clipboard (`Ctrl+Shift+C`).
+    /// Copy the selected cells to the clipboard (`Ctrl+Shift+C`, and `Ctrl+C` while something
+    /// is selected - see [`classify_terminal_selection_key`]).
     Copy,
     /// Paste the clipboard into the shell (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`).
     Paste,
-    /// Select the visible screen (`Ctrl+A`).
+    /// Select the visible screen (`Ctrl+Shift+A`).
     SelectAll,
-    /// Drop the selection before anything else happens (`Escape`).
+    /// Drop the selection instead of sending the key on (`Escape` while something is
+    /// selected - see [`classify_terminal_selection_key`]).
     ClearSelection,
     /// One zoom step up (`Ctrl+=`, `Ctrl++`, `Ctrl+plus`).
     ZoomIn,
@@ -1014,11 +1206,18 @@ pub enum TerminalKeyAction {
     ZoomOut,
     /// Back to the default font size (`Ctrl+0`).
     ZoomReset,
-    /// Everything else: the keystroke belongs to the shell, including `Ctrl+C` (SIGINT).
+    /// Everything else: the keystroke belongs to the shell, including `Ctrl+C` (SIGINT),
+    /// `Ctrl+A` (readline's line start) and plain `Escape`.
     SendToShell,
 }
 
-/// The action a keystroke maps to inside the terminal panel.
+/// The action a keystroke maps to inside the terminal panel, for every chord that means the
+/// same thing whether or not the grid has a selection.
+///
+/// The chords that do depend on a selection are not in this table: `Escape` and `Ctrl+C` are
+/// classified by [`classify_terminal_selection_key`], which the panel asks first, and which
+/// hands them back here (where they fall through to [`TerminalKeyAction::SendToShell`]) when
+/// nothing is selected.
 ///
 /// `character_input` is the platform's `prefer_character_input`: when it is set the keystroke
 /// is a *character* the layout produced (AltGr on a German keyboard reports Ctrl+Alt there),
@@ -1036,9 +1235,6 @@ pub fn classify_terminal_key(
         return TerminalKeyAction::SendToShell;
     }
     let key = key.to_ascii_lowercase();
-    if key == "escape" {
-        return TerminalKeyAction::ClearSelection;
-    }
     if alt {
         // Alt chords are ESC-prefixed input for the shell (or Onyx shortcuts), never these.
         return TerminalKeyAction::SendToShell;
@@ -1047,7 +1243,9 @@ pub fn classify_terminal_key(
         "c" if ctrl && shift => TerminalKeyAction::Copy,
         "v" if ctrl => TerminalKeyAction::Paste,
         "insert" if shift && !ctrl => TerminalKeyAction::Paste,
-        "a" if ctrl && !shift => TerminalKeyAction::SelectAll,
+        // Plain `Ctrl+A` is readline's line start, so selecting the screen needs Shift - the
+        // same split Windows Terminal makes.
+        "a" if ctrl && shift => TerminalKeyAction::SelectAll,
         // Zoom, the way Windows Terminal spells it: the plus may arrive as the shifted equals
         // key, as a `+` character, or as the numeric keypad's own `add` key.
         "=" | "+" | "plus" | "add" if ctrl => TerminalKeyAction::ZoomIn,
@@ -1055,6 +1253,65 @@ pub fn classify_terminal_key(
         "0" if ctrl && !shift => TerminalKeyAction::ZoomReset,
         _ => TerminalKeyAction::SendToShell,
     }
+}
+
+/// The action of a keystroke that only means something while the grid has a selection.
+///
+/// Two chords follow the selection, the way they do in Windows Terminal:
+///
+/// - `Ctrl+C` copies the selected cells when there are any, and is `SIGINT` (`^C` to the shell)
+///   when there are not. The panel used to require `Ctrl+Shift+C` and always send `^C` for the
+///   plain chord, so the copy shortcut every other Windows application honours did nothing.
+/// - `Escape` drops the selection when there is one, and otherwise belongs to the shell - it is
+///   the one key `vim` needs to leave insert mode and `less` to close its help. The panel used
+///   to swallow every `Escape` and hand the keyboard back to the file list, so a shell program
+///   never saw one; [`TERMINAL_RELEASE_FOCUS_SHORTCUT`] does that now.
+///
+/// `None` means the chord is not the selection's: the caller then asks
+/// [`classify_terminal_key`], which owns every chord whose meaning does not change with the
+/// selection. Only [`TerminalKeyAction::Copy`] and [`TerminalKeyAction::ClearSelection`] can come
+/// out of this function.
+#[must_use]
+pub fn classify_terminal_selection_key(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    character_input: bool,
+    has_selection: bool,
+) -> Option<TerminalKeyAction> {
+    if !has_selection || character_input || alt {
+        // Nothing selected, nothing to drop or copy; and a character the layout produced
+        // (AltGr) is text even when something is selected.
+        return None;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        // `Ctrl+Escape` and `Shift+Escape` are the shell's; only the bare key drops a selection.
+        "escape" if !ctrl && !shift => Some(TerminalKeyAction::ClearSelection),
+        // `Ctrl+Shift+C` is in the other table: it copies with or without a selection.
+        "c" if ctrl && !shift => Some(TerminalKeyAction::Copy),
+        _ => None,
+    }
+}
+
+/// Whether this keystroke hands the keyboard back to the file list
+/// ([`TERMINAL_RELEASE_FOCUS_SHORTCUT`]).
+#[must_use]
+pub fn is_terminal_release_focus_key(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    character_input: bool,
+) -> bool {
+    !character_input && ctrl && !alt && shift && key.eq_ignore_ascii_case("escape")
+}
+
+/// [`TERMINAL_TOGGLE_SHORTCUT`] as running text, for hints and descriptions: the chord in
+/// parentheses, ready to follow the sentence it belongs to.
+#[must_use]
+pub fn terminal_toggle_shortcut_hint() -> String {
+    format!("({TERMINAL_TOGGLE_SHORTCUT})")
 }
 
 /// One entry of the panel's own context menu.
@@ -1215,6 +1472,35 @@ pub(crate) fn terminal_font(family: TerminalFontFamily) -> Font {
     }
 }
 
+/// What the panel header shows at the width it has.
+///
+/// The header row holds the shell's name, the folder badge and up to four buttons, and only the
+/// badge can give way: the buttons are `flex_shrink_0` and the panel clips its overflow, so at
+/// [`onyx_config::MIN_TERMINAL_WIDTH`] the buttons were cut off and the folder - squeezed to
+/// nothing - disappeared. The compact layout gives the folder the row instead: the shell's name
+/// survives as the icon's tooltip and the two shell commands move into the overflow menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalHeaderLayout {
+    /// Whether the shell's name is spelled out next to the icon; without it the icon carries
+    /// the name in its tooltip.
+    pub shell_label: bool,
+    /// Whether `Clear` and `Restart` live in the overflow menu rather than in the row.
+    pub collapsed_actions: bool,
+}
+
+impl TerminalHeaderLayout {
+    /// The layout for a panel `panel_w` pixels wide.
+    #[must_use]
+    pub fn for_width(panel_w: f32) -> Self {
+        // A NaN width is not wider than the threshold either, so it lands here too.
+        let compact = panel_w < TERMINAL_HEADER_COMPACT_WIDTH || panel_w.is_nan();
+        Self {
+            shell_label: !compact,
+            collapsed_actions: compact,
+        }
+    }
+}
+
 /// Renders the bottom-docked terminal panel, or `None` while it is hidden or docked to a
 /// side.
 ///
@@ -1280,7 +1566,9 @@ fn build_terminal_panel(
         })
         .role(Role::Group)
         .aria_label("Terminal")
-        .aria_description("Embedded shell for the active folder. Escape returns to the file list.")
+        .aria_description(format!(
+            "Embedded shell for the active folder. {TERMINAL_RELEASE_FOCUS_SHORTCUT} returns to the file list; Escape is sent to the shell, and clears a selection first."
+        ))
         .relative()
         .flex()
         .flex_col()
@@ -1315,6 +1603,53 @@ fn build_terminal_panel(
             cx.stop_propagation();
         }))
         .on_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
+            // The panel's listener runs during the bubble phase of the focused node, before the
+            // explorer root's handler, so the chords decided here never reach the file panes.
+            //
+            // `Ctrl+Shift+Escape` hands the keyboard back to the file list, `Escape` drops a
+            // selection when there is one, and `Ctrl+C` copies one instead of signalling the
+            // shell. Everything else - plain `Escape` and `Ctrl+C` included, which is what `vim`
+            // and `less` live on - is delegated, so the shell's own chords are untouched.
+            //
+            // An open context menu keeps the keyboard for itself, so a click-opened menu does
+            // not lose its `Escape` and arrow keys to this.
+            let modifiers = &ev.keystroke.modifiers;
+            let key = ev.keystroke.key.as_str();
+            let character_input = ev.prefer_character_input;
+            if explorer.terminal_menu.is_none() {
+                if is_terminal_release_focus_key(
+                    key,
+                    modifiers.control,
+                    modifiers.alt,
+                    modifiers.shift,
+                    character_input,
+                ) {
+                    explorer.release_terminal_focus(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let action = classify_terminal_selection_key(
+                    key,
+                    modifiers.control,
+                    modifiers.alt,
+                    modifiers.shift,
+                    character_input,
+                    explorer.terminal_selection.is_some(),
+                );
+                match action {
+                    Some(TerminalKeyAction::Copy) => {
+                        explorer.copy_terminal_selection(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some(TerminalKeyAction::ClearSelection) => {
+                        explorer.clear_terminal_selection(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             explorer.handle_terminal_key_down(ev, window, cx);
         }))
         .child(render_terminal_header(explorer, theme, cx))
@@ -1327,6 +1662,14 @@ fn build_terminal_panel(
     Some(panel.into_any_element())
 }
 
+/// The panel header: the shell's name, the folder it runs in, and the panel's own buttons.
+///
+/// At [`TERMINAL_HEADER_COMPACT_WIDTH`] the row runs out of room (see
+/// [`TerminalHeaderLayout`]): the name moves into the icon's tooltip, the folder keeps a
+/// head-ellipsized path - the leaf is the part worth reading - with the whole path in a
+/// tooltip, and `Clear` and `Restart` move into the overflow menu. That menu is the panel's own
+/// context menu, which already carries both commands and is mounted above the dock by the
+/// explorer root, so a squeezed dock cannot clip it.
 fn render_terminal_header(
     explorer: &OnyxExplorer,
     theme: OnyxTheme,
@@ -1340,6 +1683,34 @@ fn render_terminal_header(
         || explorer.active_directory().display().to_string(),
         |path| path.display().to_string(),
     );
+    let layout = TerminalHeaderLayout::for_width(explorer.terminal_panel_box().0);
+    let has_shell = explorer.terminal.is_some();
+
+    // The icon stands for the panel. In the compact layout it is also the only place the
+    // shell's name survives, so it carries the name in a tooltip there.
+    let icon = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(render_glyph(
+            OnyxGlyph::Terminal,
+            px(14.0),
+            theme.text_secondary(),
+        ));
+    let icon = if layout.shell_label {
+        icon.into_any_element()
+    } else {
+        // Without the label the icon is the only thing naming the shell, so it says the name to
+        // a screen reader as well as in its tooltip.
+        with_tooltip(
+            icon.id("onyx-terminal-shell-icon").aria_label(shell_label),
+            shell_label,
+            None,
+            theme,
+        )
+        .into_any_element()
+    };
 
     let mut header = div()
         .id("onyx-terminal-header")
@@ -1357,83 +1728,66 @@ fn render_terminal_header(
         .bg(theme.bg_surface_alt())
         .border_b_1()
         .border_color(theme.border_subtle())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(render_glyph(
-                    OnyxGlyph::Terminal,
-                    px(14.0),
-                    theme.text_secondary(),
-                )),
-        )
-        .child(
+        .child(icon);
+
+    if layout.shell_label {
+        header = header.child(
             div()
                 .flex_shrink_0()
                 .text_size(FONT_SM)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary())
                 .child(shell_label),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .rounded(RADIUS_SM)
-                .px(px(6.0))
-                .py(px(2.0))
-                .bg(theme.bg_badge())
-                .text_size(FONT_XS)
-                .text_color(theme.text_muted())
-                .whitespace_nowrap()
-                .child(cwd),
         );
+    }
+
+    // The folder the shell runs in. It is the row's only shrinkable child, so it is also the
+    // one that gives way: it head-ellipsizes instead of pushing the buttons out of the panel,
+    // and its tooltip holds the path the row could not show.
+    header = header.child(with_tooltip(
+        div()
+            .id("onyx-terminal-cwd")
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_start()
+            .rounded(RADIUS_SM)
+            .px(px(6.0))
+            .py(px(2.0))
+            .bg(theme.bg_badge())
+            .text_size(FONT_XS)
+            .text_color(theme.text_muted())
+            .child(cwd.clone()),
+        cwd,
+        None,
+        theme,
+    ));
 
     if explorer.terminal_rows_cache.scroll_offset > 0 {
-        header = header.child(with_tooltip(
-            fluent_chip(
-                "terminal-scroll-bottom".into(),
-                "Latest",
-                false,
-                true,
-                theme,
-                Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                    explorer.scroll_terminal_to_bottom(cx);
-                }))),
-            )
-            .aria_label("Scroll to the latest terminal output"),
+        header = header.child(render_terminal_action_chip(
+            "terminal-scroll-bottom",
+            "Latest",
+            "Scroll to the latest terminal output",
             "Jump to the latest output",
-            None,
             theme,
+            Box::new(cx.listener(|explorer, _, _, cx| {
+                explorer.scroll_terminal_to_bottom(cx);
+            })),
         ));
     }
 
-    if explorer.terminal.is_some() {
-        header = header.child(with_tooltip(
-            fluent_chip(
-                "terminal-clear".into(),
-                "Clear",
-                false,
-                true,
-                theme,
-                Some(Box::new(cx.listener(|explorer, _, _, cx| {
-                    explorer.clear_terminal_screen(cx);
-                }))),
-            )
-            .aria_label("Clear the terminal screen"),
+    if has_shell && !layout.collapsed_actions {
+        header = header.child(render_terminal_action_chip(
+            "terminal-clear",
+            "Clear",
+            "Clear the terminal screen",
             "Clear the screen",
-            None,
             theme,
+            Box::new(cx.listener(|explorer, _, _, cx| {
+                explorer.clear_terminal_screen(cx);
+            })),
         ));
-    }
-
-    if explorer.terminal.is_some() {
         // A command can move the shell somewhere the UI cannot see; this drops it and starts a
         // fresh process in the folder the user is browsing.
         header = header.child(with_tooltip(
@@ -1454,6 +1808,37 @@ fn render_terminal_header(
             )
             .aria_label("Restart the shell in the active folder"),
             "Restart shell here (clears scrollback)",
+            None,
+            theme,
+        ));
+    }
+
+    if has_shell && layout.collapsed_actions {
+        header = header.child(with_tooltip(
+            fluent_button(
+                FluentButtonProps {
+                    id: "terminal-more-btn".into(),
+                    glyph: Some(OnyxGlyph::ChevronDown),
+                    label: None,
+                    active: false,
+                    enabled: true,
+                    compact: true,
+                    min_width: px(28.0),
+                },
+                theme,
+                cx.listener(|explorer, ev: &ClickEvent, _, cx| {
+                    // The panel's menu opens where the user clicked - the same anchor the
+                    // right-click uses - so it never lands under the pointer.
+                    let position = ev.position();
+                    explorer.terminal_menu = Some(TerminalMenuState::new((
+                        f32::from(position.x),
+                        f32::from(position.y),
+                    )));
+                    cx.notify();
+                }),
+            )
+            .aria_label("More terminal actions: clear the screen and restart the shell"),
+            "Clear and restart the shell",
             None,
             theme,
         ));
@@ -1509,12 +1894,56 @@ fn render_terminal_header(
                 }),
             )
             .aria_label("Close the terminal panel")
-            .aria_keyshortcuts("Ctrl+`"),
+            .aria_keyshortcuts(TERMINAL_TOGGLE_SHORTCUT),
             "Close terminal",
-            Some("Ctrl+`"),
+            Some(TERMINAL_TOGGLE_SHORTCUT),
             theme,
         ))
         .into_any_element()
+}
+
+/// A header pill that runs an action when it is clicked, and is announced as a button.
+///
+/// `fluent_chip`'s interactive form carries `aria_toggled`, which tells a screen reader these
+/// pills are on/off switches. `Latest`, `Clear` and the overflow are push buttons, so they are
+/// built here with the look of a chip but the role of a button and no toggle state.
+fn render_terminal_action_chip(
+    id: &'static str,
+    label: &'static str,
+    aria_label: &'static str,
+    tooltip: &'static str,
+    theme: OnyxTheme,
+    on_click: ClickHandler,
+) -> AnyElement {
+    let chip = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(22.0))
+        .px(px(9.0))
+        .rounded(RADIUS_PILL)
+        .border_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_badge())
+        .text_size(FONT_XS)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_secondary())
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.bg_hover()).text_color(theme.text_primary()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
+        .child(label);
+    with_tooltip(chip, tooltip, None, theme).into_any_element()
 }
 
 fn render_terminal_grid(
@@ -1556,7 +1985,7 @@ fn render_terminal_grid(
         .role(Role::Log)
         .aria_label("Terminal output")
         .aria_description(format!(
-            "{} columns by {} rows{}. Drag to select, Ctrl+Shift+C copies, Ctrl+V pastes.",
+            "{} columns by {} rows{}. Drag to select, Ctrl+C or Ctrl+Shift+C copies, Ctrl+V pastes, Ctrl+Shift+A selects everything.",
             grid_size.cols,
             grid_size.rows,
             if explorer.terminal_selection.is_some() {
@@ -1571,6 +2000,8 @@ fn render_terminal_grid(
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
+        // The grid is text, so it takes the text cursor - a terminal is where the typing goes.
+        .cursor_text()
         .pl(px(TERMINAL_GRID_PAD_X))
         .pr(px(TERMINAL_GRID_PAD_X))
         .pt(px(TERMINAL_GRID_PAD_Y))
@@ -1627,6 +2058,24 @@ fn render_terminal_grid(
         );
     }
 
+    // The cursor only means something while typing into the panel, and only when the viewport
+    // shows the line the shell is writing to. Its blink phase is owned by the wake loop, so a
+    // frame never has to read the clock here.
+    let cursor_cell = if focused
+        && cache.cursor.visible
+        && cache.scroll_offset == 0
+        && !cache.exited
+        && explorer.terminal_cursor_on
+    {
+        Some(TerminalCellPos::new(cache.cursor.row, cache.cursor.col))
+    } else {
+        None
+    };
+    // A block cursor inverts the cell it sits on, so the row that paints that cell has to know
+    // about it; a bar and an underline are their own overlay and need none of this.
+    let block_cursor = cursor_cell.filter(|_| cache.cursor.shape == CursorShape::Block);
+
+    let mut row_index: u16 = 0;
     for (index, runs) in cache.lines.iter().enumerate() {
         let mut row = div()
             .relative()
@@ -1636,29 +2085,55 @@ fn render_terminal_grid(
             .flex_shrink_0()
             .w_full()
             .h(px(metrics.cell_h));
-        // The row's slice of the selection is the row's first child, so the text runs paint on
-        // top of it and stay fully opaque. One rect per selected row, never one per cell.
-        if let Some(Some((first, last))) = selection_spans.get(index) {
-            row = row.child(render_terminal_selection_span(
-                *first, *last, metrics, theme,
-            ));
+        let span = selection_spans.get(index).copied().flatten();
+        // Columns of the selection past the last run have no run to live in, so they keep a
+        // row-level rect behind the (empty) text: that is what highlights the tail of a line
+        // shorter than the selection, and a blank line inside one.
+        let painted_columns = runs.iter().map(|run| run.columns).sum::<u16>();
+        if let Some((first, last)) = span {
+            let tail_first = first.max(painted_columns);
+            if tail_first < last {
+                row = row.child(render_terminal_selection_span(
+                    tail_first, last, metrics, theme,
+                ));
+            }
         }
+        // The rest of the selection is painted inside the runs it covers, which puts it above
+        // their backgrounds - a selection stays visible on `git diff` output - and below their
+        // text, so the glyphs keep their colour.
+        let cursor_column = block_cursor
+            .filter(|cell| cell.row == row_index)
+            .map(|cell| cell.col);
+        let mut column: u16 = 0;
         for run in runs {
-            row = row.child(render_terminal_run(run, metrics, &font, palette));
+            for piece in split_run_at_column(run, column, cursor_column) {
+                let slice = terminal_selection_slice_in(column, piece.columns, span);
+                row = row.child(render_terminal_run(
+                    &piece, slice, metrics, &font, palette, theme,
+                ));
+                column = column.saturating_add(piece.columns);
+            }
         }
         grid = grid.child(row);
+        row_index = row_index.saturating_add(1);
     }
 
-    // The cursor block only means something while typing into the panel, and only when the
-    // viewport shows the line the shell is writing to. Its blink phase is owned by the wake
-    // loop, so a frame never has to read the clock here.
-    if focused
-        && cache.cursor.visible
-        && cache.scroll_offset == 0
-        && !cache.exited
-        && explorer.terminal_cursor_on
-    {
-        grid = grid.child(render_terminal_cursor(&cache.cursor, metrics, theme));
+    if let Some(cell) = cursor_cell {
+        // The bar and the underline are always an overlay. A block is only one where no run
+        // covers its cell - a blank past the end of the line, which is where most prompts sit -
+        // because everywhere else the run already painted the inverted cell.
+        let covered = cache
+            .lines
+            .get(usize::from(cell.row))
+            .is_some_and(|runs| runs.iter().map(|run| run.columns).sum::<u16>() > cell.col);
+        if cache.cursor.shape != CursorShape::Block || !covered {
+            grid = grid.child(render_terminal_cursor(
+                &cache.cursor,
+                metrics,
+                palette.default_fg,
+                theme,
+            ));
+        }
     }
 
     grid.into_any_element()
@@ -1683,11 +2158,13 @@ fn terminal_selection_spans(explorer: &OnyxExplorer, cols: u16) -> Vec<Option<(u
     })
 }
 
-/// One row's slice of the selection, painted behind that row's text.
+/// One painted slice of the selection, in columns relative to the element that carries it.
 ///
-/// `first` is inclusive and `last` exclusive, both in columns, and both already clamped to the
-/// row and widened to whole glyphs, so the rect needs no padding maths of its own: it is laid
-/// out inside the row.
+/// `first` is inclusive and `last` exclusive, both already clamped to the row and widened to
+/// whole glyphs, so the rect needs no padding maths of its own. It is used in the two places a
+/// selection can land: inside the run that covers those columns, where it paints above that
+/// run's own background and below its text, and at the row level for the columns past the last
+/// run - a short line under a wide selection, or a blank line inside one.
 fn render_terminal_selection_span(
     first: u16,
     last: u16,
@@ -1702,62 +2179,80 @@ fn render_terminal_selection_span(
         .top(px(0.0))
         .w(px(width))
         .h(px(metrics.cell_h))
-        .bg(theme.accent_color().opacity(0.3))
+        // The theme's own selection colour, the one the file pane, the palette and the settings
+        // paint with - not a translucency invented here.
+        .bg(theme.bg_selected())
         .into_any_element()
 }
 
-/// One run of same-styled cells.
+/// One painted piece of a run: its text, its style, and the selection slice it carries.
 ///
 /// The box is `columns * cell_w` wide, not `chars * cell_w`: a wide glyph covers two columns
 /// with one character, so a CJK or emoji line keeps every following column where the grid says
 /// it is. The font size comes from the same metrics the cell width was measured at, so a zoom
 /// level paints glyphs and boxes from one source.
+///
+/// `selection` is in columns relative to the piece. It is painted as this element's first
+/// child - above the piece's own background, below its text - so a selection shows on coloured
+/// output and the glyphs under it stay fully opaque.
 fn render_terminal_run(
-    run: &TerminalRun,
+    piece: &TerminalRunPiece,
+    selection: Option<(u16, u16)>,
     metrics: TerminalCellMetrics,
     font: &Font,
     palette: TerminalPalette,
+    theme: OnyxTheme,
 ) -> AnyElement {
-    let (fg, bg) = run_colors(run.style, palette);
+    // A block cursor inverts its cell rather than painting over it: the glyph keeps its shape
+    // and the cell keeps a full contrast pair, instead of a translucent block dimming the
+    // character the user is looking at.
+    let (fg, bg, paints_background) = piece_colors(piece, palette);
     let mut cell = div()
+        .relative()
         .flex_shrink_0()
         .flex()
         .items_center()
         .h(px(metrics.cell_h))
-        .w(px(f32::from(run.columns) * metrics.cell_w))
+        .w(px(f32::from(piece.columns) * metrics.cell_w))
         .overflow_hidden()
         .whitespace_nowrap()
         .font(font.clone())
         .text_size(px(metrics.font_size))
         .line_height(px(metrics.cell_h))
         .text_color(fg);
-    if run_paints_background(run.style) {
+    if paints_background {
         cell = cell.bg(bg);
     }
-    if run.style.bold {
+    if let Some((first, last)) = selection {
+        cell = cell.child(render_terminal_selection_span(first, last, metrics, theme));
+    }
+    let style = piece.style;
+    if style.bold {
         cell = cell.font_weight(FontWeight::BOLD);
     }
-    if run.style.italic {
+    if style.italic {
         cell = cell.italic();
     }
-    if run.style.underline {
+    if style.underline {
         cell = cell.underline();
     }
-    if run.style.strikethrough {
+    if style.strikethrough {
         cell = cell.line_through();
     }
-    cell.child(run.text.clone()).into_any_element()
+    cell.child(piece.text.clone()).into_any_element()
 }
 
-/// The cursor, in the shape the shell asked for with `DECSCUSR`.
+/// The cursor shape that is painted as its own overlay.
 ///
-/// `Block` fills the cell, `Bar` is a [`TERMINAL_CURSOR_THICKNESS`] wide bar on the cell's left
-/// edge (where the next character will land) and `Underline` the same thickness along its
-/// bottom. All three sit in the cell box the grid already laid out, so they follow a zoom level
-/// and the dock side without any arithmetic of their own.
+/// `Bar` is a [`TERMINAL_CURSOR_THICKNESS`] wide bar on the cell's left edge (where the next
+/// character will land), `Underline` the same thickness along its bottom, and `Block` only
+/// appears here for a cell no run covers (a blank past the end of the line): a block over real
+/// text is painted by inverting that cell in [`render_terminal_run`], so the character under the
+/// cursor stays readable instead of being dimmed by a translucent overlay.
 fn render_terminal_cursor(
     cursor: &Cursor,
     metrics: TerminalCellMetrics,
+    default_fg: Hsla,
     theme: OnyxTheme,
 ) -> AnyElement {
     let left = TERMINAL_GRID_PAD_X + f32::from(cursor.col) * metrics.cell_w;
@@ -1770,18 +2265,19 @@ fn render_terminal_cursor(
             .w(px(thickness))
             .h(px(metrics.cell_h))
             // A bar is drawn as a full block of its own colour, not a faded one: at 2 px the
-            // translucency of the block shape would read as a grey smear.
+            // translucency would read as a grey smear.
             .bg(color.opacity(0.9)),
         CursorShape::Underline => block
             .top(px(top + metrics.cell_h - thickness))
             .w(px(metrics.cell_w))
             .h(px(thickness))
             .bg(color.opacity(0.9)),
+        // An inverted empty cell is a solid block of the text colour, which is what the shell
+        // is about to write over.
         CursorShape::Block => block
-            .rounded(px(1.0))
             .w(px(metrics.cell_w))
             .h(px(metrics.cell_h))
-            .bg(color.opacity(0.55)),
+            .bg(default_fg),
     };
     block.into_any_element()
 }
@@ -1833,7 +2329,10 @@ fn render_terminal_exit_footer(theme: OnyxTheme) -> AnyElement {
             div()
                 .text_size(FONT_XS)
                 .text_color(theme.text_muted())
-                .child("· reopen the panel (Ctrl+`) to start a new shell"),
+                .child(format!(
+                    "· reopen the panel {} to start a new shell",
+                    terminal_toggle_shortcut_hint()
+                )),
         )
         .into_any_element()
 }
@@ -2458,11 +2957,9 @@ mod tests {
     }
 
     #[test]
-    fn key_classification_keeps_ctrl_c_as_sigint_and_altgr_as_text() {
-        use TerminalKeyAction::{
-            ClearSelection, Copy, Paste, SelectAll, SendToShell, ZoomIn, ZoomOut, ZoomReset,
-        };
-        // The panel's own chords.
+    fn the_panel_claims_only_the_chords_that_mean_the_same_with_or_without_a_selection() {
+        use TerminalKeyAction::{Copy, Paste, SelectAll, SendToShell, ZoomIn, ZoomOut, ZoomReset};
+        // The panel's own chords, the same with and without a selection.
         assert_eq!(classify_terminal_key("c", true, false, true, false), Copy);
         assert_eq!(classify_terminal_key("v", true, false, false, false), Paste);
         assert_eq!(classify_terminal_key("v", true, false, true, false), Paste);
@@ -2470,15 +2967,24 @@ mod tests {
             classify_terminal_key("insert", false, false, true, false),
             Paste
         );
+        // Ctrl+Shift+A selects the screen; the plain chord is readline's line start, so it stays
+        // the shell's.
         assert_eq!(
-            classify_terminal_key("a", true, false, false, false),
+            classify_terminal_key("a", true, false, true, false),
             SelectAll
         );
         assert_eq!(
-            classify_terminal_key("escape", false, false, false, false),
-            ClearSelection
+            classify_terminal_key("a", true, false, false, false),
+            SendToShell
         );
-        // Ctrl+C without Shift stays SIGINT, and everything else is the shell's.
+        // Escape is not in this table at all: the panel drops a selection with it and otherwise
+        // lets the shell have it, which is what `vim` and `less` need.
+        assert_eq!(
+            classify_terminal_key("escape", false, false, false, false),
+            SendToShell
+        );
+        // Ctrl+C and Ctrl+D reach the shell from here; the selection-aware table in front of
+        // this one is what turns Ctrl+C into a copy.
         assert_eq!(
             classify_terminal_key("c", true, false, false, false),
             SendToShell
@@ -2551,6 +3057,123 @@ mod tests {
         assert_eq!(
             classify_terminal_key("-", false, false, true, false),
             SendToShell
+        );
+    }
+
+    #[test]
+    fn escape_drops_a_selection_and_reaches_the_shell_without_one() {
+        use TerminalKeyAction::{ClearSelection, Copy};
+        // With a selection Escape drops it and stops there.
+        assert_eq!(
+            classify_terminal_selection_key("escape", false, false, false, false, true),
+            Some(ClearSelection)
+        );
+        // Without one it is the shell's, so `vim` can leave insert mode and `less` can close its
+        // help - the defect this table exists for.
+        assert_eq!(
+            classify_terminal_selection_key("escape", false, false, false, false, false),
+            None
+        );
+        // A modified Escape stays the shell's even with a selection: Ctrl+Escape and Alt+Escape
+        // are ESC-prefixed input, and Ctrl+Shift+Escape hands the keyboard back instead.
+        for (ctrl, alt, shift) in [
+            (true, false, false),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                classify_terminal_selection_key("escape", ctrl, alt, shift, false, true),
+                None,
+                "ctrl={ctrl} alt={alt} shift={shift}"
+            );
+        }
+        // AltGr+Escape produces a character, so it is text whatever is selected.
+        assert_eq!(
+            classify_terminal_selection_key("escape", true, true, false, true, true),
+            None
+        );
+
+        // The other half of the table: Ctrl+C copies a selection, and only then.
+        assert_eq!(
+            classify_terminal_selection_key("c", true, false, false, false, true),
+            Some(Copy)
+        );
+        assert_eq!(
+            classify_terminal_selection_key("c", true, false, false, false, false),
+            None
+        );
+        // Ctrl+Shift+C copies with or without a selection, so it belongs to the other table.
+        assert_eq!(
+            classify_terminal_selection_key("c", true, false, true, false, true),
+            None
+        );
+        // AltGr+C and Alt+C are text, not a copy.
+        assert_eq!(
+            classify_terminal_selection_key("c", true, true, false, true, true),
+            None
+        );
+        assert_eq!(
+            classify_terminal_selection_key("c", true, true, false, false, true),
+            None
+        );
+        // Nothing else depends on the selection.
+        for key in ["a", "v", "d", "tab", "insert", "enter"] {
+            assert_eq!(
+                classify_terminal_selection_key(key, true, false, false, false, true),
+                None,
+                "{key} is not the selection's"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_escape_is_the_only_chord_that_hands_the_keyboard_back() {
+        assert!(is_terminal_release_focus_key(
+            "escape", true, false, true, false
+        ));
+        assert!(is_terminal_release_focus_key(
+            "Escape", true, false, true, false
+        ));
+        // Escape on its own goes to the shell, whatever is selected.
+        assert!(!is_terminal_release_focus_key(
+            "escape", false, false, false, false
+        ));
+        // So does a modified Escape that the shell has a use for.
+        assert!(!is_terminal_release_focus_key(
+            "escape", true, false, false, false
+        ));
+        assert!(!is_terminal_release_focus_key(
+            "escape", false, false, true, false
+        ));
+        // Alt chords are input, and an AltGr character is text.
+        assert!(!is_terminal_release_focus_key(
+            "escape", true, true, true, false
+        ));
+        assert!(!is_terminal_release_focus_key(
+            "escape", true, false, true, true
+        ));
+        // Another key with the same modifiers is not it.
+        assert!(!is_terminal_release_focus_key(
+            "c", true, false, true, false
+        ));
+    }
+
+    #[test]
+    fn the_toggle_chord_is_spelled_in_exactly_one_place() {
+        // The one literal lives in the constant, and the hint is built from it.
+        assert_eq!(
+            terminal_toggle_shortcut_hint(),
+            format!("({TERMINAL_TOGGLE_SHORTCUT})")
+        );
+        assert!(TERMINAL_TOGGLE_SHORTCUT.starts_with("Ctrl+"));
+        assert!(TERMINAL_TOGGLE_SHORTCUT.ends_with('`'));
+        // Every mention in this file goes through the constant: no spelling of its own, whichever
+        // keyboard the user has, so tooltips, key shortcuts and the footer cannot disagree again.
+        let source = include_str!("terminal_panel.rs");
+        assert_eq!(
+            source.matches(TERMINAL_TOGGLE_SHORTCUT).count(),
+            1,
+            "the chord is written once, as TERMINAL_TOGGLE_SHORTCUT"
         );
     }
 
@@ -2850,6 +3473,169 @@ mod tests {
         assert_eq!(terminal_selection_text(&grid, latch_half, cols, 2), "日");
         let head = TerminalSelection::new(TerminalCellPos::new(0, 0), TerminalCellPos::new(0, 0));
         assert_eq!(terminal_selection_text(&grid, head, cols, 2), "日");
+    }
+
+    // ---- Painting: selection slices, the block cursor, the header --------------------
+
+    fn plain_run(text: &str) -> TerminalRun {
+        TerminalRun {
+            text: text.into(),
+            style: TerminalRunStyle::default(),
+            columns: text.chars().map(char_columns).sum(),
+        }
+    }
+
+    #[test]
+    fn a_selections_slice_inside_a_run_is_relative_to_that_run() {
+        // Columns 2..8 of the row are selected.
+        let selection = Some((2, 8));
+        // A run covering 0..5 paints from its column 2 to its end, and one covering 5..10 from
+        // its start to its column 3. Together they add up to the selected width.
+        assert_eq!(terminal_selection_slice_in(0, 5, selection), Some((2, 5)));
+        assert_eq!(terminal_selection_slice_in(5, 5, selection), Some((0, 3)));
+        // A run outside the selection paints no slice at all.
+        assert_eq!(terminal_selection_slice_in(8, 4, selection), None);
+        assert_eq!(terminal_selection_slice_in(0, 2, selection), None);
+        // No selection, and a run with no columns, paint nothing.
+        assert_eq!(terminal_selection_slice_in(0, 5, None), None);
+        assert_eq!(terminal_selection_slice_in(3, 0, selection), None);
+        // A selection that starts and ends inside one run keeps its offsets.
+        assert_eq!(
+            terminal_selection_slice_in(2, 10, Some((4, 6))),
+            Some((2, 4))
+        );
+    }
+
+    #[test]
+    fn a_block_cursor_splits_the_run_at_the_cell_it_inverts() {
+        // `ls -la` covers the row's columns 2..8, so its `a` is column 7.
+        let run = plain_run("ls -la");
+        assert_eq!(run.columns, 6);
+        // No cursor on this run - none at all, or one outside it - leaves it whole.
+        for cursor in [None, Some(0), Some(8), Some(99)] {
+            let pieces = split_run_at_column(&run, 2, cursor);
+            assert_eq!(pieces.len(), 1, "cursor {cursor:?}");
+            assert_eq!(pieces[0].text.as_ref(), "ls -la");
+            assert_eq!(pieces[0].columns, 6);
+            assert!(!pieces[0].cursor);
+        }
+        // A cursor in the middle cuts the run in three, and the pieces add up to its columns.
+        let pieces = split_run_at_column(&run, 2, Some(4));
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].text.as_ref(), "ls");
+        assert_eq!(pieces[1].text.as_ref(), " ");
+        assert!(pieces[1].cursor);
+        assert_eq!(pieces[2].text.as_ref(), "-la");
+        assert!(!pieces[2].cursor);
+        assert_eq!(pieces.iter().map(|p| p.columns).sum::<u16>(), run.columns);
+        // The first and the last cell cut it in two.
+        let first = split_run_at_column(&run, 2, Some(2));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].text.as_ref(), "l");
+        assert!(first[0].cursor);
+        let last = split_run_at_column(&run, 2, Some(7));
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[1].text.as_ref(), "a");
+        assert!(last[1].cursor);
+    }
+
+    #[test]
+    fn a_cursor_on_a_wide_glyph_inverts_the_whole_glyph() {
+        let runs = group_row_runs(&stored_row("日本"));
+        let run = &runs[0];
+        assert_eq!(run.columns, 4);
+        // Both columns of a wide glyph belong to it: a cursor on either inverts the glyph, never
+        // half a cell, and the following glyph stays its own piece.
+        for column in [0u16, 1] {
+            let pieces = split_run_at_column(run, 0, Some(column));
+            assert_eq!(pieces.len(), 2, "column {column}");
+            assert_eq!(pieces[0].text.as_ref(), "日");
+            assert_eq!(pieces[0].columns, 2);
+            assert!(pieces[0].cursor);
+            assert_eq!(pieces[1].text.as_ref(), "本");
+            assert_eq!(pieces[1].columns, 2);
+            assert!(!pieces[1].cursor);
+        }
+    }
+
+    #[test]
+    fn a_block_cursor_inverts_its_cell_instead_of_dimming_it() {
+        let palette = TerminalPalette::for_theme(OnyxTheme::new(true));
+        let run = plain_run("x");
+        // A plain piece paints the theme's default pair, and paints no background of its own.
+        let piece = TerminalRunPiece {
+            text: "x".into(),
+            style: TerminalRunStyle::default(),
+            columns: 1,
+            cursor: false,
+        };
+        assert_eq!(
+            piece_colors(&piece, palette),
+            (palette.default_fg, palette.default_bg, false)
+        );
+        // The cursor cell swaps them, so the block is solid text colour with the glyph in the
+        // background colour - and it always paints, which is what makes it visible.
+        let inverted = TerminalRunPiece {
+            cursor: true,
+            ..piece.clone()
+        };
+        assert_eq!(
+            piece_colors(&inverted, palette),
+            (palette.default_bg, palette.default_fg, true)
+        );
+        // On a coloured run the block keeps the pair, so `git diff` green stays green.
+        let coloured = TerminalRunPiece {
+            style: TerminalRunStyle {
+                fg: Color::Indexed(2),
+                bg: Color::Indexed(4),
+                ..TerminalRunStyle::default()
+            },
+            cursor: false,
+            ..piece.clone()
+        };
+        let (fg, bg, paints) = piece_colors(&coloured, palette);
+        assert_eq!(fg, palette.resolve(Color::Indexed(2), palette.default_fg));
+        assert_eq!(bg, palette.resolve(Color::Indexed(4), palette.default_bg));
+        assert!(paints);
+        let (fg, bg, paints) = piece_colors(
+            &TerminalRunPiece {
+                cursor: true,
+                ..coloured
+            },
+            palette,
+        );
+        assert_eq!(fg, palette.resolve(Color::Indexed(4), palette.default_bg));
+        assert_eq!(bg, palette.resolve(Color::Indexed(2), palette.default_fg));
+        assert!(paints);
+        // The run's own columns are untouched by the split.
+        assert_eq!(run.columns, 1);
+    }
+
+    #[test]
+    fn the_header_keeps_the_folder_when_the_panel_is_at_its_minimum_width() {
+        // From the compact threshold up the row spells the shell's name and holds both shell
+        // commands.
+        for width in [TERMINAL_HEADER_COMPACT_WIDTH, 480.0, 1_600.0] {
+            let layout = TerminalHeaderLayout::for_width(width);
+            assert!(layout.shell_label, "{width} px spells the shell name");
+            assert!(
+                !layout.collapsed_actions,
+                "{width} px has room for Clear and Restart"
+            );
+        }
+        // Below it the name is the icon's tooltip and Clear/Restart move into the overflow menu,
+        // which is the room the folder badge needs to stay readable.
+        for width in [onyx_config::MIN_TERMINAL_WIDTH, 300.0, 319.0] {
+            let layout = TerminalHeaderLayout::for_width(width);
+            assert!(!layout.shell_label, "{width} px keeps only the icon");
+            assert!(
+                layout.collapsed_actions,
+                "{width} px collapses Clear and Restart"
+            );
+        }
+        // A collapsed panel and junk widths land on the compact layout instead of panicking.
+        assert!(TerminalHeaderLayout::for_width(0.0).collapsed_actions);
+        assert!(TerminalHeaderLayout::for_width(f32::NAN).collapsed_actions);
     }
 
     #[test]
