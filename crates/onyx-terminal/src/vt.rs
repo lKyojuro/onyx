@@ -15,9 +15,13 @@
 //!   CHA, VPA, CUP, HVP, ED, EL, ECH, ICH, DCH, IL, DL, SU, SD, DECSTBM, SGR, DECSCUSR,
 //!   SCOSC/SCORC (`CSI s` / `CSI u`) and DECSET/DECRST for the private modes `?7`
 //!   (autowrap), `?25` (cursor visible), `?47`/`?1047`/`?1049` (alternate screen) plus
-//!   `?1048`, and `?2004` (bracketed paste, read back through
-//!   [`Screen::bracketed_paste_enabled`]).
-//! - OSC for the window title (codes 0 and 2), terminated by BEL or ST.
+//!   `?1048`, `?2004` (bracketed paste, read back through
+//!   [`Screen::bracketed_paste_enabled`]), and `?9`/`?1000`/`?1002`/`?1003` with `?1006`
+//!   (mouse reporting, read back through [`Screen::mouse_protocol`] and
+//!   [`Screen::mouse_sgr`]).
+//! - OSC for the window title (codes 0 and 2), the shell's working directory (code 7, a
+//!   `file://` URL, read back through [`Screen::reported_cwd`]) and the prompt markers (code
+//!   133, read back through [`Screen::prompt_state`]), each terminated by BEL or ST.
 //! - ESC sequences DECSC, DECRC, IND, NEL, RI and RIS.
 //!
 //! # What is deliberately not implemented
@@ -27,18 +31,27 @@
 //! - Device queries are never answered (`DSR`, `DA`, `DECRQM`, window ops): the parser has
 //!   no write path to the shell, and answering from here would need a channel the session
 //!   owns. The shells Onyx runs (cmd, PowerShell) do not need them to start.
-//! - No origin mode (`?6`), so CUP is always absolute; no insert mode, no mouse reporting,
-//!   no sixel, no double-width/height lines. Autowrap (`?7`) *is* honoured: `?7l` makes the
+//! - No origin mode (`?6`), so CUP is always absolute; no insert mode, no sixel, no
+//!   double-width/height lines. Autowrap (`?7`) *is* honoured: `?7l` makes the
 //!   last column the end of the line, so further glyphs overwrite it instead of wrapping.
 //!   Reflow on resize is not a parser concern; the grid owns it. Bracketed paste (`?2004`)
 //!   is *reported* but never sent: the marker bytes come from
 //!   [`crate::input::encode_paste`] when the UI pastes.
+//! - Mouse modes are *reported* but never acted on: this crate has no pointer, so it only
+//!   remembers what the program asked for and the UI encodes the bytes. The URXVT/`?1015` and
+//!   UTF-8/`?1005` coordinate encodings are not understood (`?1006` SGR is), so a program that
+//!   asks for one of those falls back to the legacy form.
+//! - The OSC 133 markers are taken at face value and never inferred: a quiet command is not
+//!   "running" and loud output is not "busy", so a shell without the integration simply leaves
+//!   [`Screen::prompt_state`] at its default.
 //! - No charset designators (ESC `(B` and friends are consumed and ignored), no keypad
 //!   modes, no tab-stop setting.
 //! - Unknown or malformed sequences are consumed up to and including their final byte and
 //!   then dropped, so the text after them still lands on the grid.
 
-use crate::grid::{Cell, CellWidth, Color, CursorShape, Screen};
+use std::path::PathBuf;
+
+use crate::grid::{Cell, CellWidth, Color, CursorShape, MouseProtocol, PromptState, Screen};
 
 /// Maximum number of CSI parameters kept; the rest of a longer sequence is dropped.
 const MAX_PARAMS: usize = 32;
@@ -393,11 +406,27 @@ impl Parser {
     }
 
     /// Applies a finished OSC payload, then clears it.
+    ///
+    /// Only the codes that carry state are read: the window title (0 and 2), the shell's
+    /// working directory (7) and its prompt markers (133). Every other code — including a
+    /// colour palette or a hyperlink — is dropped without touching anything, and a payload this
+    /// module cannot decode leaves the previous value in place rather than clearing it.
     fn finish_osc(&mut self, screen: &mut Screen) {
-        if let Some((code, title)) = split_osc(&self.osc)
-            && (code == 0 || code == 2)
-        {
-            screen.set_title(&title);
+        if let Some((code, text)) = split_osc(&self.osc) {
+            match code {
+                0 | 2 => screen.set_title(&text),
+                7 => {
+                    if let Some(cwd) = decode_file_url(&text) {
+                        screen.set_reported_cwd(cwd);
+                    }
+                }
+                133 => {
+                    if let Some(state) = prompt_state_of(&text) {
+                        screen.set_prompt_state(state);
+                    }
+                }
+                _ => {}
+            }
         }
         self.osc.clear();
     }
@@ -562,6 +591,16 @@ impl Parser {
     }
 
     /// Applies a DECSET (`enabled`) or DECRST (`!enabled`) private mode list.
+    ///
+    /// Modes are applied in the order they were written, so `?1000;1006h` sets both the
+    /// protocol and the encoding, and `?1000l;1002h` ends up in `AnyMotion`.
+    ///
+    /// Mouse reporting is one protocol at a time, not four switches: xterm lets the modes
+    /// overlap, but every program asks for exactly one of them and turns it off again with
+    /// `?1000l`, `?1002l` or `?1003l`. Disabling any of them therefore stops reporting, which
+    /// is what those programs mean. `?1002` (report while a button is held) and `?1003` (report
+    /// every motion) both map to [`MouseProtocol::AnyMotion`] for now: the UI reports motion
+    /// either way, so telling them apart buys nothing yet.
     fn set_modes(&mut self, screen: &mut Screen, enabled: bool) {
         let modes: Vec<u16> = self.params.iter().flatten().copied().collect();
         for mode in modes {
@@ -569,6 +608,20 @@ impl Parser {
                 7 => screen.set_autowrap(enabled),
                 25 => screen.set_cursor_visible(enabled),
                 2004 => screen.set_bracketed_paste(enabled),
+                9 | 1000 | 1002 | 1003 => {
+                    let protocol = if enabled {
+                        match mode {
+                            9 => MouseProtocol::X10,
+                            1000 => MouseProtocol::Button,
+                            // Drag and any-motion are treated alike; see above.
+                            _ => MouseProtocol::AnyMotion,
+                        }
+                    } else {
+                        MouseProtocol::Off
+                    };
+                    screen.set_mouse_protocol(protocol);
+                }
+                1006 => screen.set_mouse_sgr(enabled),
                 47 | 1047 | 1049 => {
                     if enabled {
                         screen.enter_alternate();
@@ -583,7 +636,8 @@ impl Parser {
                         self.restore_cursor(screen);
                     }
                 }
-                // Cursor keys, insert and mouse modes are not honoured.
+                // Cursor keys, insert mode, the URXVT/UTF-8 mouse encodings and anything else
+                // are not honoured: unknown private modes must not change any state.
                 _ => {}
             }
         }
@@ -719,10 +773,153 @@ fn split_osc(payload: &[u8]) -> Option<(u16, String)> {
     Some((code, String::from_utf8_lossy(text).into_owned()))
 }
 
+/// Maps the text of an OSC 133 payload (the part after `133;`) to a prompt state.
+///
+/// The markers understood are the four of the prompt-marking protocol:
+///
+/// - `A` — the prompt starts; the shell is waiting for input;
+/// - `B` — the prompt ends and the command line begins; still waiting for input;
+/// - `C` — the command line was accepted; a command is running;
+/// - `D` — the command finished; the shell is at a prompt again. The exit code some shells
+///   append (`133;D;1`) and every other sub-parameter are ignored.
+///
+/// Anything else — an empty payload, a `133;L` line marker, a private extension — returns
+/// `None`, which leaves the previous state alone. That matters: a partial or unknown marker
+/// must never look like "bursting" or "idle", because the UI acts on the difference.
+fn prompt_state_of(text: &str) -> Option<PromptState> {
+    let marker = text.split(';').next()?;
+    match marker {
+        "A" | "B" | "D" => Some(PromptState::Ready),
+        "C" => Some(PromptState::Running),
+        _ => None,
+    }
+}
+
+/// Decodes an OSC 7 payload (the part after `7;`) into the Windows path the shell reported.
+///
+/// Accepted form: `file://<host>/<path>`, with the host optional (`file:///C:/Users`), empty or
+/// `localhost`. The host is not used for anything else — this is a single-machine terminal, so
+/// a report from another host still names a local directory in practice.
+///
+/// The path is percent-decoded (`%20` is a space) and may carry an escaped separator; it is
+/// then turned into a Windows path, so `/C:/Users/me` becomes `C:\Users\me` and a path without a
+/// drive keeps its leading separator (`/etc` becomes `\etc`, the root of the current drive).
+/// A drive letter is accepted in either case; see [`to_windows_path`].
+///
+/// Returns `None` — i.e. "ignore, keep whatever was known before" — for a non-`file` scheme, for
+/// a payload that is not a URL at all (a bare `/tmp`, the `OSC 7` some tools send as a plain
+/// path) and for a `file://` URL without any path. A shell that reports nothing must not erase a
+/// directory another mechanism already found.
+fn decode_file_url(text: &str) -> Option<PathBuf> {
+    let (scheme, rest) = text.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    // A query or fragment never belongs to the path, and neither character can appear in a
+    // Windows file name, so cutting them here cannot lose a directory.
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    // The authority runs up to the first separator; an empty one is `file:///C:/x`.
+    let (authority, path) = match rest.find('/') {
+        Some(slash) => rest.split_at(slash),
+        None => (rest, ""),
+    };
+    // Some shells omit the slash in front of the drive (`file://C:/Users`), which parses as a
+    // one-letter host followed by a colon. Take that letter as the drive it obviously is.
+    let path = if is_drive(authority) {
+        format!("{authority}{path}")
+    } else {
+        path.to_owned()
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let path = to_windows_path(&path);
+    if path.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
+/// Whether `text` is a bare Windows drive spec: one ASCII letter followed by a colon.
+fn is_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Turns a URL path into a Windows path: percent-decoded, backslash-separated, and without the
+/// separator that stands in front of a drive letter.
+///
+/// `%XX` escapes are decoded *before* the separators are converted, so an escaped `/` becomes a
+/// real separator and a directory that contains a space or a `%` arrives intact. The drive
+/// letter is normalised to upper case so a comparison against an explorer path does not depend
+/// on how the shell spelled it; the rest of the path keeps its case, which Windows tolerates
+/// either way.
+fn to_windows_path(url_path: &str) -> String {
+    let separated = percent_decode(url_path).replace('/', "\\");
+    let without_root = separated.strip_prefix('\\').unwrap_or(&separated);
+    let bytes = without_root.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+    if !drive {
+        // No drive letter: keep the leading separator. A URL path is absolute, so
+        // `file:///etc` is the root of the current drive, not a relative `etc`.
+        return separated;
+    }
+    let letter = char::from(bytes[0].to_ascii_uppercase());
+    let rest = without_root.get(1..).unwrap_or_default();
+    format!("{letter}{rest}")
+}
+
+/// Decodes the `%XX` escapes of a URL path, keeping a malformed escape as it was written.
+///
+/// Only `%` is special: a `+` in a *path* is a plus sign, not a space (that rule belongs to
+/// query strings), and a Windows directory may really be called `C++ notes`. Invalid UTF-8 after
+/// decoding becomes a replacement character rather than an error, because a lost directory is
+/// still better than a lost path.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte != b'%' {
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        let escape = bytes
+            .get(index + 1)
+            .copied()
+            .and_then(hex_value)
+            .zip(bytes.get(index + 2).copied().and_then(hex_value));
+        match escape {
+            Some((high, low)) => {
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            None => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Numeric value of one hexadecimal digit, `None` for anything else.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::grid::Screen;
+    use std::path::Path;
 
     /// Runs `input` through a fresh parser.
     fn run(screen: &mut Screen, input: &[u8]) {
@@ -1349,5 +1546,284 @@ mod tests {
         run(&mut screen, b"\x1b[2J");
         assert_rows_are_whole(&screen);
         assert_eq!(text(&screen, 0), "");
+    }
+
+    #[test]
+    fn osc_seven_decodes_hosts_and_drives() {
+        let mut screen = Screen::new(10, 2);
+        assert_eq!(screen.reported_cwd(), None);
+        // The documented form: a host, then a drive path.
+        run(&mut screen, b"\x1b]7;file://localhost/C:/Users/me\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Users\\me")));
+        // An empty host is the same thing.
+        run(&mut screen, b"\x1b]7;file:///D:/work\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("D:\\work")));
+        // Any other host is still the local machine as far as the grid is concerned.
+        run(&mut screen, b"\x1b]7;file://build-pc/C:/src\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\src")));
+        // A drive letter is case-insensitive and comes out upper case, so comparing it with an
+        // explorer path does not depend on how the shell spelled it.
+        run(&mut screen, b"\x1b]7;file:///c:/Users/me\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Users\\me")));
+        // A shell that dropped the slash in front of the drive is understood too.
+        run(&mut screen, b"\x1b]7;file://C:/Users/me\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Users\\me")));
+        // The drive letter itself is the only thing upper-cased.
+        run(&mut screen, b"\x1b]7;file:///e:/Mixed/Case\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("E:\\Mixed\\Case")));
+        // A URL path without a drive stays absolute on the current drive.
+        run(&mut screen, b"\x1b]7;file:///etc/hosts\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("\\etc\\hosts")));
+        // OSC 7 never touches the title, and the title's own code still works.
+        assert_eq!(screen.title(), "");
+        run(&mut screen, b"\x1b]0;onyx\x07");
+        assert_eq!(screen.title(), "onyx");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("\\etc\\hosts")));
+    }
+
+    #[test]
+    fn osc_seven_decodes_percent_escapes() {
+        let mut screen = Screen::new(10, 2);
+        run(
+            &mut screen,
+            b"\x1b]7;file://localhost/C:/Users/me/My%20Docs\x07",
+        );
+        assert_eq!(
+            screen.reported_cwd(),
+            Some(Path::new("C:\\Users\\me\\My Docs"))
+        );
+        // Lower-case hex digits, an escaped separator and an escaped per-cent sign.
+        run(&mut screen, b"\x1b]7;file:///C:/a%2fb%20c%25\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\a\\b c%")));
+        // A `+` is a plus sign in a path, and a malformed escape is kept as written.
+        run(&mut screen, b"\x1b]7;file:///C:/C++%20notes/100%zz\x07");
+        assert_eq!(
+            screen.reported_cwd(),
+            Some(Path::new("C:\\C++ notes\\100%zz"))
+        );
+    }
+
+    #[test]
+    fn osc_seven_ignores_what_it_cannot_decode() {
+        let mut screen = Screen::new(10, 2);
+        // Nothing known yet: a report it cannot read leaves the value unset.
+        run(&mut screen, b"\x1b]7;https://example.com/C:/Other\x07");
+        assert_eq!(screen.reported_cwd(), None);
+        run(&mut screen, b"\x1b]7;file://\x07");
+        assert_eq!(screen.reported_cwd(), None);
+        let keep = Path::new("C:\\Keep");
+        run(&mut screen, b"\x1b]7;file:///C:/Keep\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        // A non-file scheme, a bare path and an unrelated OSC must not clear a known
+        // directory: another mechanism may have found it and the shell is only being noisy.
+        run(&mut screen, b"\x1b]7;https://example.com/C:/Other\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        run(&mut screen, b"\x1b]7;ssh://host/C:/Other\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        run(&mut screen, b"\x1b]7;/tmp\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        run(&mut screen, b"\x1b]7;file://\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        run(&mut screen, b"\x1b]0;title\x07\x1b]4;0;rgb:00/00/00\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        // None of it reached the grid or moved the cursor.
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+    }
+
+    #[test]
+    fn osc_seven_and_133_survive_being_split() {
+        let mut screen = Screen::new(10, 2);
+        let mut parser = Parser::new();
+        // OSC 7, one byte per call, BEL-terminated.
+        for byte in b"\x1b]7;file:///C:/Pro" {
+            parser.advance(&mut screen, &[*byte]);
+            assert_eq!(screen.reported_cwd(), None);
+        }
+        parser.advance(&mut screen, b"gram Files\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Program Files")));
+
+        // OSC 133, split inside the payload and inside the ST terminator.
+        parser.advance(&mut screen, b"\x1b]133;");
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        parser.advance(&mut screen, b"C");
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        parser.advance(&mut screen, b"\x1b");
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        parser.advance(&mut screen, b"\\");
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        // A continuation after the split must behave like the rest of the payload.
+        parser.advance(&mut screen, b"\x1b]13");
+        parser.advance(&mut screen, b"3;D;0\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // Nothing of either OSC reached the grid, and the cursor never moved.
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+    }
+
+    #[test]
+    fn osc_133_marks_the_prompt_and_the_command() {
+        let mut screen = Screen::new(20, 4);
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        run(&mut screen, b"PS C:\\> \x1b]133;A\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // Ordinary output is not a signal: only a marker changes the state.
+        run(&mut screen, b"echo hi\r\nhi\r\n");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        run(&mut screen, b"\x1b]133;B\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        run(&mut screen, b"\x1b]133;C\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        // A silent command stays Running: nothing but a marker may end it.
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        run(&mut screen, b"\x1b]133;D\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // The exit-code form and an unused sub-parameter behave like the bare marker.
+        run(&mut screen, b"\x1b]133;C\x07\x1b]133;D;7\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        run(&mut screen, b"\x1b]133;A;cl=line\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // Unknown markers leave the last real one alone, in both directions.
+        run(&mut screen, b"\x1b]133;C\x07\x1b]133;L\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        run(&mut screen, b"\x1b]133;A\x07\x1b]133;X;1;2\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // A payload without a marker at all is not a state change either.
+        run(&mut screen, b"\x1b]133\x07\x1b]133;\x07");
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+    }
+
+    #[test]
+    fn prompt_markers_never_touch_the_grid() {
+        let mut screen = Screen::new(12, 2);
+        run(
+            &mut screen,
+            b"ab\x1b]133;A\x07cd\x1b]133;D;0\x07ef\x1b]133\x07",
+        );
+        assert_eq!(text(&screen, 0), "abcdef");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 6));
+        assert_eq!(screen.row(0)[0], Cell::blank('a'));
+        // A payload full of digits and semicolons is still only a payload.
+        run(&mut screen, b"\x1b]133;D;99;7;5\x07g");
+        assert_eq!(text(&screen, 0), "abcdefg");
+        assert_eq!(screen.row(0)[6], Cell::blank('g'));
+        assert_eq!(screen.prompt_state(), PromptState::Ready);
+        // An unknown code next to it changes nothing either.
+        run(&mut screen, b"\x1b]1337;nothing\x07h");
+        assert_eq!(text(&screen, 0), "abcdefgh");
+    }
+
+    #[test]
+    fn mouse_modes_follow_decset_and_decrst() {
+        let mut screen = Screen::new(10, 2);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        run(&mut screen, b"\x1b[?1000h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        run(&mut screen, b"\x1b[?1000l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        run(&mut screen, b"\x1b[?9h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::X10);
+        run(&mut screen, b"\x1b[?9l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        // Drag and any-motion are one value for now.
+        run(&mut screen, b"\x1b[?1002h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        run(&mut screen, b"\x1b[?1003h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        run(&mut screen, b"\x1b[?1003l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        // The encoding is its own flag: `?1006` alone changes no protocol.
+        run(&mut screen, b"\x1b[?1006h");
+        assert!(screen.mouse_sgr());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        run(&mut screen, b"\x1b[?1006l");
+        assert!(!screen.mouse_sgr());
+        // A combined parameter list applies every mode it names.
+        run(&mut screen, b"\x1b[?1000;1006h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+        run(&mut screen, b"\x1b[?1000;1006l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        // Disabling the mode that is on stops reporting, which is what a program means.
+        run(&mut screen, b"\x1b[?1002h\x1b[?1002l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        // The other mouse encodings and neighbouring private modes stay ignored.
+        run(&mut screen, b"\x1b[?1005h\x1b[?1015h\x1b[?1016h\x1b[?2005h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        // None of it reached the grid.
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+    }
+
+    #[test]
+    fn mouse_modes_are_independent_of_the_other_modes() {
+        let mut screen = Screen::new(10, 2);
+        run(&mut screen, b"\x1b[?1000;1006;25;2004h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+        assert!(screen.cursor().visible);
+        assert!(screen.bracketed_paste_enabled());
+        // Turning reporting off leaves the encoding and everything else alone.
+        run(&mut screen, b"\x1b[?1000l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(screen.mouse_sgr());
+        assert!(screen.bracketed_paste_enabled());
+        assert!(screen.cursor().visible);
+    }
+
+    #[test]
+    fn ris_clears_the_shell_signals() {
+        let mut screen = Screen::new(12, 3);
+        run(&mut screen, b"\x1b[?2004h");
+        run(
+            &mut screen,
+            b"\x1b]7;file:///C:/Work\x07\x1b]133;C\x07\x1b[?1002;1006h",
+        );
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Work")));
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        assert!(screen.mouse_sgr());
+        run(&mut screen, b"\x1b[31mabc\x1bc");
+        assert_eq!(screen.reported_cwd(), None);
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        // RIS still does the rest of its job, and the size stayed the same.
+        assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!(screen.cols(), 12);
+        assert_eq!(screen.rows(), 3);
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+        run(&mut screen, b"d");
+        assert_eq!(screen.row(0)[0], Cell::blank('d'));
+    }
+
+    #[test]
+    fn the_shell_signals_survive_ordinary_activity() {
+        let mut screen = Screen::new(8, 3);
+        run(
+            &mut screen,
+            b"\x1b]7;file:///C:/Work\x07\x1b]133;C\x07\x1b[?1002;1006h",
+        );
+        // Output, scrolling, erasing, a resize, the cursor and the title all leave them alone.
+        run(&mut screen, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        screen.resize(10, 4);
+        run(&mut screen, b"\x1b[2J\x1b[?25l\x1b]0;title\x07\x1b[?2004h");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Work")));
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        assert!(screen.mouse_sgr());
+        // A full-screen program's buffers do not carry them off either, but leaving it stops
+        // mouse reporting so the primary shell never receives pointer bytes.
+        run(&mut screen, b"\x1b[?1049h");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        run(&mut screen, b"\x1b[?1049l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Work")));
+        assert_eq!(screen.prompt_state(), PromptState::Running);
     }
 }

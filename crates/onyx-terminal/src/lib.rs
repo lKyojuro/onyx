@@ -15,9 +15,14 @@
 //! - [`input::encode_key`]: maps a keystroke to the bytes a VT expects on stdin.
 //! - [`input::encode_paste`]: frames clipboard text, with bracketed-paste markers when the
 //!   shell asked for them through [`grid::Screen::bracketed_paste_enabled`].
+//! - [`mouse::encode_mouse`]: maps a pointer event to the bytes a VT program expects, in the
+//!   protocol it asked for through [`grid::MouseProtocol`] and the encoding
+//!   [`grid::Screen::mouse_sgr`] selects. `None` means the program does not want that event, so
+//!   the UI keeps it for selection or scrollback.
 
 pub mod grid;
 pub mod input;
+pub mod mouse;
 mod session;
 pub mod vt;
 
@@ -26,5 +31,6 @@ pub use grid::{
     palette_color,
 };
 pub use input::{KeyMods, encode_key, encode_paste};
+pub use mouse::{MouseAction, MouseButtonKind, MouseInput, encode_mouse};
 pub use session::{ShellKind, TerminalSession, TerminalSize};
 pub use vt::Parser;

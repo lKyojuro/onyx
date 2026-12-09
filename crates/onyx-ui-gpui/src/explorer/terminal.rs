@@ -10,20 +10,34 @@
 //!
 //! # Following the active folder
 //!
-//! The shell is a child process with its own working directory, and nothing in a plain
-//! `cmd.exe` / PowerShell session reports it back. So the panel keeps the folder it spawned in
-//! ([`OnyxExplorer::terminal_cwd`]) and, when the user browses elsewhere, types a `cd` into the
-//! shell like a user would - only when that cannot disturb anything: see
-//! [`OnyxExplorer::sync_terminal_cwd`]. Real per-command tracking (knowing where the shell
-//! actually is after `cd ..`, `git checkout` or a directory-changing command) needs shell
-//! integration - OSC 7 for the working directory and OSC 133 for prompt marks - which is out of
-//! scope here; the folder the panel last sent the shell to is the best information the UI has.
-//! Restarting the shell in the active folder ([`OnyxExplorer::restart_terminal_shell`]) is the
-//! escape hatch when a command moved it somewhere the UI does not know about.
+//! The shell is a child process with its own working directory. Two signals tie it to the panel:
 //!
-//! The write is also skipped while the panel holds the keyboard, so a half-typed command line is
-//! never followed by a `cd`; the folder is remembered and typed in once the shell is unfocused
-//! and quiet.
+//! - **The shell's own report.** A shell integration hook prints `OSC 7` with the working
+//!   directory and `OSC 133` marks around every prompt; the parser turns those into
+//!   [`Screen::reported_cwd`] and [`Screen::prompt_state`]. A report wins over everything the UI
+//!   remembered (see [`OnyxExplorer::adopt_terminal_reported_cwd`]), so a `cd` typed into the
+//!   shell, a script or a `git checkout` cannot leave the header or the follow bookkeeping
+//!   stale.
+//! - **The typed `cd`.** `cmd.exe` and a PowerShell without the hook report nothing, so the panel
+//!   keeps the folder it sent the shell to ([`OnyxExplorer::terminal_cwd`]) and types a `cd`
+//!   when the user browses elsewhere - only when that cannot disturb anything: never while the
+//!   panel holds the keyboard, never while the shell says it runs a command
+//!   ([`PromptState::Running`]), and in [`PromptState::Unknown`] only once the shell has been
+//!   quiet for [`TERMINAL_IDLE_BEFORE_CD`] ([`OnyxExplorer::try_apply_terminal_cwd`]).
+//!
+//! Restarting the shell in the active folder ([`OnyxExplorer::restart_terminal_shell`]) stays the
+//! escape hatch for a shell that reports nothing at all.
+//!
+//! # Pointer routing
+//!
+//! A program that asked for mouse reports (DEC `?9`, `?1000`, `?1002`, `?1003`) gets every press,
+//! release, motion and wheel notch as a VT mouse report, encoded by
+//! [`onyx_terminal::mouse::encode_mouse`]; holding Shift keeps the pointer and the wheel local,
+//! the Windows Terminal convention. With no report requested - and always for a dead shell - the
+//! panel keeps the event for itself: focus and a selection anchor on the left button, the drag
+//! extends, the right button opens the panel's own menu, the wheel scrolls the scrollback.
+//! [`TerminalMouseModes::route`] is that whole decision, and
+//! [`OnyxExplorer::scroll_terminal`] is where a wheel notch is either reported or scrolled.
 
 use super::*;
 use crate::components::terminal_panel::{
@@ -37,10 +51,20 @@ use onyx_config::{
 };
 use onyx_terminal::{
     Cursor, KeyMods, Screen, ShellKind, TerminalSession, TerminalSize, encode_key,
+    grid::{MouseProtocol, PromptState},
+    mouse::{MouseAction, MouseButtonKind, MouseInput, encode_mouse},
 };
 
 /// Cadence of the output poll while the panel is visible.
 const TERMINAL_WAKE_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long a second press on the same cell still counts as a double click.
+///
+/// Windows' double-click time is a `GetDoubleClickTime()` value, and this crate holds no Win32
+/// access; 500 ms is its default, and both presses have to land on the very same cell, so a fixed
+/// window is not noticeable. It only matters for the routed press path, which is handed a
+/// position but not the platform's click count.
+const TERMINAL_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How long the shell must go without new output before a `cd` may be typed into it.
 ///
@@ -65,6 +89,102 @@ const TERMINAL_GRAVE_KEYS: [&str; 4] = ["`", "grave", "backquote", "dead_grave"]
 fn is_terminal_toggle_key(ev: &KeyDownEvent) -> bool {
     TERMINAL_GRAVE_KEYS.contains(&ev.keystroke.key.as_str())
         || matches!(ev.keystroke.key_char.as_deref(), Some("`" | "´"))
+}
+
+/// Where one pointer event over the grid goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalPointerRoute {
+    /// Encoded as a mouse report and written to the program's stdin; the panel does nothing else
+    /// with the event, so a click never becomes a selection and a report on top of it.
+    Report,
+    /// The panel keeps the event: focus, selection, its own menu or the scrollback.
+    Local,
+}
+
+/// The modifiers one mouse report carries.
+///
+/// The report format has a flag each for Shift, Alt and Control, and none for the Windows key.
+/// Shift is read from here rather than from a second source because it is also the modifier that
+/// forces an event to stay local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TerminalReportModifiers {
+    /// Shift: keeps the pointer and the wheel local (the Windows Terminal convention).
+    pub shift: bool,
+    /// Alt, reported as the Meta flag.
+    pub alt: bool,
+    /// Control, reported as its own flag.
+    pub ctrl: bool,
+}
+
+impl TerminalReportModifiers {
+    /// The report modifiers of a GPUI modifier state.
+    #[must_use]
+    fn from_gpui(modifiers: &gpui_kit::Modifiers) -> Self {
+        Self {
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.control,
+        }
+    }
+}
+
+/// What the program in the panel asked for with the DEC private mouse modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TerminalMouseModes {
+    /// Reporting mode the program chose; [`MouseProtocol::Off`] means the pointer is the UI's.
+    pub protocol: MouseProtocol,
+    /// Whether the bytes use the SGR (`CSI < … M/m`) form instead of the legacy X10 one.
+    pub sgr: bool,
+}
+
+impl TerminalMouseModes {
+    /// Whether a pointer event belongs to the program, given the modifier that overrides it.
+    ///
+    /// This is the whole routing decision: a dead shell and [`MouseProtocol::Off`] leave every
+    /// event to the panel, Shift always does - the panel cannot do a selection otherwise - and
+    /// every other reporting mode takes the event.
+    #[must_use]
+    pub(crate) fn route(self, shift: bool) -> TerminalPointerRoute {
+        if self.protocol == MouseProtocol::Off || shift {
+            TerminalPointerRoute::Local
+        } else {
+            TerminalPointerRoute::Report
+        }
+    }
+
+    /// Whether the program asked for reports at all, wheel and motion included.
+    #[must_use]
+    pub(crate) fn is_reporting(self) -> bool {
+        self.protocol != MouseProtocol::Off
+    }
+}
+
+/// Pointer state the grid's listeners keep between events.
+///
+/// The routed listeners hand over a button and a position rather than the event itself, so what
+/// the modifiers were and which button a report left down has to be remembered here. A report
+/// keeps the flags it was pressed with (`on_modifiers_changed` refreshes them for the hover
+/// paths), so a Shift released mid-drag cannot split one gesture between the program and the
+/// panel.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TerminalPointerState {
+    /// Modifiers the next report carries.
+    modifiers: TerminalReportModifiers,
+    /// Button the program has down because its press was reported.
+    reported_button: Option<MouseButtonKind>,
+    /// Last press the panel handled itself, for counting double and triple clicks.
+    click: Option<TerminalClick>,
+}
+
+/// One press the panel handled itself, so a rapid second press can select a word.
+#[derive(Debug, Clone, Copy)]
+struct TerminalClick {
+    /// When the press happened.
+    at: Instant,
+    /// Cell it landed on.
+    cell: TerminalCellPos,
+    /// How many presses in a row this was, capped at three so a fourth keeps the row.
+    count: usize,
 }
 
 /// Rows of the grid, rebuilt only when the session generation (or the exit flag) changes.
@@ -473,8 +593,13 @@ impl OnyxExplorer {
                         explorer.terminal_last_output_at = Instant::now();
                         cx.notify();
                     }
-                    // A `cd` that was held back lands here, one tick after the shell quiets
-                    // down.
+                    // A shell that reports its own folder through `OSC 7` is the truth about
+                    // where it is; adopting it here keeps the header and the follow logic from
+                    // going stale after a `cd` typed into the shell.
+                    if explorer.adopt_terminal_reported_cwd() {
+                        cx.notify();
+                    }
+                    // A `cd` that was held back lands here, one tick after the shell is free.
                     explorer.try_apply_terminal_cwd(cx);
                     // The cursor blink rides on this same tick: one notify per phase flip,
                     // never a second timer.
@@ -783,21 +908,287 @@ impl OnyxExplorer {
         Some(session.with_screen(|screen| terminal_snap_to_glyph(screen.row(cell.row), cell)))
     }
 
-    /// Starts a selection: a plain press anchors a drag, a double-click selects the word under
-    /// the pointer and a third press selects the whole row.
-    pub(crate) fn begin_terminal_selection(
+    /// What the program in the panel asked for with the DEC private mouse modes.
+    ///
+    /// An exited shell asked for nothing: its mode bits are as dead as its pipes.
+    #[must_use]
+    pub(crate) fn terminal_mouse_modes(&self) -> TerminalMouseModes {
+        self.terminal
+            .as_ref()
+            .filter(|session| !session.is_exited())
+            .map_or(TerminalMouseModes::default(), |session| {
+                session.with_screen(|screen| TerminalMouseModes {
+                    protocol: screen.mouse_protocol(),
+                    sgr: screen.mouse_sgr(),
+                })
+            })
+    }
+
+    /// What the shell last said about its prompt through `OSC 133`.
+    ///
+    /// [`PromptState::Unknown`] for a shell without the integration hook, which is what keeps the
+    /// historical quiet-window heuristic in charge for `cmd.exe`.
+    #[must_use]
+    pub(crate) fn terminal_prompt_state(&self) -> PromptState {
+        self.terminal
+            .as_ref()
+            .map_or(PromptState::Unknown, |session| {
+                session.with_screen(Screen::prompt_state)
+            })
+    }
+
+    /// Folder the shell is in now: its own `OSC 7` report when it has one, otherwise the folder
+    /// the panel last sent it to.
+    #[must_use]
+    pub(crate) fn terminal_current_directory(&self) -> Option<PathBuf> {
+        self.reported_terminal_cwd()
+            .or_else(|| self.terminal_cwd.clone())
+    }
+
+    /// The shell's own idea of its working directory, when it reports one.
+    #[must_use]
+    fn reported_terminal_cwd(&self) -> Option<PathBuf> {
+        self.terminal.as_ref().and_then(|session| {
+            session.with_screen(|screen| screen.reported_cwd().map(Path::to_path_buf))
+        })
+    }
+
+    /// Adopts the shell's own working directory, so a `cd` typed into the shell, a script or a
+    /// `git checkout` cannot leave Onyx's idea of the folder behind.
+    ///
+    /// Returns whether the recorded folder changed. A shell without the integration hook reports
+    /// nothing and the typed-`cd` bookkeeping stays exactly as it was; a report for a folder that
+    /// no longer exists is ignored, because it would name a directory the following `cd` cannot
+    /// enter.
+    fn adopt_terminal_reported_cwd(&mut self) -> bool {
+        let Some(reported) = self.reported_terminal_cwd() else {
+            return false;
+        };
+        if !reported.is_dir() {
+            return false;
+        }
+        let key = normalize_folder_key(&reported);
+        let changed = self
+            .terminal_cwd
+            .as_deref()
+            .is_none_or(|cwd| normalize_folder_key(cwd) != key);
+        if changed {
+            self.terminal_cwd = Some(reported);
+        }
+        // A `cd` queued for the folder the shell already sits in has nothing left to do.
+        if self
+            .terminal_pending_cwd
+            .as_deref()
+            .is_some_and(|pending| normalize_folder_key(pending) == key)
+        {
+            self.terminal_pending_cwd = None;
+        }
+        changed
+    }
+
+    /// Remembers the modifier keys for the pointer paths that cannot read the window.
+    ///
+    /// The routed listeners hand over a button and a position, not the event, so the window's
+    /// `modifiers_changed` events are the only live source for a hover or a release. A press
+    /// refreshes the same field from the window itself, which is authoritative.
+    pub(crate) fn note_terminal_pointer_modifiers(&mut self, modifiers: gpui_kit::Modifiers) {
+        self.terminal_pointer.modifiers = TerminalReportModifiers::from_gpui(&modifiers);
+    }
+
+    /// Routes a press over the grid: as a mouse report to the program, or as the panel's own
+    /// focus, selection and context menu.
+    ///
+    /// A program that asked for reports does not read the keyboard for pointer input, so a press
+    /// that is not forwarded leaves `vim`, `htop` or `less` looking frozen. Shift keeps the press
+    /// local - that is the Windows Terminal convention, and without it a selection inside a
+    /// full-screen program would be impossible.
+    pub(crate) fn terminal_pointer_press(
         &mut self,
-        ev: &MouseDownEvent,
+        button: MouseButton,
+        position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_terminal_panel(window, cx);
-        self.close_terminal_context_menu(cx);
-        let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
-        let Some(cell) = self.terminal_pointer_cell(pointer) else {
+        // The listener has no event to read the modifiers from, so the window answers for the
+        // press itself; the value is remembered for the move and release that follow.
+        let modifiers = TerminalReportModifiers::from_gpui(&window.modifiers());
+        self.terminal_pointer.modifiers = modifiers;
+        let Some(kind) = terminal_mouse_button_kind(button) else {
+            // Back and forward have no VT report, and window navigation is not the panel's.
             return;
         };
-        match ev.click_count {
+        let pointer = terminal_pointer_point(position);
+        if self.terminal_mouse_modes().route(modifiers.shift) == TerminalPointerRoute::Report {
+            if button == MouseButton::Left {
+                // A click into a full-screen program still puts the keyboard in the panel.
+                self.focus_terminal_panel(window, cx);
+            }
+            self.close_terminal_context_menu(cx);
+            // The program's own click handling replaces the panel's selection.
+            self.clear_terminal_selection(cx);
+            self.terminal_pointer.reported_button = Some(kind);
+            self.terminal_pointer.click = None;
+            self.report_terminal_mouse(pointer, MouseAction::Press(kind), modifiers, cx);
+            // The program owns the press: no selection, no menu on top of it.
+            cx.stop_propagation();
+            return;
+        }
+        // Local: exactly the behaviour a click had before mouse reports existed.
+        match button {
+            MouseButton::Left => {
+                let Some(cell) = self.terminal_pointer_cell(pointer) else {
+                    return;
+                };
+                self.focus_terminal_panel(window, cx);
+                self.close_terminal_context_menu(cx);
+                let click_count = self.next_terminal_click_count(cell);
+                self.start_terminal_selection_at(cell, click_count, cx);
+            }
+            MouseButton::Right => self.open_terminal_context_menu_at(pointer, window, cx),
+            _ => {}
+        }
+    }
+
+    /// Routes a movement over the grid: a motion report to the program, or the panel's own drag.
+    pub(crate) fn terminal_pointer_move(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer = terminal_pointer_point(position);
+        let modifiers = self.terminal_pointer.modifiers;
+        // A drag that started locally stays local: Shift may come off in the middle of a
+        // selection without the rest of the gesture going to the program.
+        let local_drag = self.terminal_selection_anchor.is_some();
+        if !local_drag
+            && self.terminal_mouse_modes().route(modifiers.shift) == TerminalPointerRoute::Report
+        {
+            // `encode_mouse` knows which protocols report motion at all (`?9` and `?1000` do
+            // not); the modes that asked for it get every move.
+            if self.report_terminal_mouse(pointer, MouseAction::Move, modifiers, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        self.update_terminal_selection(pointer, cx);
+    }
+
+    /// Routes a button release: the matching report, or the end of the panel's own drag.
+    pub(crate) fn terminal_pointer_release(
+        &mut self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = terminal_mouse_button_kind(button) else {
+            return;
+        };
+        let pointer = terminal_pointer_point(position);
+        let modifiers = self.terminal_pointer.modifiers;
+        let reported_press = self.terminal_pointer.reported_button == Some(kind);
+        if reported_press {
+            self.terminal_pointer.reported_button = None;
+        }
+        // A release belongs to whatever the press did: once the program has the button down it
+        // has to see it go up, and a drag the panel started has to end in the panel.
+        let local_drag = self.terminal_selection_anchor.is_some();
+        if !local_drag
+            && (reported_press
+                || self.terminal_mouse_modes().route(modifiers.shift)
+                    == TerminalPointerRoute::Report)
+        {
+            self.report_terminal_mouse(pointer, MouseAction::Release(kind), modifiers, cx);
+            return;
+        }
+        self.end_terminal_selection(cx);
+    }
+
+    /// Bytes for one mouse report, written to the shell.
+    ///
+    /// Returns `false` when there is nothing to report: no cell under the pointer, or a protocol
+    /// that does not carry this action at all (`?9` has neither release nor motion).
+    fn report_terminal_mouse(
+        &mut self,
+        pointer: (f32, f32),
+        action: MouseAction,
+        modifiers: TerminalReportModifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modes = self.terminal_mouse_modes();
+        let Some((col, row)) = self.terminal_mouse_cell(pointer) else {
+            return false;
+        };
+        let input = MouseInput {
+            col,
+            row,
+            action,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.ctrl,
+        };
+        let Some(bytes) = encode_mouse(&input, modes.protocol, modes.sgr) else {
+            return false;
+        };
+        self.write_terminal_input(&bytes, cx);
+        true
+    }
+
+    /// Pointer cell in the 1-based form a mouse report carries.
+    fn terminal_mouse_cell(&self, pointer: (f32, f32)) -> Option<(u16, u16)> {
+        let cell = self.terminal_pointer_cell(pointer)?;
+        Some((cell.col.saturating_add(1), cell.row.saturating_add(1)))
+    }
+
+    /// Reports a wheel notch to the program when it asked for pointer reports.
+    ///
+    /// Returns `true` when the notch was the program's, so the caller leaves the scrollback
+    /// alone - `less`, `vim` and `htop` scroll their own viewport. Shift keeps the wheel local,
+    /// as does a protocol without wheel reports, which leaves today's scrollback scrolling in
+    /// place.
+    fn report_terminal_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let Some(action) = terminal_wheel_action(&ev.delta) else {
+            return false;
+        };
+        let modes = self.terminal_mouse_modes();
+        let modifiers = TerminalReportModifiers::from_gpui(&ev.modifiers);
+        if !modes.is_reporting() || modifiers.shift {
+            return false;
+        }
+        let pointer = terminal_pointer_point(ev.position);
+        self.report_terminal_mouse(pointer, action, modifiers, cx)
+    }
+
+    /// Click count of a press the panel handles itself.
+    ///
+    /// The routed listeners hand over a position rather than the platform's click count, so a
+    /// press on the same cell within [`TERMINAL_CLICK_INTERVAL`] continues a run: two presses
+    /// select the word, a third the whole row, and a fourth keeps the row.
+    fn next_terminal_click_count(&mut self, cell: TerminalCellPos) -> usize {
+        let now = Instant::now();
+        let count = self.terminal_pointer.click.map_or(1, |last| {
+            let quick = now.saturating_duration_since(last.at) <= TERMINAL_CLICK_INTERVAL;
+            if quick && last.cell == cell {
+                (last.count.saturating_add(1)).min(3)
+            } else {
+                1
+            }
+        });
+        self.terminal_pointer.click = Some(TerminalClick {
+            at: now,
+            cell,
+            count,
+        });
+        count
+    }
+
+    /// Starts a selection at `cell` for a press that was clicked `click_count` times.
+    fn start_terminal_selection_at(
+        &mut self,
+        cell: TerminalCellPos,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match click_count {
             0 | 1 => {
                 // The drag that may follow decides what is selected, so a plain click clears.
                 self.terminal_selection = None;
@@ -859,15 +1250,14 @@ impl OnyxExplorer {
         }
     }
 
-    /// Opens the panel's own context menu at the pointer.
-    pub(crate) fn open_terminal_context_menu(
+    /// Opens the panel's own context menu at a window position, taking the keyboard with it.
+    fn open_terminal_context_menu_at(
         &mut self,
-        ev: &MouseDownEvent,
+        pointer: (f32, f32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_terminal_panel(window, cx);
-        let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
         self.terminal_menu = Some(TerminalMenuState::new(pointer));
         cx.notify();
     }
@@ -941,11 +1331,11 @@ impl OnyxExplorer {
             TerminalMenuAction::Copy => self.copy_terminal_selection(cx),
             TerminalMenuAction::Paste => self.paste_terminal_clipboard(cx),
             TerminalMenuAction::OpenFolderHere => {
-                // The folder the shell is known to run in; the browsing folder when that is
-                // unknown or no longer local.
+                // The folder the shell is known to run in - its own report when it sends one,
+                // the typed `cd` otherwise - and the browsing folder when that is unknown or no
+                // longer local.
                 let target = self
-                    .terminal_cwd
-                    .clone()
+                    .terminal_current_directory()
                     .filter(|path| path.is_dir())
                     .unwrap_or_else(|| self.active_directory());
                 if target.is_dir() {
@@ -981,7 +1371,13 @@ impl OnyxExplorer {
         true
     }
 
-    /// Wheel scrolling over the panel moves the screen's scrollback, never the file list.
+    /// Wheel scrolling over the panel: a mouse report to the program, or the screen's scrollback.
+    ///
+    /// This is the one wheel path the panel has, so the routing lives here rather than in a
+    /// second listener: a program that asked for mouse reports gets the notch as a report (see
+    /// [`OnyxExplorer::report_terminal_wheel`]) and the scrollback does not move, which is what
+    /// makes `less`, `vim` and `htop` scroll their own view. Everything else - no reports, Shift
+    /// held, or a protocol without wheel reports - scrolls the scrollback as before.
     ///
     /// A selection is dropped whenever the viewport actually moves: selection corners are
     /// visible rows, and after a scroll those rows hold different text, so keeping the range
@@ -993,6 +1389,10 @@ impl OnyxExplorer {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.report_terminal_wheel(ev, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let cell_h = self.terminal_cell_metrics.cell_h;
         let lines = terminal_panel::terminal_scroll_delta(wheel_pixels(&ev.delta, cell_h), cell_h);
         if lines == 0 {
@@ -1036,11 +1436,13 @@ impl OnyxExplorer {
 
     /// Moves the shell to the folder the user is now browsing, if that is safe.
     ///
-    /// Called after every directory change. The write is skipped - and remembered - while the
-    /// panel holds the keyboard (the user is typing into the shell) or while the shell is still
-    /// painting output; [`OnyxExplorer::try_apply_terminal_cwd`] retries from the wake loop once
-    /// it goes quiet. Virtual folders (archives, remotes, the Recycle Bin) have no shell
-    /// counterpart, so they leave the shell where it is.
+    /// Called after every directory change. The target is compared against
+    /// [`OnyxExplorer::terminal_current_directory`], so a shell that reports its own folder
+    /// through `OSC 7` is never sent a `cd` for the folder it already sits in. The write is
+    /// skipped - and remembered - while the panel holds the keyboard (the user is typing into
+    /// the shell) or while the shell is running a command; [`OnyxExplorer::try_apply_terminal_cwd`]
+    /// retries from the wake loop once that is over. Virtual folders (archives, remotes, the
+    /// Recycle Bin) have no shell counterpart, so they leave the shell where it is.
     pub(crate) fn sync_terminal_cwd(&mut self, cx: &mut Context<Self>) {
         if !self.config.terminal_follow_folder || !self.terminal_visible {
             self.terminal_pending_cwd = None;
@@ -1060,7 +1462,7 @@ impl OnyxExplorer {
         }
         let target_key = normalize_folder_key(&target);
         if self
-            .terminal_cwd
+            .terminal_current_directory()
             .as_deref()
             .is_some_and(|cwd| normalize_folder_key(cwd) == target_key)
         {
@@ -1071,10 +1473,13 @@ impl OnyxExplorer {
         self.try_apply_terminal_cwd(cx);
     }
 
-    /// Writes the pending `cd` once the shell is idle and the panel is not focused.
+    /// Writes the pending `cd` once the shell may take one and the panel is not focused.
     ///
     /// Runs from the navigation hook and from the 25 ms wake loop, so a folder queued up while
-    /// the shell was busy lands as soon as it goes quiet, without any timer of its own.
+    /// the shell was busy lands as soon as it is free, without any timer of its own. Whether it
+    /// is free comes from the shell itself when it has the integration hook
+    /// ([`PromptState::Ready`]: at a prompt, so the line runs as a command) and from the quiet
+    /// window otherwise ([`terminal_cd_is_safe`]).
     pub(super) fn try_apply_terminal_cwd(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.terminal_pending_cwd.clone() else {
             return;
@@ -1083,10 +1488,13 @@ impl OnyxExplorer {
             self.terminal_pending_cwd = None;
             return;
         }
-        if self.terminal_has_focus
-            || !terminal_session_is_idle(self.terminal_last_output_at, Instant::now())
-        {
-            // Typing into the shell, or it is still printing: wait for a quieter moment.
+        if self.terminal_has_focus {
+            // Typing into the shell: wait until the keyboard is elsewhere.
+            return;
+        }
+        let idle = terminal_session_is_idle(self.terminal_last_output_at, Instant::now());
+        if !terminal_cd_is_safe(self.terminal_prompt_state(), idle) {
+            // The shell is running a command, or it is still printing and reports no prompt.
             return;
         }
         let Some(shell) = self
@@ -1127,6 +1535,8 @@ impl OnyxExplorer {
         self.terminal_selection = None;
         self.terminal_selection_anchor = None;
         self.terminal_menu = None;
+        // A new process starts with no reports asked for and no button held.
+        self.terminal_pointer = TerminalPointerState::default();
         self.ensure_terminal_session(cx);
         self.terminal_last_output_at = Instant::now();
         self.refresh_terminal_size(cx);
@@ -1177,9 +1587,15 @@ impl OnyxExplorer {
         self.terminal_has_focus = self.terminal_focus.is_focused(window);
         if self.terminal.is_none() && self.terminal_error.is_none() {
             // Restored as open from the session file: create the shell now, after Frame 1, and
-            // never during startup of a window whose panel is closed.
+            // never during startup of a window whose panel is closed. This is the whole restore
+            // path - it spawns one process in the active folder with the shell the config names
+            // (`ShellKind::from_config`) and leaves the dock side, height and width that
+            // `initial_session` already restored untouched.
             self.ensure_terminal_session(cx);
         }
+        // The shell's own report wins over the typed-`cd` bookkeeping, so the header badge is
+        // right on this frame even after a `cd` the UI did not type.
+        self.adopt_terminal_reported_cwd();
         // A finished splitter drag leaves a new height behind; write it down once the gesture
         // is over instead of on every drag frame.
         if self.splitter_drag.is_none()
@@ -1255,13 +1671,72 @@ fn terminal_cursor_blinks(focused: bool, shell_alive: bool, reduce_motion: bool)
     focused && shell_alive && !reduce_motion
 }
 
-/// Whether the shell has been quiet long enough for a `cd` to be safe to type.
+/// Whether the shell has been quiet long enough for a `cd` to be safe.
 ///
 /// `last_output_at` is the last moment the session generation moved, so "idle" means the
 /// shell has not painted anything for [`TERMINAL_IDLE_BEFORE_CD`].
 #[must_use]
 pub(crate) fn terminal_session_is_idle(last_output_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_output_at) >= TERMINAL_IDLE_BEFORE_CD
+}
+
+/// Whether a queued `cd` may be typed into the shell now.
+///
+/// The shell's own `OSC 133` marks are the better signal whenever they exist, because silence
+/// says nothing about whether a command is running: a `npm run dev` that has not printed for a
+/// minute is silent and busy at the same time.
+///
+/// - [`PromptState::Ready`] - the shell sits at a prompt, so a typed line runs as a command.
+///   The quiet window from [`terminal_session_is_idle`] is not needed.
+/// - [`PromptState::Unknown`] - no hook, no marker: the historical quiet-window heuristic,
+///   unchanged.
+/// - [`PromptState::Running`] - a command line was accepted and is executing; anything written
+///   would land on its stdin, so the `cd` waits however quiet the output is.
+#[must_use]
+fn terminal_cd_is_safe(prompt: PromptState, idle: bool) -> bool {
+    match prompt {
+        PromptState::Ready => true,
+        PromptState::Unknown => idle,
+        PromptState::Running => false,
+    }
+}
+
+/// Window position of a pointer event as the plain pair the hit test takes.
+fn terminal_pointer_point(position: Point<Pixels>) -> (f32, f32) {
+    (f32::from(position.x), f32::from(position.y))
+}
+
+/// The report button for a GPUI button; the navigation buttons have no VT report.
+fn terminal_mouse_button_kind(button: MouseButton) -> Option<MouseButtonKind> {
+    match button {
+        MouseButton::Left => Some(MouseButtonKind::Left),
+        MouseButton::Right => Some(MouseButtonKind::Right),
+        MouseButton::Middle => Some(MouseButtonKind::Middle),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+/// Wheel direction of a scroll delta, as the report a program expects.
+///
+/// A [`ScrollDelta`] is positive away from the user - `WM_MOUSEWHEEL` forwards the wheel with a
+/// positive delta - which is the notch a VT reports as button 4, [`MouseAction::WheelUp`]. A
+/// Shift+wheel arrives as a horizontal delta with no vertical component and stays local, and the
+/// magnitude is the platform's lines-per-notch setting rather than a count of notches, so one
+/// event is one report.
+#[must_use]
+fn terminal_wheel_action(delta: &ScrollDelta) -> Option<MouseAction> {
+    let y = match delta {
+        ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+    };
+    if !y.is_finite() || y == 0.0 {
+        return None;
+    }
+    Some(if y > 0.0 {
+        MouseAction::WheelUp
+    } else {
+        MouseAction::WheelDown
+    })
 }
 
 /// Measures the monospace face the grid paints with at `font_size`.
@@ -1372,5 +1847,135 @@ mod tests {
         assert!(!is_terminal_toggle_key(&key_down("=", Some("+"))));
         assert!(!is_terminal_toggle_key(&key_down("-", Some("-"))));
         assert!(!is_terminal_toggle_key(&key_down("tab", None)));
+    }
+
+    /// The whole pointer routing table: protocol × Shift.
+    #[test]
+    fn a_report_is_forwarded_exactly_when_the_protocol_asks_and_shift_is_off() {
+        let modes = |protocol| TerminalMouseModes {
+            protocol,
+            sgr: false,
+        };
+        for protocol in [
+            MouseProtocol::X10,
+            MouseProtocol::Button,
+            MouseProtocol::AnyMotion,
+        ] {
+            // The program asked for the pointer: everything it reports belongs to it.
+            assert_eq!(
+                modes(protocol).route(false),
+                TerminalPointerRoute::Report,
+                "{protocol:?} without Shift"
+            );
+            // Shift is the local override: selection and scrollback stay reachable.
+            assert_eq!(
+                modes(protocol).route(true),
+                TerminalPointerRoute::Local,
+                "{protocol:?} with Shift"
+            );
+            assert!(modes(protocol).is_reporting());
+        }
+        // No protocol: every event is the panel's, with or without Shift.
+        assert_eq!(
+            modes(MouseProtocol::Off).route(false),
+            TerminalPointerRoute::Local
+        );
+        assert_eq!(
+            modes(MouseProtocol::Off).route(true),
+            TerminalPointerRoute::Local
+        );
+        assert!(!modes(MouseProtocol::Off).is_reporting());
+        // Nothing is reported for a session that never asked: the default is `Off`.
+        assert_eq!(
+            TerminalMouseModes::default().route(false),
+            TerminalPointerRoute::Local
+        );
+    }
+
+    #[test]
+    fn the_gpui_modifiers_map_onto_the_report_flags() {
+        let modifiers = gpui_kit::Modifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..gpui_kit::Modifiers::default()
+        };
+        let report = TerminalReportModifiers::from_gpui(&modifiers);
+        assert!(report.shift && report.alt && report.ctrl);
+        // The Windows key has no flag in the report format and is ignored.
+        let platform_only = gpui_kit::Modifiers {
+            platform: true,
+            ..gpui_kit::Modifiers::default()
+        };
+        assert_eq!(
+            TerminalReportModifiers::from_gpui(&platform_only),
+            TerminalReportModifiers::default()
+        );
+    }
+
+    #[test]
+    fn every_button_but_the_navigation_ones_has_a_report_button() {
+        assert_eq!(
+            terminal_mouse_button_kind(MouseButton::Left),
+            Some(MouseButtonKind::Left)
+        );
+        assert_eq!(
+            terminal_mouse_button_kind(MouseButton::Right),
+            Some(MouseButtonKind::Right)
+        );
+        assert_eq!(
+            terminal_mouse_button_kind(MouseButton::Middle),
+            Some(MouseButtonKind::Middle)
+        );
+        // Back and forward are window navigation, not a VT report.
+        assert_eq!(
+            terminal_mouse_button_kind(MouseButton::Navigate(NavigationDirection::Back)),
+            None
+        );
+        assert_eq!(
+            terminal_mouse_button_kind(MouseButton::Navigate(NavigationDirection::Forward)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_wheel_notch_away_from_the_user_is_a_wheel_up_report() {
+        // `WM_MOUSEWHEEL` sends the wheel-up notch as a positive delta.
+        let up = ScrollDelta::Lines(point(0.0, 3.0));
+        let down = ScrollDelta::Lines(point(0.0, -3.0));
+        assert_eq!(terminal_wheel_action(&up), Some(MouseAction::WheelUp));
+        assert_eq!(terminal_wheel_action(&down), Some(MouseAction::WheelDown));
+        // A precise (touchpad) delta follows the same sign.
+        let precise_up = ScrollDelta::Pixels(point(px(0.0), px(53.0)));
+        assert_eq!(
+            terminal_wheel_action(&precise_up),
+            Some(MouseAction::WheelUp)
+        );
+        // Shift+wheel arrives as a horizontal delta: nothing vertical to report.
+        let horizontal = ScrollDelta::Lines(point(3.0, 0.0));
+        assert_eq!(terminal_wheel_action(&horizontal), None);
+        // A sub-line delta from a trackpad pan is not a notch either.
+        assert_eq!(
+            terminal_wheel_action(&ScrollDelta::Pixels(point(px(0.0), px(0.0)))),
+            None
+        );
+        assert_eq!(
+            terminal_wheel_action(&ScrollDelta::Lines(point(0.0, f32::NAN))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cd_needs_a_prompt_when_the_shell_marks_one() {
+        // At a prompt the `cd` may go immediately: the quiet window is only a stand-in for
+        // not knowing where the shell is.
+        assert!(terminal_cd_is_safe(PromptState::Ready, false));
+        assert!(terminal_cd_is_safe(PromptState::Ready, true));
+        // No marker (cmd.exe): the historical heuristic decides, unchanged.
+        assert!(!terminal_cd_is_safe(PromptState::Unknown, false));
+        assert!(terminal_cd_is_safe(PromptState::Unknown, true));
+        // A running command never gets a `cd`, however quiet it has been.
+        assert!(!terminal_cd_is_safe(PromptState::Running, false));
+        assert!(!terminal_cd_is_safe(PromptState::Running, true));
     }
 }

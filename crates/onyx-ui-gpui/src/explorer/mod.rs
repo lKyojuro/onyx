@@ -64,10 +64,10 @@ use operations::{ClipboardCommand, FileOperation};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity,
     ExternalPaths, FileDropEvent, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    ParentElement, Pixels, Point, Render, RenderImage, Role, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, canvas,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, ParentElement, Pixels, Point, Render, RenderImage, Role, ScrollDelta,
+    ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, canvas,
     component::input::{InputEvent, InputState},
     div, point, px, size,
 };
@@ -655,6 +655,10 @@ pub struct OnyxExplorer {
     pub(crate) terminal_grid_origin: std::rc::Rc<std::cell::RefCell<Option<(f32, f32)>>>,
     /// The panel's own context menu, open at the window position of a right-click.
     pub(crate) terminal_menu: Option<TerminalMenuState>,
+    /// Pointer gesture state the grid's mouse listeners have to remember between events: the
+    /// modifiers a mouse report carries, the button the program has down, and the click count
+    /// that turns two presses into a word selection.
+    terminal_pointer: terminal::TerminalPointerState,
     pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
     pub(crate) column_reorder: Option<file_pane::ActiveColumnReorder>,
     suppress_next_header_click: bool,
@@ -1065,6 +1069,7 @@ impl OnyxExplorer {
             terminal_selection_anchor: None,
             terminal_grid_origin: std::rc::Rc::new(std::cell::RefCell::new(None)),
             terminal_menu: None,
+            terminal_pointer: terminal::TerminalPointerState::default(),
             column_resize: None,
             column_reorder: None,
             suppress_next_header_click: false,

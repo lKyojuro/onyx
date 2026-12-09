@@ -1,6 +1,6 @@
 # Onyx — Implementierungsplan: Eingebettetes Terminal
 
-Stand: Phase 1–3 erledigt (Dock unten/links/rechts, Ordner folgen, AltGr, Paste,
+Stand: Phase 1–4 erledigt, Mouse-Reporting und Benchmarks vorgezogen (Dock unten/links/rechts, Ordner folgen, AltGr, Paste,
 Auswahl/Copy, Kontextmenü), Doku/ADR stehen. Dieser Plan ist die
 Abarbeitungsliste für das eingebettete Terminal — von „benutzbar" zu „daily driver".
 
@@ -105,22 +105,26 @@ ohne Inhalt zu verlieren; Farben passen in Dark und Light.
 spaltengenau, der Vorschub innerhalb eines Runs hängt an der Schrift (CJK fällt auf einen
 Fallback zurück). Kombinierende Zeichen belegen eine eigene Zelle.
 
-## 5. Phase 4 — Shell-Integration (echtes „folgt dem Ordner")
+## 5. Phase 4 — Shell-Integration (erledigt, siehe Einschränkung)
 
 Ersetzt die Heuristik aus T1.5 durch belastbare Signale.
 
-- [ ] **T4.1** Prompt-Hook beim Spawn injizieren (PowerShell: `-NoExit -Command` mit eigener
+- [x] **T4.1** Prompt-Hook beim Spawn injizieren (PowerShell: `-NoExit -Command` mit eigener
       `prompt`-Funktion, die `OSC 133;A` und `OSC 7;file://host/pfad` sendet; `cmd.exe`:
       `PROMPT`-Trick oder Follow für cmd deaktivieren und dokumentieren).
-- [ ] **T4.2** Parser: `OSC 7` → `Screen::set_reported_cwd`, `OSC 133` → Prompt-Zustand
+- [x] **T4.2** Parser: `OSC 7` → `Screen::set_reported_cwd`, `OSC 133` → Prompt-Zustand
       (idle/running), damit `cd` **nur an einem echten Prompt** geschrieben wird.
-- [ ] **T4.3** Header zeigt den vom Shell gemeldeten Ordner, nicht den gemerkten.
-- [ ] **T4.4** Optionaler Schalter „Ordner folgen" pro Panel, plus „einmalig hier öffnen".
-- [ ] **T4.5** Session-Wiederherstellung über App-Neustart: Ordner + Shell + Panel-Seite merken,
+- [x] **T4.3** Header zeigt den vom Shell gemeldeten Ordner, nicht den gemerkten.
+- [x] **T4.4** Optionaler Schalter „Ordner folgen" pro Panel, plus „einmalig hier öffnen".
+- [x] **T4.5** Session-Wiederherstellung über App-Neustart: Ordner + Shell + Panel-Seite merken,
       Prozess frisch starten (die ConPTY überlebt das Fenster nicht).
 
 **Akzeptanz:** Nach `cd ..` in der Shell zeigt der Explorer-Wechsel in den Ordner den korrekten
 Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
+
+**Einschränkung:** Der PowerShell-Hook sendet `OSC 133;A` und `OSC 7`, aber kein `133;C` —
+`PromptState::Running` entsteht also nie. Ein Prä-Exec-Hook (`PSConsoleHostReadLine`-Wrapper)
+fehlt; die Ruhe-Heuristik bleibt deshalb der zweite Gate. `cmd.exe` hat gar keinen Hook.
 
 ## 6. Phase 5 — Komfort
 
@@ -131,7 +135,7 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
 - [ ] **T5.4** Glocke (`BEL`) als Taskleisten-Hinweis bei unfokussiertem Fenster.
 - [ ] **T5.5** Drag & Drop von Dateien/Pfaden ins Panel (Pfad als Text einfügen, gequotet).
 - [ ] **T5.6** Elevated Shell (Admin-PowerShell) über `ShellExecuteW` mit `runas`.
-- [ ] **T5.7** Mouse-Reporting (`?1000h`/`?1006h`), damit `vim`, `htop`, `less` bedienbar sind.
+- [x] **T5.7** Mouse-Reporting (`?1000h`/`?1006h`), damit `vim`, `htop`, `less` bedienbar sind.
 - [ ] **T5.8** Terminal-Splits (zwei Sessions nebeneinander) — optional, nur wenn T5.1 steht.
 
 ## 7. Phase 6 — Robustheit und Performance
@@ -144,7 +148,7 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
       Standard-Limit).
 - [ ] **T6.5** Exit-Pfade: Shell-Crash, sofortiger Exit, Fenster schließen mit laufendem Befehl,
       Absturz des Reader-Threads (Log + lesbare Meldung).
-- [ ] **T6.6** Benchmarks: Bytes → Screen (Parser-Durchsatz), Render-Zeit pro Frame für 200×50.
+- [x] **T6.6** Benchmarks: Bytes → Screen (Parser-Durchsatz), Render-Zeit pro Frame für 200×50.
 
 ## 8. Phase 7 — Tests, Doku, Release
 
@@ -164,7 +168,7 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
 | 1 | Dock-Seiten + Ordner folgen | erledigt |
 | 2 | AltGr, Paste, Copy, Kontextmenü (IME offen) | erledigt |
 | 3 | Wide-Chars, Reflow, Palette, Zoom | erledigt |
-| 4 | Shell-Integration, Session-Restore | 2–3 Tage |
+| 4 | Shell-Integration, Session-Restore | erledigt |
 | 5 | Tabs, Suche, Links, Mouse, Elevated | 4–6 Tage |
 | 6 | Robustheit, Performance, Benchmarks | 2 Tage |
 | 7 | Tests, Doku, ADR | Doku/ADR erledigt |

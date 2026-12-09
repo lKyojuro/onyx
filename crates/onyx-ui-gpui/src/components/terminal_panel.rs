@@ -40,6 +40,13 @@
 //! [`terminal_selection_text`] and paste hands clipboard text to `onyx_terminal::encode_paste`,
 //! both decided here rather than in the panel's paint code.
 //!
+//! Every press, move and release on the grid is *also* forwarded to the explorer's pointer
+//! router (`terminal_pointer_press` / `terminal_pointer_move` / `terminal_pointer_release`),
+//! which turns it into a mouse report while the program in the shell has asked for one
+//! (`?1000`/`?1006`). The routing decision and the report encoding live there; the panel only
+//! wires the events and keeps its selection gesture for a plain shell, so a click is a copy
+//! gesture in `cmd.exe` and a click in `vim`.
+//!
 //! The right-click menu is this panel's own ([`TerminalMenuState`], [`TerminalMenuAction`])
 //! rather than `components/context_menu.rs`: that menu is built around file targets
 //! (`ContextMenuTarget::{Item, Background, ColumnHeader, RecycleItem, RecycleBackground}`),
@@ -193,11 +200,21 @@ pub fn terminal_size_for_panel(
     TerminalSize::from_pixels(inner_w, inner_h, metrics.cell_w, metrics.cell_h)
 }
 
-/// Screen-space scroll delta for a wheel delta in pixels.
+/// Screen lines to scroll for a wheel delta in pixels, positive towards the live bottom.
 ///
-/// `Screen::scroll` counts negative deltas as "back into history", so a wheel-up (which
-/// `wheel_pixels` already reports as positive) becomes a negative delta here, and a wheel-down
-/// returns towards the live bottom.
+/// The sign follows the *wheel*, not the pixel axis, and both sides it sits between already
+/// agree on that: [`wheel_pixels`] reports a notch rolled downwards as a positive pixel count
+/// (the same value the file pane adds to its downward-growing offset), and
+/// [`Screen::scroll`] counts positive deltas as "towards the live bottom" while negative ones
+/// walk back into history. So the pixel sign passes straight through - a wheel-down returns
+/// `> 0` and a wheel-up `< 0`. Negating it here as well would flip the viewport against the
+/// wheel, which is exactly the reported bug: wheeling down jumped into the past.
+///
+/// Sub-line jitter (a high-resolution touchpad tick) yields `0`, and the magnitude is clamped
+/// so a clipped hit test cannot sweep the whole scrollback.
+///
+/// [`wheel_pixels`]: crate::components::smooth_scroll::wheel_pixels
+/// [`Screen::scroll`]: onyx_terminal::Screen::scroll
 #[must_use]
 pub fn terminal_scroll_delta(wheel_px: f32, cell_h: f32) -> i32 {
     if !wheel_px.is_finite() || cell_h <= 0.0 {
@@ -210,7 +227,7 @@ pub fn terminal_scroll_delta(wheel_px: f32, cell_h: f32) -> i32 {
     // A wheel notch is one to three lines; anything bigger is a clipped hit test, not a
     // request to jump scrollback.
     let clamped = lines.clamp(-64.0, 64.0);
-    -(clamped as i32)
+    clamped as i32
 }
 
 /// SGR attributes of a run, as far as painting is concerned.
@@ -1560,33 +1577,44 @@ fn render_terminal_grid(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|explorer, ev: &MouseDownEvent, window, cx| {
-                explorer.begin_terminal_selection(ev, window, cx);
+                // The router owns this press: with mouse reporting on (`?1000`/`?1006`) it
+                // reports the click to the program, otherwise it runs exactly the selection
+                // gesture the panel always had, so the grid does not repeat either decision.
+                explorer.terminal_pointer_press(MouseButton::Left, ev.position, window, cx);
                 cx.stop_propagation();
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|explorer, ev: &MouseDownEvent, window, cx| {
-                explorer.open_terminal_context_menu(ev, window, cx);
+                // Same split: a report to the program, or the panel's own context menu.
+                explorer.terminal_pointer_press(MouseButton::Right, ev.position, window, cx);
                 cx.stop_propagation();
             }),
         )
         .on_mouse_move(cx.listener(|explorer, ev: &MouseMoveEvent, _, cx| {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
-                explorer.update_terminal_selection(pointer, cx);
-            }
+            // Unconditional: a motion report needs the move even with no button held, and the
+            // router decides between reporting it and extending the panel's own drag.
+            explorer.terminal_pointer_move(ev.position, cx);
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
-                explorer.end_terminal_selection(cx);
+            cx.listener(|explorer, ev: &MouseUpEvent, _, cx| {
+                explorer.terminal_pointer_release(MouseButton::Left, ev.position, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Right,
+            cx.listener(|explorer, ev: &MouseUpEvent, _, cx| {
+                explorer.terminal_pointer_release(MouseButton::Right, ev.position, cx);
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|explorer, _: &MouseUpEvent, _, cx| {
-                explorer.end_terminal_selection(cx);
+            cx.listener(|explorer, ev: &MouseUpEvent, _, cx| {
+                // A release outside the grid is still the end of the gesture: without it the
+                // router would keep the button down and the next hover would drag or report.
+                explorer.terminal_pointer_release(MouseButton::Left, ev.position, cx);
             }),
         );
 
@@ -1987,7 +2015,9 @@ fn render_terminal_menu_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::smooth_scroll::wheel_pixels;
     use crate::theme::ThemePalette;
+    use gpui_kit::ScrollDelta;
 
     fn cell(ch: char, fg: Color, bg: Color) -> Cell {
         Cell {
@@ -2147,18 +2177,38 @@ mod tests {
     }
 
     #[test]
-    fn wheel_pixels_map_to_whole_grid_lines_with_history_upwards() {
+    fn wheel_pixels_map_to_whole_grid_lines() {
         assert_eq!(terminal_scroll_delta(0.0, TERMINAL_LINE_HEIGHT), 0);
-        // Wheel up (positive pixels) walks back into history: a negative screen delta.
-        assert_eq!(terminal_scroll_delta(16.0, TERMINAL_LINE_HEIGHT), -1);
-        assert_eq!(terminal_scroll_delta(48.0, TERMINAL_LINE_HEIGHT), -3);
-        // Wheel down returns towards the live bottom.
-        assert_eq!(terminal_scroll_delta(-32.0, TERMINAL_LINE_HEIGHT), 2);
+        // Wheel down (positive pixels) walks towards the live bottom: a positive screen delta.
+        assert_eq!(terminal_scroll_delta(16.0, TERMINAL_LINE_HEIGHT), 1);
+        assert_eq!(terminal_scroll_delta(48.0, TERMINAL_LINE_HEIGHT), 3);
+        // Wheel up returns into history: a negative screen delta.
+        assert_eq!(terminal_scroll_delta(-32.0, TERMINAL_LINE_HEIGHT), -2);
         // Sub-line jitter must not scroll at all.
         assert_eq!(terminal_scroll_delta(4.0, TERMINAL_LINE_HEIGHT), 0);
         assert_eq!(terminal_scroll_delta(f32::NAN, TERMINAL_LINE_HEIGHT), 0);
-        assert_eq!(terminal_scroll_delta(1000.0, TERMINAL_LINE_HEIGHT), -63);
+        assert_eq!(terminal_scroll_delta(1000.0, TERMINAL_LINE_HEIGHT), 63);
         assert_eq!(terminal_scroll_delta(1000.0, 0.0), 0);
+    }
+
+    #[test]
+    fn the_wheel_not_the_pixel_axis_sets_the_direction() {
+        // The sign convention of `wheel_pixels`, restated here so this test documents why: GPUI
+        // reports a notch rolled *downwards* as a negative line delta, and `wheel_pixels` turns
+        // that into a positive pixel count - the direction the file pane adds to its
+        // downward-growing offset. `Screen::scroll` counts positive as "towards the live
+        // bottom", so the pixel sign must survive the conversion unchanged.
+        let notch_down = wheel_pixels(&ScrollDelta::Lines(point(0.0, -1.0)), TERMINAL_LINE_HEIGHT);
+        let notch_up = wheel_pixels(&ScrollDelta::Lines(point(0.0, 1.0)), TERMINAL_LINE_HEIGHT);
+        assert!(notch_down > 0.0, "wheel_pixels: a notch down is positive");
+        assert!(notch_up < 0.0, "wheel_pixels: a notch up is negative");
+
+        let down = terminal_scroll_delta(notch_down, TERMINAL_LINE_HEIGHT);
+        let up = terminal_scroll_delta(notch_up, TERMINAL_LINE_HEIGHT);
+        assert!(down > 0, "wheel down moves towards the live bottom: {down}");
+        assert!(up < 0, "wheel up moves back into history: {up}");
+        // One notch is exactly one line, so the two agree cell for cell.
+        assert_eq!((down, up), (1, -1));
     }
 
     #[test]

@@ -5121,6 +5121,7 @@ dependencies = [
 name = "onyx-terminal"
 version = "0.3.0"
 dependencies = [
+ "criterion",
  "onyx-core",
  "onyx-windows",
  "tempfile",

@@ -206,6 +206,13 @@ impl Render for OnyxExplorer {
             .capture_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
                 explorer.handle_terminal_shortcut(ev, window, cx);
             }))
+            // The terminal grid's pointer listeners are handed a button and a position rather
+            // than the event they came from, so the modifier flags a mouse report carries are
+            // tracked here, from the live keyboard. Shift is the one that matters most: it forces
+            // an event to stay local, which is what keeps a selection inside `vim` possible.
+            .on_modifiers_changed(cx.listener(|explorer, ev: &ModifiersChangedEvent, _, _| {
+                explorer.note_terminal_pointer_modifiers(ev.modifiers);
+            }))
             .on_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
                 explorer.handle_key_down(ev, window, cx);
             }))

@@ -29,6 +29,21 @@
 //! sideways — blanks the other half as well, so no row ever holds half a glyph. See
 //! the `sanitize_line` repair pass for the first, the `put_cell` path for the second.
 //!
+//! # Signals the shell sends about itself
+//!
+//! Besides cells, the screen carries the four pieces of state a terminal needs to know where
+//! the shell is and whether it is busy. They are set by the parser and only read by the UI;
+//! writing cells never touches them, and every one of them is cleared by a full reset (RIS):
+//!
+//! - [`Screen::mouse_protocol`] and [`Screen::mouse_sgr`] say whether the program in the
+//!   terminal wants mouse reports and in which encoding, so a click in the grid becomes the
+//!   bytes `vim`, `htop` or `less` expect instead of a selection.
+//! - [`Screen::reported_cwd`] is the directory the shell reported through OSC 7, in Windows
+//!   form (drive letter, backslash separators). It is `None` until the shell says something,
+//!   and a reported value survives because it describes the shell, not the grid.
+//! - [`Screen::prompt_state`] is what OSC 133 last said about the prompt; `cd` may only be
+//!   written while it is [`PromptState::Ready`].
+//!
 //! ## What is deliberately not modelled
 //!
 //! - **Combining marks are not attached** to the character before them: that needs grapheme
@@ -44,6 +59,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::iter::repeat_n;
+use std::path::{Path, PathBuf};
 
 /// Default number of scrollback lines kept behind the viewport.
 pub const DEFAULT_SCROLLBACK_LINES: usize = 2_000;
@@ -300,6 +316,54 @@ pub enum CursorShape {
     Underline,
 }
 
+/// Which mouse reports the program in the terminal asked for.
+///
+/// Follows DEC private modes `?9`, `?1000`, `?1002` and `?1003` and defaults to
+/// [`MouseProtocol::Off`], where the UI must treat a click in the grid as a selection and send
+/// nothing. Every other value means the program wants mouse events instead: a click must then
+/// be encoded with `crate::mouse::encode_mouse`, in the SGR form when [`Screen::mouse_sgr`] is
+/// set and the legacy X10 form otherwise. A program that asked for reporting does not read the
+/// keyboard for pointer input, so a click that is not forwarded leaves `vim`, `htop` or `less`
+/// looking frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseProtocol {
+    /// No reporting: the parser has neither seen an enabling mode nor kept one, or the program
+    /// turned reporting off again. Clicks belong to the UI.
+    #[default]
+    Off,
+    /// `?9`: report the press of a button only, with no release and no motion.
+    X10,
+    /// `?1000`: report button presses and releases.
+    Button,
+    /// `?1002` (drag) and `?1003` (any motion), reported as the same value: for now every
+    /// pointer movement over the grid is reported while this is set, whether or not a button is
+    /// held down, because telling drag from hover costs a second flag the UI does not use yet.
+    AnyMotion,
+}
+
+/// Where the shell says it is: sitting at its prompt, or running a command.
+///
+/// Set by the OSC 133 markers of the shell integration, defaults to [`PromptState::Unknown`]
+/// because most shells never send them. The UI may write a `cd` into the session only in
+/// [`PromptState::Ready`]; in [`PromptState::Running`] the bytes would land on the command's
+/// stdin, and in [`PromptState::Unknown`] the UI is on its own (it has no marker to trust, so
+/// the old output-silence heuristic applies).
+///
+/// Ordinary output never changes this value: only an explicit marker does, so a program that
+/// prints a lot does not look busy and a quiet long-running command does not look idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptState {
+    /// The shell sent no marker yet, or a reset wiped the last one.
+    #[default]
+    Unknown,
+    /// The shell is sitting at a prompt: the last marker was `A`, `B` or `D`. Writing a line
+    /// here runs it as a command.
+    Ready,
+    /// A command line was accepted and is executing: the last marker was `C`. Anything written
+    /// here goes to that command's stdin.
+    Running,
+}
+
 /// Cursor position inside the viewport, in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cursor {
@@ -386,6 +450,14 @@ pub struct Screen {
     title: String,
     /// Whether the shell asked for bracketed paste (private mode 2004).
     bracketed_paste: bool,
+    /// Which mouse reports the program asked for (private modes 9, 1000, 1002, 1003).
+    mouse_protocol: MouseProtocol,
+    /// Whether mouse reports use the SGR encoding (private mode 1006).
+    mouse_sgr: bool,
+    /// What the shell last said about its prompt (OSC 133).
+    prompt_state: PromptState,
+    /// Directory the shell reported through OSC 7, already in Windows form.
+    reported_cwd: Option<PathBuf>,
     /// Whether autowrap (DECAWM, `?7`) is on; it starts on and only `?7l` turns it off.
     autowrap: bool,
     /// Whether the alternate screen buffer is showing.
@@ -420,6 +492,10 @@ impl Screen {
             },
             title: String::new(),
             bracketed_paste: false,
+            mouse_protocol: MouseProtocol::Off,
+            mouse_sgr: false,
+            prompt_state: PromptState::Unknown,
+            reported_cwd: None,
             autowrap: true,
             alternate: false,
             primary: None,
@@ -499,6 +575,58 @@ impl Screen {
     #[must_use]
     pub fn bracketed_paste_enabled(&self) -> bool {
         self.bracketed_paste
+    }
+
+    /// Which mouse reports the program in the terminal wants, from DECSET/DECRST `?9`, `?1000`,
+    /// `?1002` and `?1003`.
+    ///
+    /// [`MouseProtocol::Off`] means the program never asked, so a click in the grid is a
+    /// selection and no bytes are sent. Otherwise the UI must encode the event with
+    /// `crate::mouse::encode_mouse` and write the result to the session, in the SGR encoding
+    /// when [`Screen::mouse_sgr`] is set. Whether the protocol reports motion is what tells the
+    /// UI to also feed pointer movement; see [`MouseProtocol`].
+    ///
+    /// The mode is *not* cleared by writing text, by a resize or by scrolling. It is cleared by
+    /// RIS and by leaving the alternate screen, so a full-screen program that dies without its
+    /// own DECRST cannot leave the primary shell receiving mouse bytes it never asked for.
+    #[must_use]
+    pub fn mouse_protocol(&self) -> MouseProtocol {
+        self.mouse_protocol
+    }
+
+    /// Whether mouse reports use the SGR encoding (`CSI ? 1006 h`) instead of the legacy X10
+    /// one.
+    ///
+    /// SGR is what every current program asks for and the only form that survives a grid wider
+    /// than 223 columns or taller than 223 rows, because it carries the coordinates as decimal
+    /// text; the legacy form packs them into single bytes. `false` means the program either
+    /// asked for nothing or asked for the legacy form, which `crate::mouse::encode_mouse`
+    /// emits.
+    #[must_use]
+    pub fn mouse_sgr(&self) -> bool {
+        self.mouse_sgr
+    }
+
+    /// Where the shell says it is, from the OSC 133 prompt markers.
+    ///
+    /// [`PromptState::Ready`] is the only state in which the UI may write a `cd` into the
+    /// session; see [`PromptState`] for why the other two are not safe for that.
+    #[must_use]
+    pub fn prompt_state(&self) -> PromptState {
+        self.prompt_state
+    }
+
+    /// The working directory the shell reported through OSC 7, or `None` while it has not
+    /// reported one.
+    ///
+    /// The path is already in Windows form: a drive letter when the shell reported one
+    /// (`C:\Users\me`), backslash separators, and `%XX` escapes decoded. A shell that reports a
+    /// path without a drive (`\etc`) gives a root-relative path, which is what the shell meant.
+    /// The UI shows this value in the panel header instead of the folder it remembers, and
+    /// clears its own guess only when a value arrives.
+    #[must_use]
+    pub fn reported_cwd(&self) -> Option<&Path> {
+        self.reported_cwd.as_deref()
     }
 
     /// Number of lines held in scrollback, capped by the scrollback limit.
@@ -972,6 +1100,26 @@ impl Screen {
         self.bracketed_paste = enabled;
     }
 
+    /// Sets the mouse protocol reported by DECSET/DECRST (`?9`, `?1000`, `?1002`, `?1003`).
+    pub(crate) fn set_mouse_protocol(&mut self, protocol: MouseProtocol) {
+        self.mouse_protocol = protocol;
+    }
+
+    /// Chooses the SGR mouse encoding (`?1006`).
+    pub(crate) fn set_mouse_sgr(&mut self, enabled: bool) {
+        self.mouse_sgr = enabled;
+    }
+
+    /// Records the prompt state an OSC 133 marker reported.
+    pub(crate) fn set_prompt_state(&mut self, state: PromptState) {
+        self.prompt_state = state;
+    }
+
+    /// Records the working directory an OSC 7 report carried, already decoded.
+    pub(crate) fn set_reported_cwd(&mut self, cwd: PathBuf) {
+        self.reported_cwd = Some(cwd);
+    }
+
     /// Enters the alternate screen buffer (private modes 47, 1047 and 1049).
     ///
     /// Kept deliberately simple: the primary buffer, its cursor position, its margins and its
@@ -1007,13 +1155,19 @@ impl Screen {
     ///
     /// Bracketed paste goes back to `false`: full-screen programs are the ones that switch
     /// buffers, and one that exits without sending `CSI ? 2004 l` would otherwise leave the
-    /// primary shell with a paste mode it never requested.
+    /// primary shell with a paste mode it never requested. The mouse protocol and its encoding
+    /// are cleared for the same reason and with a worse consequence: reporting that outlives
+    /// the program sends pointer bytes to a shell that prints them as garbage at its prompt.
+    /// The prompt state and the reported directory are kept — they describe the shell, which
+    /// is still the same shell after a full-screen program ran and exited.
     pub(crate) fn leave_alternate(&mut self) {
         if !self.alternate {
             return;
         }
         self.alternate = false;
         self.bracketed_paste = false;
+        self.mouse_protocol = MouseProtocol::Off;
+        self.mouse_sgr = false;
         self.scroll_offset = 0;
         if let Some(primary) = self.primary.take() {
             self.cells = primary.cells;
@@ -1027,10 +1181,19 @@ impl Screen {
     }
 
     /// Full reset (RIS): wipes both buffers, the title, the margins and the cursor.
+    ///
+    /// The four shell signals go back to their defaults as well: no mouse reporting, no SGR
+    /// encoding, no prompt state and no reported directory. A reset may have been requested by
+    /// a program that is about to exit, so nothing the previous shell said about itself is
+    /// carried into the next prompt.
     pub(crate) fn full_reset(&mut self) {
         self.alternate = false;
         self.primary = None;
         self.bracketed_paste = false;
+        self.mouse_protocol = MouseProtocol::Off;
+        self.mouse_sgr = false;
+        self.prompt_state = PromptState::Unknown;
+        self.reported_cwd = None;
         self.autowrap = true;
         self.scrollback.clear();
         self.scroll_offset = 0;
@@ -2537,5 +2700,34 @@ mod tests {
     fn out_of_range_rows_are_reported_as_empty() {
         let screen = Screen::new(3, 2);
         assert!(screen.row(5).is_empty());
+    }
+
+    #[test]
+    fn a_new_screen_has_no_shell_signals() {
+        let screen = Screen::new(4, 2);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        assert_eq!(screen.prompt_state(), PromptState::Unknown);
+        assert!(screen.reported_cwd().is_none());
+        // The defaults are the ones the enums document, not just what `new` happens to write.
+        assert_eq!(MouseProtocol::default(), MouseProtocol::Off);
+        assert_eq!(PromptState::default(), PromptState::Unknown);
+    }
+
+    #[test]
+    fn writing_cells_never_touches_the_shell_signals() {
+        let mut screen = Screen::new(4, 2);
+        screen.set_mouse_protocol(MouseProtocol::Button);
+        screen.set_mouse_sgr(true);
+        screen.set_prompt_state(PromptState::Running);
+        screen.set_reported_cwd(PathBuf::from("C:\\Work"));
+        write_line(&mut screen, "ab");
+        screen.scroll_region_up(1);
+        screen.erase_in_display(2, Cell::default());
+        screen.resize(6, 3);
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+        assert_eq!(screen.prompt_state(), PromptState::Running);
+        assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Work")));
     }
 }
