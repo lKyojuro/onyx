@@ -77,9 +77,9 @@ use onyx_cache::{
 };
 use onyx_config::{
     AppConfig, ColumnConfig, ConfigStore, CustomThemeEntry, FileColumn, FolderSizeMode,
-    FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, SplitOrientation, UiDensity,
-    WorkspacePreset, discover_custom_themes, is_modifier_key_name, normalize_folder_key,
-    themes_dir_for, write_sample_custom_theme,
+    FolderViewOverride, KeyChord, KeyMatch, PreviewSide, SessionState, SplitOrientation,
+    TerminalDock, UiDensity, WorkspacePreset, discover_custom_themes, is_modifier_key_name,
+    normalize_folder_key, themes_dir_for, write_sample_custom_theme,
 };
 use onyx_core::{
     ArchiveVirtualPath, DriveInfo, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
@@ -604,6 +604,12 @@ pub struct OnyxExplorer {
     pub(crate) terminal_height: Option<f32>,
     /// Height last written to the session file, so a drag persists once it ends.
     terminal_persisted_height: Option<f32>,
+    /// Preferred panel width in pixels for the side docks; `None` means the default width.
+    pub(crate) terminal_width: Option<f32>,
+    /// Width last written to the session file, so a drag persists once it ends.
+    terminal_persisted_width: Option<f32>,
+    /// Dock side of the panel (bottom row or a side column); persisted with the layout.
+    pub(crate) terminal_dock: TerminalDock,
     /// Focus ring of the terminal panel; owning it is what lets the shell take the keyboard.
     pub(crate) terminal_focus: FocusHandle,
     /// Running shell, created on the first open and never at startup.
@@ -616,6 +622,12 @@ pub struct OnyxExplorer {
     pub(crate) terminal_error: Option<String>,
     /// Folder the running shell was started in, shown in the panel header.
     pub(crate) terminal_cwd: Option<PathBuf>,
+    /// Folder the shell still has to move to; set while a `cd` has to wait.
+    terminal_pending_cwd: Option<PathBuf>,
+    /// When the shell last produced output, for the idle gate before writing a `cd`.
+    terminal_last_output_at: Instant,
+    /// Whether the panel owned the keyboard on the last frame; a `cd` is never written then.
+    terminal_has_focus: bool,
     /// Measured monospace cell, shared by measurement and rendering.
     pub(crate) terminal_cell_metrics: TerminalCellMetrics,
     /// Panel pixel box the metrics were measured for, so shaping runs once per resize.
@@ -1009,12 +1021,18 @@ impl OnyxExplorer {
             terminal_visible: initial_session.terminal_visible,
             terminal_height: initial_session.terminal_height,
             terminal_persisted_height: initial_session.terminal_height,
+            terminal_width: initial_session.terminal_width,
+            terminal_persisted_width: initial_session.terminal_width,
+            terminal_dock: initial_session.terminal_dock,
             terminal_focus,
             terminal: None,
             terminal_generation: 0,
             terminal_rows_cache: terminal::TerminalRowsCache::default(),
             terminal_error: None,
             terminal_cwd: None,
+            terminal_pending_cwd: None,
+            terminal_last_output_at: Instant::now(),
+            terminal_has_focus: false,
             terminal_cell_metrics: TerminalCellMetrics::default(),
             terminal_measured_box: None,
             terminal_wake_task: None,
@@ -1849,7 +1867,8 @@ impl OnyxExplorer {
 
     /// Computes frame padding (`left`, `right`, `bottom`) and workspace column widths
     /// cleanly so rendering, marquee hit-testing, and tab dragging stay synchronized.
-    fn workspace_frame_layout(&self) -> (f32, f32, f32, splitter::WorkspaceLayout) {
+    /// Padding the workspace frame adds inside the window, as `(left, right, bottom)`.
+    fn workspace_frame_pads(&self) -> (f32, f32, f32) {
         let frame_pad_left = if self.theme.is_celestial() && !self.sidebar_visible {
             8.0
         } else {
@@ -1857,10 +1876,19 @@ impl OnyxExplorer {
         };
         let frame_pad_right = if self.theme.is_celestial() { 8.0 } else { 0.0 };
         let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
+        (frame_pad_left, frame_pad_right, frame_pad_bottom)
+    }
+
+    fn workspace_frame_layout(&self) -> (f32, f32, f32, splitter::WorkspaceLayout) {
+        let (frame_pad_left, frame_pad_right, frame_pad_bottom) = self.workspace_frame_pads();
+        let content_w = (self.viewport_size.0 - frame_pad_left - frame_pad_right).max(0.0);
+        // A side-docked panel is a column of the workspace row, so it comes off the width the
+        // file panes may use (the same way the frame padding does) instead of their height.
+        let terminal_space_w = self.terminal_side_space_width(content_w);
         let horizontal_split =
             self.dual_pane && self.split_orientation == SplitOrientation::Horizontal;
         let layout = splitter::compute_workspace_layout_with_orientation(
-            (self.viewport_size.0 - frame_pad_left - frame_pad_right).max(0.0),
+            (content_w - terminal_space_w).max(0.0),
             self.sidebar_visible,
             self.sidebar_width,
             self.dual_pane,
@@ -1873,11 +1901,12 @@ impl OnyxExplorer {
     }
 
     fn workspace_files_height(&self) -> f32 {
-        let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
+        let (_, _, frame_pad_bottom) = self.workspace_frame_pads();
         let mut height = (self.viewport_size.1 - 178.0 - frame_pad_bottom).max(240.0);
-        if self.terminal_visible {
-            // The dock and its splitter come out of the file panes' height, so the workspace
-            // row shrinks instead of pushing the panel off the bottom of the window.
+        if self.terminal_visible && !self.terminal_dock.is_side() {
+            // The bottom dock and its splitter come out of the file panes' height, so the
+            // workspace row shrinks instead of pushing the panel off the window. A side dock
+            // keeps the row at full height and takes width instead.
             height = (height - self.terminal_panel_height() - splitter::SPLITTER_WIDTH).max(240.0);
         }
         height
@@ -1885,8 +1914,13 @@ impl OnyxExplorer {
 
     /// Returns `(left_x, width)` in viewport coordinates for `pane`.
     fn pane_horizontal_bounds(&self, pane: PaneId) -> (f32, f32) {
-        let (frame_pad_left, _, _, layout) = self.workspace_frame_layout();
+        let (frame_pad_left, frame_pad_right, _, layout) = self.workspace_frame_layout();
         let mut left = frame_pad_left;
+        if self.terminal_dock == TerminalDock::Left {
+            // A left-docked panel column and its splitter come before the sidebar.
+            let content_w = (self.viewport_size.0 - frame_pad_left - frame_pad_right).max(0.0);
+            left += self.terminal_side_space_width(content_w);
+        }
         if self.sidebar_visible {
             left += layout.sidebar_w + splitter::SPLITTER_WIDTH;
         }

@@ -1,6 +1,11 @@
 //! Docked Terminal panel matching the workspace dock (`preview_pane.rs` chrome, `splitter.rs`
 //! geometry).
 //!
+//! The panel paints in one of three places, all decided by [`TerminalDock`]: a full-width row
+//! under the workspace (bottom), or a column before the sidebar (left) / after the preview pane
+//! (right). The same body renders in every case; only the box and the edge that carries the
+//! hairline change.
+//!
 //! The panel is a thin renderer over `onyx_terminal`'s [`Screen`]: the explorer owns the
 //! session, measures the grid and rebuilds [`TerminalRun`] rows only when the session
 //! generation changed. Everything that can be decided without a frame lives in the pure
@@ -19,6 +24,7 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Role, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
+use onyx_config::TerminalDock;
 use onyx_terminal::{Cell, Color, Cursor, CursorShape, TerminalSize, palette_color};
 
 /// Monospace face of the grid; shipped with Windows Terminal on Windows 11.
@@ -258,7 +264,8 @@ pub(crate) fn terminal_font() -> Font {
     }
 }
 
-/// Renders the docked terminal panel, or `None` while it is hidden.
+/// Renders the bottom-docked terminal panel, or `None` while it is hidden or docked to a
+/// side.
 ///
 /// The height comes from `splitter::compute_terminal_panel_height`, the same helper the
 /// workspace uses to shrink the file panes, so the two can never disagree.
@@ -267,11 +274,44 @@ pub fn render_terminal_panel(
     window: &mut Window,
     cx: &mut Context<OnyxExplorer>,
 ) -> Option<AnyElement> {
+    if !explorer.terminal_visible || explorer.terminal_dock.is_side() {
+        return None;
+    }
+    build_terminal_panel(explorer, window, cx, false)
+}
+
+/// Renders the terminal panel as a left or right column, or `None` while it is hidden, docked
+/// at the bottom, or the window is too narrow for it.
+///
+/// The width comes from `splitter::compute_terminal_side_width`, the same helper the workspace
+/// uses to shrink the file panes' width, so the two can never disagree.
+pub fn render_terminal_side_panel(
+    explorer: &OnyxExplorer,
+    window: &mut Window,
+    cx: &mut Context<OnyxExplorer>,
+) -> Option<AnyElement> {
+    if !explorer.terminal_visible || !explorer.terminal_dock.is_side() {
+        return None;
+    }
+    if explorer.terminal_panel_width() <= 0.0 {
+        return None;
+    }
+    build_terminal_panel(explorer, window, cx, true)
+}
+
+/// Builds the panel for either mount; `side` swaps the box and the hairline edge.
+fn build_terminal_panel(
+    explorer: &OnyxExplorer,
+    window: &mut Window,
+    cx: &mut Context<OnyxExplorer>,
+    side: bool,
+) -> Option<AnyElement> {
     if !explorer.terminal_visible {
         return None;
     }
     let theme = explorer.theme;
     let height = explorer.terminal_panel_height();
+    let width = explorer.terminal_panel_width();
     let focused = explorer.terminal_focus.is_focused(window);
 
     // A spawn failure has no session to draw, so it replaces the grid; a failure while the shell
@@ -282,7 +322,11 @@ pub fn render_terminal_panel(
     };
 
     let mut panel = div()
-        .id("onyx-terminal-panel")
+        .id(if side {
+            "onyx-terminal-panel-side"
+        } else {
+            "onyx-terminal-panel"
+        })
         .role(Role::Group)
         .aria_label("Terminal")
         .aria_description("Embedded shell for the active folder. Escape returns to the file list.")
@@ -290,12 +334,19 @@ pub fn render_terminal_panel(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .w_full()
-        .h(px(height))
         .overflow_hidden()
         .bg(theme.bg_code())
-        .border_t_1()
-        .border_color(theme.border_subtle())
+        .border_color(theme.border_subtle());
+
+    // The hairline sits on the edge the panel borders: above the bottom dock, on the inner side
+    // of a side column.
+    panel = match (side, explorer.terminal_dock) {
+        (false, _) => panel.w_full().h(px(height)).border_t_1(),
+        (true, TerminalDock::Left) => panel.w(px(width)).h_full().border_r_1(),
+        (true, _) => panel.w(px(width)).h_full().border_l_1(),
+    };
+
+    panel = panel
         .track_focus(&explorer.terminal_focus)
         .on_mouse_down(
             MouseButton::Left,
@@ -426,6 +477,64 @@ fn render_terminal_header(
             theme,
         ));
     }
+
+    if explorer.terminal.is_some() {
+        // A command can move the shell somewhere the UI cannot see; this drops it and starts a
+        // fresh process in the folder the user is browsing.
+        header = header.child(with_tooltip(
+            fluent_button(
+                FluentButtonProps {
+                    id: "terminal-restart-btn".into(),
+                    glyph: Some(OnyxGlyph::Refresh),
+                    label: None,
+                    active: false,
+                    enabled: true,
+                    compact: true,
+                    min_width: px(28.0),
+                },
+                theme,
+                cx.listener(|explorer, _, _, cx| {
+                    explorer.restart_terminal_shell(cx);
+                }),
+            )
+            .aria_label("Restart the shell in the active folder"),
+            "Restart shell here (clears scrollback)",
+            None,
+            theme,
+        ));
+    }
+
+    // The dock button shows where the panel is docked now and cycles on click.
+    let dock = explorer.terminal_dock;
+    let dock_glyph = match dock {
+        TerminalDock::Bottom => OnyxGlyph::PanelBottom,
+        TerminalDock::Left => OnyxGlyph::PanelLeft,
+        TerminalDock::Right => OnyxGlyph::PanelRight,
+    };
+    header = header.child(with_tooltip(
+        fluent_button(
+            FluentButtonProps {
+                id: "terminal-dock-btn".into(),
+                glyph: Some(dock_glyph),
+                label: None,
+                active: false,
+                enabled: true,
+                compact: true,
+                min_width: px(28.0),
+            },
+            theme,
+            cx.listener(|explorer, _, _, cx| {
+                explorer.cycle_terminal_dock(cx);
+            }),
+        )
+        .aria_label(format!(
+            "Terminal dock: {}. Switch to the next side",
+            dock.label()
+        )),
+        format!("Dock: {} (click to cycle)", dock.label()),
+        None,
+        theme,
+    ));
 
     header
         .child(with_tooltip(

@@ -151,6 +151,9 @@ pub struct AppConfig {
     /// Verify copied/moved files byte-for-byte against their source before completing.
     #[serde(default)]
     pub verify_transfers: bool,
+    /// Whether the docked shell follows the active folder by writing a `cd` when it is idle.
+    #[serde(default = "default_true")]
+    pub terminal_follow_folder: bool,
     pub recent_locations: Vec<PathBuf>,
 }
 
@@ -189,6 +192,7 @@ impl Default for AppConfig {
             remote_connections: Vec::new(),
             open_folder_apps: Vec::new(),
             verify_transfers: false,
+            terminal_follow_folder: true,
             recent_locations: Vec::new(),
         }
     }
@@ -314,6 +318,14 @@ pub const MIN_TERMINAL_HEIGHT: f32 = 96.0;
 /// Maximum logical height of the docked terminal panel in pixels.
 pub const MAX_TERMINAL_HEIGHT: f32 = 800.0;
 
+/// Default logical width of the terminal panel when it is docked left or right.
+pub const DEFAULT_TERMINAL_WIDTH: f32 = 380.0;
+/// Minimum logical width of a side-docked terminal panel in pixels; narrower grids stop being
+/// readable.
+pub const MIN_TERMINAL_WIDTH: f32 = 240.0;
+/// Maximum logical width of a side-docked terminal panel in pixels.
+pub const MAX_TERMINAL_WIDTH: f32 = 720.0;
+
 /// Default split ratio between the primary and secondary file panes.
 pub const DEFAULT_PANE_SPLIT_RATIO: f32 = 0.5;
 /// Minimum split ratio for the primary file pane.
@@ -422,6 +434,54 @@ impl PreviewSide {
     }
 }
 
+/// Dock side of the terminal panel: the bottom edge (the classic dock row) or one of the two
+/// side columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalDock {
+    /// Panel row below the workspace, above the status bar.
+    #[default]
+    Bottom,
+    /// Panel column on the left edge, before the sidebar.
+    Left,
+    /// Panel column on the right edge, after the preview pane.
+    Right,
+}
+
+impl TerminalDock {
+    /// Docks the header button and the palette entries cycle through, in order.
+    pub const ALL: [Self; 3] = [Self::Bottom, Self::Left, Self::Right];
+
+    /// Returns the next dock in [`Self::ALL`] order, wrapping back to [`Self::Bottom`].
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Bottom => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Bottom,
+        }
+    }
+
+    /// Whether the panel takes a side column instead of the bottom row.
+    ///
+    /// A side dock trades panel width for the file panes' width, while the bottom dock trades
+    /// panel height for their height.
+    #[must_use]
+    pub const fn is_side(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    /// Display label used by the header tooltip, the command palette and status messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+}
+
 /// Direction in which dual file panes split the workspace area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -498,6 +558,15 @@ pub fn clamp_terminal_height(height: Option<f32>) -> Option<f32> {
     height
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT))
+}
+
+/// Clamps an optional terminal panel width (side docks) to
+/// `[MIN_TERMINAL_WIDTH, MAX_TERMINAL_WIDTH]`, dropping non-finite values.
+#[must_use]
+pub fn clamp_terminal_width(width: Option<f32>) -> Option<f32> {
+    width
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(MIN_TERMINAL_WIDTH, MAX_TERMINAL_WIDTH))
 }
 
 /// Clamps a dual-pane split ratio to `[MIN_PANE_SPLIT_RATIO, MAX_PANE_SPLIT_RATIO]`,
@@ -879,6 +948,13 @@ pub struct SessionState {
     pub split_orientation: SplitOrientation,
     pub terminal_visible: bool,
     pub terminal_height: Option<f32>,
+    /// Dock side of the terminal panel; session files written before it existed load as
+    /// [`TerminalDock::Bottom`].
+    #[serde(default)]
+    pub terminal_dock: TerminalDock,
+    /// Preferred panel width for the side docks; `None` means [`DEFAULT_TERMINAL_WIDTH`].
+    #[serde(default)]
+    pub terminal_width: Option<f32>,
     pub collapsed_sidebar_groups: Vec<String>,
     pub preview_side: PreviewSide,
     pub col_date_width: f32,
@@ -906,6 +982,8 @@ impl Default for SessionState {
             split_orientation: SplitOrientation::default(),
             terminal_visible: false,
             terminal_height: None,
+            terminal_dock: TerminalDock::Bottom,
+            terminal_width: None,
             collapsed_sidebar_groups: Vec::new(),
             preview_side: PreviewSide::Right,
             col_date_width: DEFAULT_COL_DATE_WIDTH,
@@ -927,6 +1005,7 @@ impl SessionState {
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         self.preview_width = clamp_preview_width(self.preview_width);
         self.terminal_height = clamp_terminal_height(self.terminal_height);
+        self.terminal_width = clamp_terminal_width(self.terminal_width);
         self.pane_split_ratio = clamp_pane_split_ratio(self.pane_split_ratio);
         self.col_date_width = clamp_col_date_width(self.col_date_width);
         self.col_type_width = clamp_col_type_width(self.col_type_width);
@@ -1337,6 +1416,79 @@ mod tests {
         session.sanitize();
         assert!(session.terminal_visible);
         assert_eq!(session.terminal_height, Some(MAX_TERMINAL_HEIGHT));
+    }
+
+    #[test]
+    fn terminal_width_clamps_and_side_docks_default_for_legacy_sessions() {
+        assert_eq!(clamp_terminal_width(Some(380.0)), Some(380.0));
+        assert_eq!(clamp_terminal_width(Some(10.0)), Some(MIN_TERMINAL_WIDTH));
+        assert_eq!(
+            clamp_terminal_width(Some(5_000.0)),
+            Some(MAX_TERMINAL_WIDTH)
+        );
+        assert_eq!(clamp_terminal_width(Some(f32::NAN)), None);
+        assert_eq!(clamp_terminal_width(Some(f32::INFINITY)), None);
+        assert_eq!(clamp_terminal_width(None), None);
+
+        // A session file written before the side docks existed loads docked at the bottom.
+        let legacy: SessionState =
+            serde_json::from_str(r#"{"terminal_visible": true, "terminal_height": 240.0}"#)
+                .unwrap();
+        assert_eq!(legacy.terminal_dock, TerminalDock::Bottom);
+        assert_eq!(legacy.terminal_width, None);
+
+        // The dock survives a round trip and non-finite widths are dropped by sanitize.
+        let mut session: SessionState =
+            serde_json::from_str(r#"{"terminal_dock": "left", "terminal_width": 9000.0}"#).unwrap();
+        assert_eq!(session.terminal_dock, TerminalDock::Left);
+        session.sanitize();
+        assert_eq!(session.terminal_width, Some(MAX_TERMINAL_WIDTH));
+        session.terminal_width = Some(f32::NAN);
+        session.sanitize();
+        assert_eq!(session.terminal_width, None);
+    }
+
+    #[test]
+    fn terminal_dock_labels_and_cycle_order_are_stable() {
+        assert_eq!(TerminalDock::default(), TerminalDock::Bottom);
+        assert_eq!(TerminalDock::Bottom.label(), "Bottom");
+        assert_eq!(TerminalDock::Left.label(), "Left");
+        assert_eq!(TerminalDock::Right.label(), "Right");
+
+        let mut dock = TerminalDock::Bottom;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(dock);
+            dock = dock.next();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                TerminalDock::Bottom,
+                TerminalDock::Left,
+                TerminalDock::Right,
+                TerminalDock::Bottom
+            ],
+            "the header button cycles bottom, left, right and back"
+        );
+        assert!(!TerminalDock::Bottom.is_side());
+        assert!(TerminalDock::Left.is_side() && TerminalDock::Right.is_side());
+
+        // Serde uses lowercase names so config and session files stay readable.
+        assert_eq!(
+            serde_json::to_string(&TerminalDock::Right).unwrap(),
+            "\"right\""
+        );
+    }
+
+    #[test]
+    fn config_follows_the_active_folder_by_default_and_survives_legacy_files() {
+        assert!(AppConfig::default().terminal_follow_folder);
+        // `config.toml` written before the setting existed keeps following the folder.
+        let config: AppConfig = toml::from_str("show_hidden = true").unwrap();
+        assert!(config.terminal_follow_folder);
+        let opted_out: AppConfig = toml::from_str("terminal_follow_folder = false").unwrap();
+        assert!(!opted_out.terminal_follow_folder);
     }
 
     #[test]

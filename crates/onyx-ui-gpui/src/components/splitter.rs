@@ -1,6 +1,6 @@
 //! Resizable workspace splitters with window-relative drag tracking and responsive clamping
 //! backed by `onyx-config` bounds (`sidebar`: 180–400px, `dual_pane`: 0.15–0.85, `preview`: 220–480px,
-//! `terminal`: 96–800px).
+//! `terminal` height: 96–800px and side width: 240–720px).
 
 use crate::explorer::OnyxExplorer;
 use crate::theme::OnyxTheme;
@@ -10,8 +10,9 @@ use gpui_kit::{
 };
 use onyx_config::{
     DEFAULT_PREVIEW_WIDTH_DUAL, DEFAULT_PREVIEW_WIDTH_SINGLE, DEFAULT_TERMINAL_HEIGHT,
-    MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TERMINAL_HEIGHT, clamp_pane_split_ratio,
-    clamp_preview_width, clamp_sidebar_width, clamp_terminal_height,
+    DEFAULT_TERMINAL_WIDTH, MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TERMINAL_HEIGHT,
+    MIN_TERMINAL_WIDTH, clamp_pane_split_ratio, clamp_preview_width, clamp_sidebar_width,
+    clamp_terminal_height, clamp_terminal_width,
 };
 
 /// Logical width of a vertical resize splitter in pixels (matches `splitter.slint`).
@@ -20,9 +21,10 @@ pub const SPLITTER_WIDTH: f32 = 6.0;
 /// Minimum logical width of a single file pane in pixels (matches `main.slint`).
 pub const FILE_PANE_MIN_WIDTH: f32 = 240.0;
 
-/// Largest share of the available workspace height the docked terminal panel may occupy, so the
-/// file panes above it keep a workable size.
-const TERMINAL_MAX_HEIGHT_SHARE: f32 = 0.55;
+/// Largest share of the available workspace the docked terminal panel may occupy — of the height
+/// when it is docked at the bottom, of the width when it is docked to a side — so the file panes
+/// above or beside it keep a workable size.
+const TERMINAL_MAX_SHARE: f32 = 0.55;
 
 /// Identifies which workspace boundary a resize splitter controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +32,10 @@ pub enum SplitterKind {
     Sidebar,
     DualPane,
     Preview,
+    /// Bottom dock: the horizontal splitter above the panel row.
     Terminal,
+    /// Left or right dock: the vertical splitter between the panel column and the file panes.
+    TerminalSide,
 }
 
 impl SplitterKind {
@@ -41,6 +46,7 @@ impl SplitterKind {
             Self::DualPane => "splitter-dual-pane",
             Self::Preview => "splitter-preview",
             Self::Terminal => "splitter-terminal",
+            Self::TerminalSide => "splitter-terminal-side",
         }
     }
 
@@ -52,6 +58,7 @@ impl SplitterKind {
             Self::DualPane => "Resize the file panes",
             Self::Preview => "Resize the preview pane",
             Self::Terminal => "Resize the terminal panel",
+            Self::TerminalSide => "Resize the terminal panel",
         }
     }
 }
@@ -68,6 +75,7 @@ pub struct ActiveSplitterDrag {
     pub start_preview_w: f32,
     pub start_preview_pref: Option<f32>,
     pub start_terminal_h: f32,
+    pub start_terminal_w: f32,
     pub files_area_w: f32,
     pub files_area_h: f32,
 }
@@ -261,7 +269,7 @@ pub fn apply_terminal_drag(start_h: f32, files_area_h: f32, delta_y: f32) -> f32
     if !files_area_h.is_finite() || files_area_h <= 1.0 {
         return start_h;
     }
-    let max_h = (files_area_h * TERMINAL_MAX_HEIGHT_SHARE).max(MIN_TERMINAL_HEIGHT);
+    let max_h = (files_area_h * TERMINAL_MAX_SHARE).max(MIN_TERMINAL_HEIGHT);
     clamp_terminal_height(Some(start_h - delta_y)).map_or(start_h, |height| height.min(max_h))
 }
 
@@ -283,13 +291,77 @@ pub fn compute_terminal_panel_height(
     } else {
         0.0
     };
-    let max_h = available_h * TERMINAL_MAX_HEIGHT_SHARE;
+    let max_h = available_h * TERMINAL_MAX_SHARE;
     if !visible || max_h < MIN_TERMINAL_HEIGHT {
         return 0.0;
     }
     clamp_terminal_height(preferred)
         .unwrap_or(DEFAULT_TERMINAL_HEIGHT)
         .min(max_h)
+}
+
+/// Applies a horizontal drag delta to a side-docked terminal panel width, clamped to
+/// `240..=720px`.
+///
+/// The splitter sits between the panel and the file panes, so dragging it away from the dock
+/// edge grows the panel: to the right for a left dock, to the left for a right dock. Growth is
+/// additionally bounded by [`TERMINAL_MAX_SHARE`] of `shared_w`, the width the panel and the
+/// file panes together have to split, so the panes never disappear.
+#[must_use]
+pub fn apply_terminal_side_drag(
+    start_w: f32,
+    shared_w: f32,
+    delta_x: f32,
+    docked_left: bool,
+) -> f32 {
+    let start_w = clamp_terminal_width(Some(start_w)).unwrap_or(DEFAULT_TERMINAL_WIDTH);
+    if !shared_w.is_finite() || shared_w <= 1.0 {
+        return start_w;
+    }
+    let candidate = if docked_left {
+        start_w + delta_x
+    } else {
+        start_w - delta_x
+    };
+    let max_w = (shared_w * TERMINAL_MAX_SHARE).max(MIN_TERMINAL_WIDTH);
+    clamp_terminal_width(Some(candidate)).map_or(start_w, |width| width.min(max_w))
+}
+
+/// Computes the rendered width of a side-docked terminal panel.
+///
+/// Returns `0.0` when the panel is hidden, or when the window cannot host it: the panel needs
+/// at least [`MIN_TERMINAL_WIDTH`], and the file panes keep at least [`FILE_PANE_MIN_WIDTH`]
+/// after the panel and its splitter. Otherwise it returns the clamped preferred (or default)
+/// width, never more than [`TERMINAL_MAX_SHARE`] of the width left over.
+///
+/// `sidebar_w` and `preview_w` are the widths the sidebar and the preview pane already occupy,
+/// splitters included, so they are simply taken off `viewport_w`.
+#[must_use]
+pub fn compute_terminal_side_width(
+    visible: bool,
+    preferred: Option<f32>,
+    viewport_w: f32,
+    sidebar_w: f32,
+    preview_w: f32,
+) -> f32 {
+    if !viewport_w.is_finite() || !sidebar_w.is_finite() || !preview_w.is_finite() {
+        return 0.0;
+    }
+    let sides_w = sidebar_w.max(0.0) + preview_w.max(0.0);
+    let available_w = (viewport_w - sides_w).max(0.0);
+    let max_w = available_w * TERMINAL_MAX_SHARE;
+    if !visible || max_w < MIN_TERMINAL_WIDTH {
+        return 0.0;
+    }
+    let width = clamp_terminal_width(preferred)
+        .unwrap_or(DEFAULT_TERMINAL_WIDTH)
+        .min(max_w);
+    if available_w - SPLITTER_WIDTH - width < FILE_PANE_MIN_WIDTH {
+        // The window is too narrow for both the panel and a usable file pane: collapse the
+        // dock instead of squeezing the panes to a sliver.
+        return 0.0;
+    }
+    width
 }
 
 /// Renders a 6px vertical drag splitter matching `ResizeSplitter` in `splitter.slint`.
@@ -440,13 +512,67 @@ pub fn render_terminal_splitter(
         .child(div().h(hairline_h).w_full().bg(hairline_bg))
 }
 
+/// Renders the 6px vertical drag splitter between a side-docked terminal panel and the file
+/// panes.
+///
+/// Same affordances as [`render_splitter`] — column resize cursor, hover accent, hairline and a
+/// `Role::Splitter` with an orientation — but it starts a [`SplitterKind::TerminalSide`] drag so
+/// the panel width, not a pane width, follows the pointer.
+pub fn render_terminal_side_splitter(
+    is_dragging: bool,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    let hairline_w = if is_dragging { px(2.0) } else { px(1.0) };
+    let hairline_bg = if is_dragging {
+        theme.accent_bright()
+    } else if theme.is_celestial() {
+        gpui_kit::transparent_black()
+    } else {
+        theme.border_subtle()
+    };
+
+    div()
+        .id(SplitterKind::TerminalSide.element_id())
+        .role(Role::Splitter)
+        .aria_label(SplitterKind::TerminalSide.label())
+        .aria_orientation(Orientation::Vertical)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(SPLITTER_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .bg(if is_dragging {
+            theme.accent_subtle()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(move |s| s.bg(theme.accent_subtle()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                explorer.begin_splitter_drag(
+                    SplitterKind::TerminalSide,
+                    ev.position.x.into(),
+                    ev.position.y.into(),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .child(div().w(hairline_w).h_full().bg(hairline_bg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use onyx_config::{
-        DEFAULT_TERMINAL_HEIGHT, MAX_PANE_SPLIT_RATIO, MAX_PREVIEW_WIDTH, MAX_SIDEBAR_WIDTH,
-        MAX_TERMINAL_HEIGHT, MIN_PANE_SPLIT_RATIO, MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH,
-        MIN_TERMINAL_HEIGHT, PreviewSide,
+        DEFAULT_TERMINAL_HEIGHT, DEFAULT_TERMINAL_WIDTH, MAX_PANE_SPLIT_RATIO, MAX_PREVIEW_WIDTH,
+        MAX_SIDEBAR_WIDTH, MAX_TERMINAL_HEIGHT, MAX_TERMINAL_WIDTH, MIN_PANE_SPLIT_RATIO,
+        MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, PreviewSide,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -609,6 +735,73 @@ mod tests {
         assert!((apply_terminal_drag(240.0, 900.0, -40.0) - 280.0).abs() < 1e-4);
         // Moving it down shrinks the panel again.
         assert!((apply_terminal_drag(240.0, 900.0, 60.0) - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terminal_side_drag_clamps_and_follows_the_dock_side() {
+        // Left dock: dragging right grows the panel, dragging left shrinks it.
+        assert!((apply_terminal_side_drag(380.0, 1200.0, 40.0, true) - 420.0).abs() < 1e-4);
+        assert!((apply_terminal_side_drag(380.0, 1200.0, -40.0, true) - 340.0).abs() < 1e-4);
+        // Right dock: the splitter sits on the panel's left, so the signs flip.
+        assert!((apply_terminal_side_drag(380.0, 1200.0, -40.0, false) - 420.0).abs() < 1e-4);
+        assert!((apply_terminal_side_drag(380.0, 1200.0, 40.0, false) - 340.0).abs() < 1e-4);
+
+        // Config bounds win over a runaway drag in both directions.
+        assert!(
+            (apply_terminal_side_drag(380.0, 2000.0, 10_000.0, true) - MAX_TERMINAL_WIDTH).abs()
+                < 1e-4
+        );
+        assert!(
+            (apply_terminal_side_drag(380.0, 2000.0, -10_000.0, true) - MIN_TERMINAL_WIDTH).abs()
+                < 1e-4
+        );
+        // The 55% cap of the shared width applies even when the config bound would allow more.
+        assert!((apply_terminal_side_drag(380.0, 600.0, 10_000.0, true) - 330.0).abs() < 1e-4);
+        // A degenerate workspace keeps the captured width instead of collapsing it.
+        assert!((apply_terminal_side_drag(380.0, 0.0, -60.0, true) - 380.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terminal_side_width_hides_narrow_windows_and_caps_wide_ones() {
+        // Hidden panel, or one the window cannot host, takes no width.
+        assert!(compute_terminal_side_width(false, Some(380.0), 1400.0, 0.0, 0.0).abs() < 1e-4);
+
+        // A roomy window gives the panel its preference.
+        assert!(
+            (compute_terminal_side_width(true, Some(380.0), 1400.0, 226.0 + SPLITTER_WIDTH, 0.0)
+                - 380.0)
+                .abs()
+                < 1e-4
+        );
+        // A missing preference falls back to the config default.
+        assert!(
+            (compute_terminal_side_width(true, None, 1400.0, 0.0, 0.0) - DEFAULT_TERMINAL_WIDTH)
+                .abs()
+                < 1e-4
+        );
+
+        // 55% of the space left after the sidebar caps a very wide preference.
+        let sidebar_w = 226.0 + SPLITTER_WIDTH;
+        let capped =
+            compute_terminal_side_width(true, Some(MAX_TERMINAL_WIDTH), 1000.0, sidebar_w, 0.0);
+        assert!((capped - (1000.0 - sidebar_w) * 0.55).abs() < 1e-4);
+
+        // Too narrow for a panel plus a usable file pane: the dock collapses instead of
+        // squeezing the panes (sidebar + preview eat most of a 900px window).
+        assert!(
+            compute_terminal_side_width(
+                true,
+                None,
+                900.0,
+                226.0 + SPLITTER_WIDTH,
+                310.0 + SPLITTER_WIDTH
+            )
+            .abs()
+                < 1e-4
+        );
+        // Non-finite geometry never yields a NaN width.
+        assert!(compute_terminal_side_width(true, None, f32::NAN, 0.0, 0.0).abs() < 1e-4);
+        assert!(compute_terminal_side_width(true, None, 1400.0, f32::NAN, 0.0).abs() < 1e-4);
     }
 
     #[test]

@@ -30,7 +30,13 @@ impl Render for OnyxExplorer {
 
         // Starts the shell of a panel restored as open, re-measures the grid after a resize
         // and rebuilds the cached rows when the session produced output.
-        self.sync_terminal_for_render(cx);
+        self.sync_terminal_for_render(window, cx);
+
+        // Resolved after the sync so a fresh dock or width is what gets mounted this frame.
+        let terminal_side_room =
+            self.terminal_visible && self.terminal_dock.is_side() && self.terminal_panel_has_room();
+        let terminal_on_left = terminal_side_room && self.terminal_dock == TerminalDock::Left;
+        let terminal_on_right = terminal_side_room && self.terminal_dock == TerminalDock::Right;
 
         let mut workspace = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
         if theme.is_celestial() {
@@ -51,6 +57,20 @@ impl Render for OnyxExplorer {
         } else {
             0.0
         };
+        // A side-docked panel is a column of the workspace row: before the sidebar when it is
+        // docked left, after the preview pane when it is docked right. `workspace_frame_layout`
+        // already handed its width (and its splitter's) back to the file panes.
+        if terminal_on_left {
+            if let Some(terminal_el) = terminal_panel::render_terminal_side_panel(self, window, cx)
+            {
+                workspace = workspace.child(terminal_el);
+            }
+            workspace = workspace.child(splitter::render_terminal_side_splitter(
+                dragging_kind == Some(SplitterKind::TerminalSide),
+                theme,
+                cx,
+            ));
+        }
         if let Some(sidebar_el) =
             sidebar::render_sidebar(self, animated_sidebar_w, sidebar_factor, cx)
         {
@@ -158,6 +178,17 @@ impl Render for OnyxExplorer {
                 workspace = workspace.child(preview_el);
             }
         }
+        if terminal_on_right {
+            workspace = workspace.child(splitter::render_terminal_side_splitter(
+                dragging_kind == Some(SplitterKind::TerminalSide),
+                theme,
+                cx,
+            ));
+            if let Some(terminal_el) = terminal_panel::render_terminal_side_panel(self, window, cx)
+            {
+                workspace = workspace.child(terminal_el);
+            }
+        }
 
         let mut root = div()
             .id("onyx-root")
@@ -260,11 +291,12 @@ impl Render for OnyxExplorer {
             .child(toolbar::render_toolbar(self, window, cx))
             .child(workspace);
 
-        // The dock sits between the workspace row and the status bar: the splitter takes the
-        // resize drag, the panel paints the grid, and `workspace_files_height` already handed
-        // the file panes' height back to fit them. A window too short to give the dock its
-        // minimum height mounts neither, so no stray splitter floats over the status bar.
-        if self.terminal_visible && self.terminal_panel_height() > 0.0 {
+        // The bottom dock sits between the workspace row and the status bar: the splitter
+        // takes the resize drag, the panel paints the grid, and `workspace_files_height`
+        // already handed the file panes' height back to fit them. A window too short to give
+        // the dock its minimum height mounts neither, so no stray splitter floats over the
+        // status bar.
+        if self.terminal_dock == TerminalDock::Bottom && self.terminal_panel_has_room() {
             root = root.child(splitter::render_terminal_splitter(
                 dragging_kind == Some(SplitterKind::Terminal),
                 theme,

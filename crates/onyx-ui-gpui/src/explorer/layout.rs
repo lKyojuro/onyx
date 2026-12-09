@@ -432,6 +432,9 @@ impl OnyxExplorer {
             start_terminal_h: self
                 .terminal_height
                 .unwrap_or(onyx_config::DEFAULT_TERMINAL_HEIGHT),
+            start_terminal_w: self
+                .terminal_width
+                .unwrap_or(onyx_config::DEFAULT_TERMINAL_WIDTH),
             files_area_w: layout.files_area_w,
             files_area_h,
         });
@@ -479,6 +482,18 @@ impl OnyxExplorer {
                 ));
                 self.refresh_terminal_size(cx);
             }
+            SplitterKind::TerminalSide => {
+                // The panel and the file panes share what the sidebar and the preview leave
+                // over, so that is what the 55% cap is measured against.
+                let shared_w = drag.files_area_w + drag.start_terminal_w + splitter::SPLITTER_WIDTH;
+                self.terminal_width = Some(splitter::apply_terminal_side_drag(
+                    drag.start_terminal_w,
+                    shared_w,
+                    delta_x,
+                    self.terminal_dock == TerminalDock::Left,
+                ));
+                self.refresh_terminal_size(cx);
+            }
         }
         cx.notify();
     }
@@ -502,6 +517,10 @@ impl OnyxExplorer {
             SplitterKind::Preview => self.preview_width = drag.start_preview_pref,
             SplitterKind::Terminal => {
                 self.terminal_height = Some(drag.start_terminal_h);
+                self.refresh_terminal_size(cx);
+            }
+            SplitterKind::TerminalSide => {
+                self.terminal_width = Some(drag.start_terminal_w);
                 self.refresh_terminal_size(cx);
             }
         }

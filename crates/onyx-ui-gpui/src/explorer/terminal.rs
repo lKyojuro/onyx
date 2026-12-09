@@ -1,11 +1,28 @@
 //! Embedded terminal panel: session lifecycle, grid measurement, output wake loop, input
-//! routing, and session persistence.
+//! routing, dock placement, follow-the-folder `cd` writes and session persistence.
 //!
 //! Cost model: nothing here runs until the panel is opened. Opening spawns the pseudo console
 //! once ([`OnyxExplorer::ensure_terminal_session`]), starts a 25 ms generation poll that only
 //! exists while the panel is visible, and drops that poll when it closes. Output itself is
 //! parsed on the session's own reader thread; the UI only rebuilds [`TerminalRowsCache`] when
 //! the generation counter moved, so a burst of bytes costs one render, not one per byte.
+//!
+//! # Following the active folder
+//!
+//! The shell is a child process with its own working directory, and nothing in a plain
+//! `cmd.exe` / PowerShell session reports it back. So the panel keeps the folder it spawned in
+//! ([`OnyxExplorer::terminal_cwd`]) and, when the user browses elsewhere, types a `cd` into the
+//! shell like a user would - only when that cannot disturb anything: see
+//! [`OnyxExplorer::sync_terminal_cwd`]. Real per-command tracking (knowing where the shell
+//! actually is after `cd ..`, `git checkout` or a directory-changing command) needs shell
+//! integration - OSC 7 for the working directory and OSC 133 for prompt marks - which is out of
+//! scope here; the folder the panel last sent the shell to is the best information the UI has.
+//! Restarting the shell in the active folder ([`OnyxExplorer::restart_terminal_shell`]) is the
+//! escape hatch when a command moved it somewhere the UI does not know about.
+//!
+//! The write is also skipped while the panel holds the keyboard, so a half-typed command line is
+//! never followed by a `cd`; the folder is remembered and typed in once the shell is unfocused
+//! and quiet.
 
 use super::*;
 use crate::components::terminal_panel::{self, TerminalCellMetrics, TerminalRun, group_row_runs};
@@ -13,6 +30,13 @@ use onyx_terminal::{Cursor, KeyMods, ShellKind, TerminalSession, TerminalSize, e
 
 /// Cadence of the output poll while the panel is visible.
 const TERMINAL_WAKE_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long the shell must go without new output before a `cd` may be typed into it.
+///
+/// Below that the shell still looks busy - it is printing a build, a prompt with a slow
+/// profile script, or the answer to the user's last command - and a `cd` would be spliced into
+/// that output.
+pub(crate) const TERMINAL_IDLE_BEFORE_CD: Duration = Duration::from_millis(700);
 
 /// Height of the window chrome around the workspace (tab strip, navigation bar, toolbar and
 /// status bar). `workspace_files_height` subtracts the same constant, so the dock's cap and the
@@ -94,6 +118,9 @@ impl OnyxExplorer {
         self.start_terminal_wake_loop(cx);
         self.persist_terminal_layout();
         window.focus(&self.terminal_focus, cx);
+        // Focus moves without a frame, so record it here: a following `cd` must never be
+        // spliced into what the user is typing.
+        self.terminal_has_focus = true;
         cx.notify();
     }
 
@@ -111,11 +138,59 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    /// Docks the panel to `dock`, re-measures the grid and persists the choice.
+    ///
+    /// The panel keeps its session across a dock change: only where it paints (and therefore
+    /// the pseudo console's column count) moves.
+    pub fn set_terminal_dock(&mut self, dock: TerminalDock, cx: &mut Context<Self>) {
+        if self.terminal_dock == dock {
+            return;
+        }
+        self.terminal_dock = dock;
+        self.refresh_terminal_size(cx);
+        self.persist_terminal_layout();
+        self.status_message = Some(format!(
+            "Terminal docked {}.",
+            dock.label().to_ascii_lowercase()
+        ));
+        cx.notify();
+    }
+
+    /// Docks the panel to `dock`, opening it when it is closed, and gives it the keyboard.
+    ///
+    /// This is what the "Terminal: Dock Bottom/Left/Right" palette commands run, so asking for
+    /// a dock never leaves the user with a hidden panel.
+    pub fn dock_terminal_panel(
+        &mut self,
+        dock: TerminalDock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_terminal_dock(dock, cx);
+        if self.terminal_visible {
+            self.focus_terminal_panel(window, cx);
+        } else {
+            self.open_terminal_panel(window, cx);
+        }
+    }
+
+    /// Drops a `cd` that was queued while the shell was busy or focused.
+    pub(crate) fn clear_pending_terminal_cwd(&mut self) {
+        self.terminal_pending_cwd = None;
+    }
+
+    /// Cycles the panel through [`TerminalDock::ALL`]; the header button calls this.
+    pub fn cycle_terminal_dock(&mut self, cx: &mut Context<Self>) {
+        let next = self.terminal_dock.next();
+        self.set_terminal_dock(next, cx);
+    }
+
     /// Hands the keyboard back to the active file pane; the dock stays open.
     pub(crate) fn release_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane_focus = self.pane_focus_handle(self.active_pane).clone();
         if self.terminal_focus.is_focused(window) {
             window.focus(&pane_focus, cx);
+            self.terminal_has_focus = false;
             cx.notify();
         }
     }
@@ -194,12 +269,90 @@ impl OnyxExplorer {
         )
     }
 
+    /// Width the side-docked panel column takes out of a workspace that is `content_w` wide.
+    ///
+    /// Delegates to the splitter's geometry, which also owns the collapse decision for a window
+    /// that cannot host both the panel and a usable file pane.
+    #[must_use]
+    pub(crate) fn terminal_side_width(&self, content_w: f32) -> f32 {
+        if !self.terminal_dock.is_side() {
+            return 0.0;
+        }
+        let sidebar_w = if self.sidebar_visible {
+            onyx_config::clamp_sidebar_width(self.sidebar_width) + splitter::SPLITTER_WIDTH
+        } else {
+            0.0
+        };
+        let preview_w = if self.preview_visible {
+            onyx_config::clamp_preview_width(self.preview_width).unwrap_or(if self.dual_pane {
+                onyx_config::DEFAULT_PREVIEW_WIDTH_DUAL
+            } else {
+                onyx_config::DEFAULT_PREVIEW_WIDTH_SINGLE
+            }) + splitter::SPLITTER_WIDTH
+        } else {
+            0.0
+        };
+        splitter::compute_terminal_side_width(
+            self.terminal_visible,
+            self.terminal_width,
+            content_w,
+            sidebar_w,
+            preview_w,
+        )
+    }
+
+    /// Width the side dock takes out of the workspace row: the panel column and its splitter.
+    #[must_use]
+    pub(crate) fn terminal_side_space_width(&self, content_w: f32) -> f32 {
+        let width = self.terminal_side_width(content_w);
+        if width > 0.0 {
+            width + splitter::SPLITTER_WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    /// Rendered pixel width of the panel under the current dock.
+    ///
+    /// The bottom dock spans the window; a side dock is the clamped column width, which is
+    /// `0.0` when the window cannot host it.
+    #[must_use]
+    pub(crate) fn terminal_panel_width(&self) -> f32 {
+        let (pad_left, pad_right, _) = self.workspace_frame_pads();
+        let content_w = (self.viewport_size.0 - pad_left - pad_right).max(0.0);
+        self.terminal_side_width(content_w)
+    }
+
+    /// Pixel box the panel occupies, which is what the grid is measured against.
+    #[must_use]
+    pub(crate) fn terminal_panel_box(&self) -> (f32, f32) {
+        if self.terminal_dock.is_side() {
+            (self.terminal_panel_width(), self.workspace_files_height())
+        } else {
+            (self.viewport_size.0, self.terminal_panel_height())
+        }
+    }
+
+    /// Whether the panel has room to be mounted: width for a side dock, height for the bottom
+    /// dock.
+    #[must_use]
+    pub(crate) fn terminal_panel_has_room(&self) -> bool {
+        if !self.terminal_visible {
+            return false;
+        }
+        if self.terminal_dock.is_side() {
+            self.terminal_panel_width() > 0.0
+        } else {
+            self.terminal_panel_height() > 0.0
+        }
+    }
+
     /// Re-measures the monospace cell and resizes the pseudo console to the panel.
     pub(crate) fn refresh_terminal_size(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_none() {
             return;
         }
-        let box_size = (self.viewport_size.0, self.terminal_panel_height());
+        let box_size = self.terminal_panel_box();
         let remeasure = self.terminal_measured_box.is_none_or(|last| {
             (last.0 - box_size.0).abs() > 0.5 || (last.1 - box_size.1).abs() > 0.5
         });
@@ -277,8 +430,13 @@ impl OnyxExplorer {
                         || exited != explorer.terminal_rows_cache.exited
                     {
                         explorer.terminal_generation = generation;
+                        // Fresh output: the shell is busy, so a following `cd` has to wait.
+                        explorer.terminal_last_output_at = Instant::now();
                         cx.notify();
                     }
+                    // A `cd` that was held back lands here, one tick after the shell quiets
+                    // down.
+                    explorer.try_apply_terminal_cwd(cx);
                     true
                 }) else {
                     // The explorer was dropped; stop polling.
@@ -299,6 +457,7 @@ impl OnyxExplorer {
         }
         self.ensure_terminal_session(cx);
         window.focus(&self.terminal_focus, cx);
+        self.terminal_has_focus = true;
         cx.notify();
     }
 
@@ -408,6 +567,108 @@ impl OnyxExplorer {
         }
     }
 
+    /// Moves the shell to the folder the user is now browsing, if that is safe.
+    ///
+    /// Called after every directory change. The write is skipped - and remembered - while the
+    /// panel holds the keyboard (the user is typing into the shell) or while the shell is still
+    /// painting output; [`OnyxExplorer::try_apply_terminal_cwd`] retries from the wake loop once
+    /// it goes quiet. Virtual folders (archives, remotes, the Recycle Bin) have no shell
+    /// counterpart, so they leave the shell where it is.
+    pub(crate) fn sync_terminal_cwd(&mut self, cx: &mut Context<Self>) {
+        if !self.config.terminal_follow_folder || !self.terminal_visible {
+            self.terminal_pending_cwd = None;
+            return;
+        }
+        if self
+            .terminal
+            .as_ref()
+            .is_none_or(|session| session.is_exited())
+        {
+            self.terminal_pending_cwd = None;
+            return;
+        }
+        let target = self.active_directory();
+        if !target.is_dir() {
+            return;
+        }
+        let target_key = normalize_folder_key(&target);
+        if self
+            .terminal_cwd
+            .as_deref()
+            .is_some_and(|cwd| normalize_folder_key(cwd) == target_key)
+        {
+            self.terminal_pending_cwd = None;
+            return;
+        }
+        self.terminal_pending_cwd = Some(target);
+        self.try_apply_terminal_cwd(cx);
+    }
+
+    /// Writes the pending `cd` once the shell is idle and the panel is not focused.
+    ///
+    /// Runs from the navigation hook and from the 25 ms wake loop, so a folder queued up while
+    /// the shell was busy lands as soon as it goes quiet, without any timer of its own.
+    pub(super) fn try_apply_terminal_cwd(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.terminal_pending_cwd.clone() else {
+            return;
+        };
+        if !self.config.terminal_follow_folder || !self.terminal_visible {
+            self.terminal_pending_cwd = None;
+            return;
+        }
+        if self.terminal_has_focus
+            || !terminal_session_is_idle(self.terminal_last_output_at, Instant::now())
+        {
+            // Typing into the shell, or it is still printing: wait for a quieter moment.
+            return;
+        }
+        let Some(shell) = self
+            .terminal
+            .as_ref()
+            .filter(|session| !session.is_exited())
+            .map(TerminalSession::shell)
+        else {
+            self.terminal_pending_cwd = None;
+            return;
+        };
+        let command = terminal_cd_command(shell, &target);
+        self.write_terminal_input(command.as_bytes(), cx);
+        self.terminal_cwd = Some(target);
+        self.terminal_pending_cwd = None;
+        // The shell echoes the command, so treat it as busy again for the idle gate.
+        self.terminal_last_output_at = Instant::now();
+    }
+
+    /// Drops the running shell and starts a fresh one in the active folder.
+    ///
+    /// Scrollback is lost, and that is the point: a command that moved the shell somewhere the
+    /// UI cannot see is forgotten, and the replacement process starts in the folder the user is
+    /// browsing. The grid and the wake loop are rebuilt for the new session.
+    pub fn restart_terminal_shell(&mut self, cx: &mut Context<Self>) {
+        if !self.terminal_visible {
+            return;
+        }
+        // Dropping the session closes the pseudo console and ends its reader thread.
+        self.terminal = None;
+        self.terminal_wake_task = None;
+        self.terminal_rows_cache = TerminalRowsCache::default();
+        self.terminal_cwd = None;
+        self.terminal_pending_cwd = None;
+        self.terminal_error = None;
+        self.terminal_measured_box = None;
+        self.terminal_has_focus = false;
+        self.ensure_terminal_session(cx);
+        self.terminal_last_output_at = Instant::now();
+        self.refresh_terminal_size(cx);
+        self.start_terminal_wake_loop(cx);
+        let folder = self
+            .terminal_cwd
+            .clone()
+            .unwrap_or_else(|| self.active_directory());
+        self.status_message = Some(format!("Shell restarted in {}.", folder.display()));
+        cx.notify();
+    }
+
     /// Runs the shell's own clear command; cheaper than clearing the grid behind its back.
     pub(crate) fn clear_terminal_screen(&mut self, cx: &mut Context<Self>) {
         let Some((shell, scroll_offset)) = self.terminal.as_ref().map(|session| {
@@ -434,10 +695,16 @@ impl OnyxExplorer {
     ///
     /// Called once from `Render::render`, before the panel is mounted, so the panel only ever
     /// renders a cache that matches the current session generation.
-    pub(crate) fn sync_terminal_for_render(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_terminal_for_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.terminal_visible {
+            // A closed panel takes no `cd`; nothing may stay queued behind it.
+            self.terminal_pending_cwd = None;
+            self.terminal_has_focus = false;
             return;
         }
+        // The frame is the only place the focus owner can be read, so remember it for the
+        // follow-the-folder write that runs from the wake loop.
+        self.terminal_has_focus = self.terminal_focus.is_focused(window);
         if self.terminal.is_none() && self.terminal_error.is_none() {
             // Restored as open from the session file: create the shell now, after Frame 1, and
             // never during startup of a window whose panel is closed.
@@ -445,7 +712,10 @@ impl OnyxExplorer {
         }
         // A finished splitter drag leaves a new height behind; write it down once the gesture
         // is over instead of on every drag frame.
-        if self.splitter_drag.is_none() && self.terminal_height != self.terminal_persisted_height {
+        if self.splitter_drag.is_none()
+            && (self.terminal_height != self.terminal_persisted_height
+                || self.terminal_width != self.terminal_persisted_width)
+        {
             self.persist_terminal_layout();
         }
         self.refresh_terminal_rows_cache();
@@ -467,19 +737,51 @@ impl OnyxExplorer {
     /// either side's fields.
     pub(super) fn persist_terminal_layout(&mut self) {
         self.terminal_persisted_height = self.terminal_height;
+        self.terminal_persisted_width = self.terminal_width;
         let store = self.config_store.clone();
         let gate = Arc::clone(&self.session_write_gate);
         let visible = self.terminal_visible;
         let height = self.terminal_height;
+        let dock = self.terminal_dock;
+        let width = self.terminal_width;
         self.runtime.spawn_blocking(move || {
             let _guard = gate.lock();
             let mut session = store.load_session();
             session.terminal_visible = visible;
             session.terminal_height = height;
+            session.terminal_dock = dock;
+            session.terminal_width = width;
             session.sanitize();
             let _ = store.save_session(&session);
         });
     }
+}
+
+/// `cd` command for `shell` that moves it to `path`, terminated by the carriage return a
+/// keystroke would add.
+///
+/// `cmd.exe` needs `/d` to switch drives and understands a double-quoted argument;
+/// PowerShell's `Set-Location -LiteralPath` treats its argument literally, so only the single
+/// quote needs doubling. Windows paths cannot contain `"`, so the `cmd` form needs no escaping.
+#[must_use]
+pub(crate) fn terminal_cd_command(shell: ShellKind, path: &Path) -> String {
+    let path = path.display().to_string();
+    match shell {
+        ShellKind::Cmd => format!("cd /d \"{path}\"\r"),
+        ShellKind::PowerShell => {
+            let literal = path.replace('\'', "''");
+            format!("Set-Location -LiteralPath '{literal}'\r")
+        }
+    }
+}
+
+/// Whether the shell has been quiet long enough for a `cd` to be safe to type.
+///
+/// `last_output_at` is the last moment the session generation moved, so "idle" means the
+/// shell has not painted anything for [`TERMINAL_IDLE_BEFORE_CD`].
+#[must_use]
+pub(crate) fn terminal_session_is_idle(last_output_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_output_at) >= TERMINAL_IDLE_BEFORE_CD
 }
 
 /// Measures the monospace face the grid paints with.
@@ -524,6 +826,38 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[test]
+    fn a_cd_command_matches_the_shell_it_is_written_to() {
+        // cmd.exe needs /d to leave the current drive; the path is double quoted.
+        let cmd = terminal_cd_command(ShellKind::Cmd, Path::new(r"D:\Onyx\crates"));
+        assert_eq!(cmd, "cd /d \"D:\\Onyx\\crates\"\r");
+        // PowerShell takes a literal path, wrapped in single quotes.
+        let ps = terminal_cd_command(ShellKind::PowerShell, Path::new(r"D:\Onyx\crates"));
+        assert_eq!(ps, "Set-Location -LiteralPath 'D:\\Onyx\\crates'\r");
+        // A folder name with an apostrophe doubles it instead of breaking the literal.
+        let quoted = terminal_cd_command(ShellKind::PowerShell, Path::new(r"C:\Users\Nyx's files"));
+        assert_eq!(
+            quoted,
+            "Set-Location -LiteralPath 'C:\\Users\\Nyx''s files'\r"
+        );
+        // Both forms end with the carriage return a keystroke would add.
+        assert!(cmd.ends_with('\r') && ps.ends_with('\r'));
+    }
+
+    #[test]
+    fn a_cd_only_lands_once_the_shell_has_been_quiet_for_the_idle_gate() {
+        let now = Instant::now();
+        assert!(!terminal_session_is_idle(now, now));
+        assert!(!terminal_session_is_idle(
+            now,
+            now + Duration::from_millis(699)
+        ));
+        assert!(terminal_session_is_idle(now, now + TERMINAL_IDLE_BEFORE_CD));
+        assert!(terminal_session_is_idle(now, now + Duration::from_secs(5)));
+        // A clock that appears to run backwards is never "idle enough".
+        assert!(!terminal_session_is_idle(now + Duration::from_secs(1), now));
     }
 
     #[test]

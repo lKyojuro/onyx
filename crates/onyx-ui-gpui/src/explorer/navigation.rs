@@ -592,6 +592,9 @@ impl OnyxExplorer {
         if let Some(tab) = self.tabs.active_tab_mut() {
             tab.navigate(path.clone(), record_history);
         }
+        // The folder the user browses is the folder the shell should sit in; the helper itself
+        // decides whether it is safe to type a `cd` yet.
+        self.sync_terminal_cwd(cx);
         self.apply_resolved_view_for(PaneId::Primary, &path);
         // Navigating away ends the search list. The query stays in the box and
         // keeps filtering the new folder, which is what the browse list does.
@@ -1023,6 +1026,7 @@ impl OnyxExplorer {
         if record_history {
             self.secondary.history.push(path.clone());
         }
+        self.sync_terminal_cwd(cx);
         self.apply_resolved_view_for(PaneId::Secondary, &path);
         let sec_hist = self.secondary.history.clone();
         let sec_sort = self.secondary.sort_spec;

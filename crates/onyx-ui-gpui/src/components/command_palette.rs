@@ -397,6 +397,30 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Tools",
     },
     PaletteCommand {
+        id: "terminal-dock-bottom",
+        title: "Terminal: Dock Bottom",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal-dock-left",
+        title: "Terminal: Dock Left",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal-dock-right",
+        title: "Terminal: Dock Right",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal-restart",
+        title: "Terminal: Restart Shell in This Folder",
+        shortcut: "",
+        category: "Tools",
+    },
+    PaletteCommand {
         id: "terminal",
         title: "Open Terminal in Windows Terminal",
         shortcut: "",

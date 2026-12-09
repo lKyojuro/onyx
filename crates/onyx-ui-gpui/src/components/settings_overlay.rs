@@ -762,6 +762,12 @@ pub fn render_settings_overlay(
         config.verify_transfers,
         OnyxExplorer::set_verify_transfers,
     );
+    let terminal_follow_controls = boolean_controls(
+        "settings-terminal-follow",
+        "Terminal follows the folder",
+        config.terminal_follow_folder,
+        OnyxExplorer::set_terminal_follow_folder,
+    );
 
     let add_excluded_focus = ring.slot();
     let mut excluded_controls: Vec<AnyElement> = vec![
@@ -1055,6 +1061,12 @@ pub fn render_settings_overlay(
                     "Compare copied files byte-for-byte against their source and reject corrupted writes.",
                     theme,
                     verify_transfers_controls,
+                ))
+                .child(settings_row(
+                    "Terminal follows the folder",
+                    "Move the docked shell to each folder you open, while it is idle and unfocused.",
+                    theme,
+                    terminal_follow_controls,
                 ));
         }
         SettingsTab::Search => {

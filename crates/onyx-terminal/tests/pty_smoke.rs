@@ -6,6 +6,11 @@
 //! few hundred milliseconds; run it explicitly with
 //! `cargo test -p onyx-terminal --test pty_smoke -- --ignored`.
 
+// A smoke test asserts by panicking, so the workspace's `expect_used` lint is waived here: every
+// `expect` below carries the sentence a failure should print. Nothing outside this test binary
+// is affected.
+#![allow(clippy::expect_used)]
+
 use onyx_terminal::{ShellKind, TerminalSession, TerminalSize};
 use std::time::{Duration, Instant};
 

@@ -341,6 +341,10 @@ impl OnyxExplorer {
             "properties" => self.show_properties(cx),
             "terminal" => self.open_terminal(cx),
             "terminal-panel" => self.toggle_terminal_panel(window, cx),
+            "terminal-dock-bottom" => self.dock_terminal_panel(TerminalDock::Bottom, window, cx),
+            "terminal-dock-left" => self.dock_terminal_panel(TerminalDock::Left, window, cx),
+            "terminal-dock-right" => self.dock_terminal_panel(TerminalDock::Right, window, cx),
+            "terminal-restart" => self.restart_terminal_shell(cx),
             "open-in-antigravity" => self.open_active_directory_in_app_id("antigravity", cx),
             "open-in-vscode" => self.open_active_directory_in_app_id("vscode", cx),
             "open-in-zed" => self.open_active_directory_in_app_id("zed", cx),
@@ -775,6 +779,27 @@ impl OnyxExplorer {
             "Transfers will be verified byte-for-byte after copying.".to_string()
         } else {
             "Byte-for-byte transfer verification disabled.".to_string()
+        });
+        cx.notify();
+    }
+
+    /// Turns the follow-the-folder `cd` on or off.
+    ///
+    /// Turning it off drops any folder the panel was holding back, so nothing is written after
+    /// the user opted out.
+    pub fn set_terminal_follow_folder(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.config.terminal_follow_folder == enable {
+            return;
+        }
+        self.config.terminal_follow_folder = enable;
+        if !enable {
+            self.clear_pending_terminal_cwd();
+        }
+        self.persist_config();
+        self.status_message = Some(if enable {
+            "The terminal follows the active folder.".to_string()
+        } else {
+            "The terminal stays in the folder it was started in.".to_string()
         });
         cx.notify();
     }
