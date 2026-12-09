@@ -429,6 +429,9 @@ impl OnyxExplorer {
             start_split_ratio: self.pane_split_ratio,
             start_preview_w: self.preview_width.unwrap_or(layout.preview_w),
             start_preview_pref: self.preview_width,
+            start_terminal_h: self
+                .terminal_height
+                .unwrap_or(onyx_config::DEFAULT_TERMINAL_HEIGHT),
             files_area_w: layout.files_area_w,
             files_area_h,
         });
@@ -468,6 +471,14 @@ impl OnyxExplorer {
                     self.preview_side == PreviewSide::Left,
                 ));
             }
+            SplitterKind::Terminal => {
+                self.terminal_height = Some(splitter::apply_terminal_drag(
+                    drag.start_terminal_h,
+                    drag.files_area_h,
+                    delta_y,
+                ));
+                self.refresh_terminal_size(cx);
+            }
         }
         cx.notify();
     }
@@ -489,6 +500,10 @@ impl OnyxExplorer {
             SplitterKind::Sidebar => self.sidebar_width = drag.start_sidebar_w,
             SplitterKind::DualPane => self.pane_split_ratio = drag.start_split_ratio,
             SplitterKind::Preview => self.preview_width = drag.start_preview_pref,
+            SplitterKind::Terminal => {
+                self.terminal_height = Some(drag.start_terminal_h);
+                self.refresh_terminal_size(cx);
+            }
         }
         cx.notify();
     }

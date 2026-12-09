@@ -28,6 +28,10 @@ impl Render for OnyxExplorer {
             self.workspace_frame_layout();
         let dragging_kind = self.splitter_drag.map(|drag| drag.kind);
 
+        // Starts the shell of a panel restored as open, re-measures the grid after a resize
+        // and rebuilds the cached rows when the session produced output.
+        self.sync_terminal_for_render(cx);
+
         let mut workspace = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
         if theme.is_celestial() {
             workspace = workspace
@@ -166,6 +170,11 @@ impl Render for OnyxExplorer {
             .track_focus(&self.focus_handle)
             .bg(theme.bg_base())
             .text_color(theme.text_primary())
+            // Capture phase, so Ctrl+` toggles the dock from the file panes, the sidebar or the
+            // terminal itself, before any pane claims the keystroke.
+            .capture_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
+                explorer.handle_terminal_shortcut(ev, window, cx);
+            }))
             .on_key_down(cx.listener(|explorer, ev: &KeyDownEvent, window, cx| {
                 explorer.handle_key_down(ev, window, cx);
             }))
@@ -249,7 +258,25 @@ impl Render for OnyxExplorer {
             .child(tab_bar::render_tab_bar(self, window, cx))
             .child(nav_bar::render_nav_bar(self, window, cx))
             .child(toolbar::render_toolbar(self, window, cx))
-            .child(workspace)
+            .child(workspace);
+
+        // The dock sits between the workspace row and the status bar: the splitter takes the
+        // resize drag, the panel paints the grid, and `workspace_files_height` already handed
+        // the file panes' height back to fit them. A window too short to give the dock its
+        // minimum height mounts neither, so no stray splitter floats over the status bar.
+        if self.terminal_visible && self.terminal_panel_height() > 0.0 {
+            root = root.child(splitter::render_terminal_splitter(
+                dragging_kind == Some(SplitterKind::Terminal),
+                theme,
+                cx,
+            ));
+            if let Some(terminal_element) = terminal_panel::render_terminal_panel(self, window, cx)
+            {
+                root = root.child(terminal_element);
+            }
+        }
+
+        root = root
             .child(status_bar::render_status_bar(self, cx))
             // Only there to register the pointer listener that turns a drag
             // leaving the window into a native OLE drag. It must have bounds

@@ -22,6 +22,7 @@ pub mod splitter;
 pub mod status_bar;
 pub mod syntax;
 pub mod tab_bar;
+pub mod terminal_panel;
 pub mod toolbar;
 pub mod tooltip;
 

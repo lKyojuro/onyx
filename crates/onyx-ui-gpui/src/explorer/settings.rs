@@ -340,6 +340,7 @@ impl OnyxExplorer {
             "copy-path" => self.copy_active_path(cx),
             "properties" => self.show_properties(cx),
             "terminal" => self.open_terminal(cx),
+            "terminal-panel" => self.toggle_terminal_panel(window, cx),
             "open-in-antigravity" => self.open_active_directory_in_app_id("antigravity", cx),
             "open-in-vscode" => self.open_active_directory_in_app_id("vscode", cx),
             "open-in-zed" => self.open_active_directory_in_app_id("zed", cx),

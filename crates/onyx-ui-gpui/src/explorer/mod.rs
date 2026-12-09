@@ -23,8 +23,10 @@ use crate::components::selection::{
 use crate::components::settings_overlay;
 use crate::components::smooth_scroll::{SmoothScroll, content_height, keep_visible, wheel_pixels};
 use crate::components::splitter::{self, ActiveSplitterDrag, SplitterKind};
+use crate::components::terminal_panel::TerminalCellMetrics;
 use crate::components::{
-    context_menu, file_pane, nav_bar, preview_pane, sidebar, status_bar, tab_bar, toolbar,
+    context_menu, file_pane, nav_bar, preview_pane, sidebar, status_bar, tab_bar, terminal_panel,
+    toolbar,
 };
 use crate::icons::{
     RECYCLE_BIN_ICON_PREFIX, ShellIconStore, entry_icon_key, path_icon_key,
@@ -53,6 +55,7 @@ mod search;
 mod selection_ops;
 mod settings;
 mod tags;
+mod terminal;
 mod view_state;
 use operations::{ClipboardCommand, FileOperation};
 
@@ -106,6 +109,7 @@ use onyx_preview::{
     is_thumbnail_supported, is_video_extension,
 };
 use onyx_search::{IndexBackendMode, SearchIndex, SearchQuery, UnifiedSearchEngine};
+use onyx_terminal::TerminalSession;
 use onyx_windows::{
     ConnectShareRequest, DragImageSource, DragOutcome, DriveChangeEvent, DriveChangeKind,
     FolderApp, IconSize, InlineMediaPlayer, IpcCommand, MediaPlaybackUpdate, NetworkConnection,
@@ -594,6 +598,30 @@ pub struct OnyxExplorer {
     pub(crate) default_columns: ColumnConfig,
     pub(crate) folder_views: BTreeMap<String, FolderViewOverride>,
     pub(crate) splitter_drag: Option<ActiveSplitterDrag>,
+    /// Whether the docked terminal panel is docked open; persisted with the layout.
+    pub(crate) terminal_visible: bool,
+    /// Preferred panel height in pixels; `None` means the default dock height.
+    pub(crate) terminal_height: Option<f32>,
+    /// Height last written to the session file, so a drag persists once it ends.
+    terminal_persisted_height: Option<f32>,
+    /// Focus ring of the terminal panel; owning it is what lets the shell take the keyboard.
+    pub(crate) terminal_focus: FocusHandle,
+    /// Running shell, created on the first open and never at startup.
+    pub(crate) terminal: Option<TerminalSession>,
+    /// Last session generation the UI rendered, the poll loop compares against it.
+    pub(crate) terminal_generation: u64,
+    /// Grouped grid rows, rebuilt only when the generation changes.
+    pub(crate) terminal_rows_cache: terminal::TerminalRowsCache,
+    /// Human readable spawn/write failure, shown instead of the grid.
+    pub(crate) terminal_error: Option<String>,
+    /// Folder the running shell was started in, shown in the panel header.
+    pub(crate) terminal_cwd: Option<PathBuf>,
+    /// Measured monospace cell, shared by measurement and rendering.
+    pub(crate) terminal_cell_metrics: TerminalCellMetrics,
+    /// Panel pixel box the metrics were measured for, so shaping runs once per resize.
+    terminal_measured_box: Option<(f32, f32)>,
+    /// Generation poll; only alive while the panel is visible.
+    terminal_wake_task: Option<gpui_kit::Task<()>>,
     pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
     pub(crate) column_reorder: Option<file_pane::ActiveColumnReorder>,
     suppress_next_header_click: bool,
@@ -747,6 +775,7 @@ impl OnyxExplorer {
 
         let focus_handle = cx.focus_handle();
         let prompt_focus_handle = cx.focus_handle();
+        let terminal_focus = cx.focus_handle();
         let pane_focus = [cx.focus_handle(), cx.focus_handle()];
         let modals = Modals::new(cx);
         let home_path = dirs::home_dir().unwrap_or_else(|| initial_path.clone());
@@ -977,6 +1006,18 @@ impl OnyxExplorer {
             default_columns,
             folder_views: initial_folder_views,
             splitter_drag: None,
+            terminal_visible: initial_session.terminal_visible,
+            terminal_height: initial_session.terminal_height,
+            terminal_persisted_height: initial_session.terminal_height,
+            terminal_focus,
+            terminal: None,
+            terminal_generation: 0,
+            terminal_rows_cache: terminal::TerminalRowsCache::default(),
+            terminal_error: None,
+            terminal_cwd: None,
+            terminal_cell_metrics: TerminalCellMetrics::default(),
+            terminal_measured_box: None,
+            terminal_wake_task: None,
             column_resize: None,
             column_reorder: None,
             suppress_next_header_click: false,
@@ -1833,7 +1874,13 @@ impl OnyxExplorer {
 
     fn workspace_files_height(&self) -> f32 {
         let frame_pad_bottom = if self.theme.is_celestial() { 8.0 } else { 0.0 };
-        (self.viewport_size.1 - 178.0 - frame_pad_bottom).max(240.0)
+        let mut height = (self.viewport_size.1 - 178.0 - frame_pad_bottom).max(240.0);
+        if self.terminal_visible {
+            // The dock and its splitter come out of the file panes' height, so the workspace
+            // row shrinks instead of pushing the panel off the bottom of the window.
+            height = (height - self.terminal_panel_height() - splitter::SPLITTER_WIDTH).max(240.0);
+        }
+        height
     }
 
     /// Returns `(left_x, width)` in viewport coordinates for `pane`.

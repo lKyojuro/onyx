@@ -8,6 +8,7 @@ members = [
     "crates/onyx-fs",
     "crates/onyx-operations",
     "crates/onyx-search",
+    "crates/onyx-terminal",
     "crates/onyx-preview",
     "crates/onyx-ui-gpui",
     "crates/onyx-launch",
@@ -31,6 +32,7 @@ onyx-windows = { path = "crates/onyx-windows" }
 onyx-fs = { path = "crates/onyx-fs" }
 onyx-operations = { path = "crates/onyx-operations" }
 onyx-search = { path = "crates/onyx-search" }
+onyx-terminal = { path = "crates/onyx-terminal" }
 onyx-preview = { path = "crates/onyx-preview" }
 
 # UI

@@ -307,6 +307,13 @@ pub const MIN_PREVIEW_WIDTH: f32 = 220.0;
 /// Maximum logical width of the preview pane in pixels.
 pub const MAX_PREVIEW_WIDTH: f32 = 480.0;
 
+/// Default logical height of the docked terminal panel in pixels.
+pub const DEFAULT_TERMINAL_HEIGHT: f32 = 240.0;
+/// Minimum logical height of the docked terminal panel in pixels.
+pub const MIN_TERMINAL_HEIGHT: f32 = 96.0;
+/// Maximum logical height of the docked terminal panel in pixels.
+pub const MAX_TERMINAL_HEIGHT: f32 = 800.0;
+
 /// Default split ratio between the primary and secondary file panes.
 pub const DEFAULT_PANE_SPLIT_RATIO: f32 = 0.5;
 /// Minimum split ratio for the primary file pane.
@@ -482,6 +489,15 @@ pub fn clamp_preview_width(width: Option<f32>) -> Option<f32> {
     width
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH))
+}
+
+/// Clamps an optional terminal panel height to `[MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT]`,
+/// dropping non-finite values.
+#[must_use]
+pub fn clamp_terminal_height(height: Option<f32>) -> Option<f32> {
+    height
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT))
 }
 
 /// Clamps a dual-pane split ratio to `[MIN_PANE_SPLIT_RATIO, MAX_PANE_SPLIT_RATIO]`,
@@ -861,6 +877,8 @@ pub struct SessionState {
     pub pane_split_ratio: f32,
     #[serde(default)]
     pub split_orientation: SplitOrientation,
+    pub terminal_visible: bool,
+    pub terminal_height: Option<f32>,
     pub collapsed_sidebar_groups: Vec<String>,
     pub preview_side: PreviewSide,
     pub col_date_width: f32,
@@ -886,6 +904,8 @@ impl Default for SessionState {
             preview_width: None,
             pane_split_ratio: DEFAULT_PANE_SPLIT_RATIO,
             split_orientation: SplitOrientation::default(),
+            terminal_visible: false,
+            terminal_height: None,
             collapsed_sidebar_groups: Vec::new(),
             preview_side: PreviewSide::Right,
             col_date_width: DEFAULT_COL_DATE_WIDTH,
@@ -906,6 +926,7 @@ impl SessionState {
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         self.preview_width = clamp_preview_width(self.preview_width);
+        self.terminal_height = clamp_terminal_height(self.terminal_height);
         self.pane_split_ratio = clamp_pane_split_ratio(self.pane_split_ratio);
         self.col_date_width = clamp_col_date_width(self.col_date_width);
         self.col_type_width = clamp_col_type_width(self.col_type_width);
@@ -1288,6 +1309,34 @@ mod tests {
         assert_eq!(session.folder_views.len(), MAX_FOLDER_VIEW_OVERRIDES);
         assert!(session.reset_folder_view(Path::new(r"C:\Folder_005")));
         assert!(!session.reset_folder_view(Path::new(r"C:\Folder_005")));
+    }
+
+    #[test]
+    fn terminal_height_clamps_and_defaults_for_legacy_sessions() {
+        assert_eq!(clamp_terminal_height(Some(240.0)), Some(240.0));
+        assert_eq!(clamp_terminal_height(Some(10.0)), Some(MIN_TERMINAL_HEIGHT));
+        assert_eq!(
+            clamp_terminal_height(Some(5000.0)),
+            Some(MAX_TERMINAL_HEIGHT)
+        );
+        assert_eq!(clamp_terminal_height(Some(f32::NAN)), None);
+        assert_eq!(clamp_terminal_height(Some(f32::NEG_INFINITY)), None);
+        assert_eq!(clamp_terminal_height(None), None);
+
+        // Session files written before the docked terminal panel existed still load.
+        let legacy: SessionState =
+            serde_json::from_str(r#"{"tabs": ["C:\\Users"], "dual_pane": true}"#).unwrap();
+        assert!(!legacy.terminal_visible);
+        assert_eq!(legacy.terminal_height, None);
+
+        let mut session = SessionState {
+            terminal_visible: true,
+            terminal_height: Some(9_000.0),
+            ..SessionState::default()
+        };
+        session.sanitize();
+        assert!(session.terminal_visible);
+        assert_eq!(session.terminal_height, Some(MAX_TERMINAL_HEIGHT));
     }
 
     #[test]

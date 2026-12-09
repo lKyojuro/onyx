@@ -1,5 +1,6 @@
 //! Resizable workspace splitters with window-relative drag tracking and responsive clamping
-//! backed by `onyx-config` bounds (`sidebar`: 180–400px, `dual_pane`: 0.15–0.85, `preview`: 220–480px).
+//! backed by `onyx-config` bounds (`sidebar`: 180–400px, `dual_pane`: 0.15–0.85, `preview`: 220–480px,
+//! `terminal`: 96–800px).
 
 use crate::explorer::OnyxExplorer;
 use crate::theme::OnyxTheme;
@@ -8,8 +9,9 @@ use gpui_kit::{
     ParentElement, Role, StatefulInteractiveElement, Styled, div, px,
 };
 use onyx_config::{
-    DEFAULT_PREVIEW_WIDTH_DUAL, DEFAULT_PREVIEW_WIDTH_SINGLE, MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH,
-    clamp_pane_split_ratio, clamp_preview_width, clamp_sidebar_width,
+    DEFAULT_PREVIEW_WIDTH_DUAL, DEFAULT_PREVIEW_WIDTH_SINGLE, DEFAULT_TERMINAL_HEIGHT,
+    MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TERMINAL_HEIGHT, clamp_pane_split_ratio,
+    clamp_preview_width, clamp_sidebar_width, clamp_terminal_height,
 };
 
 /// Logical width of a vertical resize splitter in pixels (matches `splitter.slint`).
@@ -18,12 +20,17 @@ pub const SPLITTER_WIDTH: f32 = 6.0;
 /// Minimum logical width of a single file pane in pixels (matches `main.slint`).
 pub const FILE_PANE_MIN_WIDTH: f32 = 240.0;
 
+/// Largest share of the available workspace height the docked terminal panel may occupy, so the
+/// file panes above it keep a workable size.
+const TERMINAL_MAX_HEIGHT_SHARE: f32 = 0.55;
+
 /// Identifies which workspace boundary a resize splitter controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SplitterKind {
     Sidebar,
     DualPane,
     Preview,
+    Terminal,
 }
 
 impl SplitterKind {
@@ -33,6 +40,7 @@ impl SplitterKind {
             Self::Sidebar => "splitter-sidebar",
             Self::DualPane => "splitter-dual-pane",
             Self::Preview => "splitter-preview",
+            Self::Terminal => "splitter-terminal",
         }
     }
 
@@ -43,6 +51,7 @@ impl SplitterKind {
             Self::Sidebar => "Resize the sidebar",
             Self::DualPane => "Resize the file panes",
             Self::Preview => "Resize the preview pane",
+            Self::Terminal => "Resize the terminal panel",
         }
     }
 }
@@ -58,6 +67,7 @@ pub struct ActiveSplitterDrag {
     pub start_split_ratio: f32,
     pub start_preview_w: f32,
     pub start_preview_pref: Option<f32>,
+    pub start_terminal_h: f32,
     pub files_area_w: f32,
     pub files_area_h: f32,
 }
@@ -240,6 +250,48 @@ pub fn apply_preview_drag(start_w: f32, delta_x: f32, preview_on_left: bool) -> 
     clamp_preview_width(Some(candidate)).unwrap_or(MIN_PREVIEW_WIDTH)
 }
 
+/// Applies a vertical drag delta to the docked terminal panel height, clamped to `96..=800px`.
+///
+/// The splitter sits above the panel, so dragging it up (a negative `delta_y`) grows the panel.
+/// Growth is additionally bounded by `files_area_h` so the panel can never take the whole file
+/// workspace.
+#[must_use]
+pub fn apply_terminal_drag(start_h: f32, files_area_h: f32, delta_y: f32) -> f32 {
+    let start_h = clamp_terminal_height(Some(start_h)).unwrap_or(DEFAULT_TERMINAL_HEIGHT);
+    if !files_area_h.is_finite() || files_area_h <= 1.0 {
+        return start_h;
+    }
+    let max_h = (files_area_h * TERMINAL_MAX_HEIGHT_SHARE).max(MIN_TERMINAL_HEIGHT);
+    clamp_terminal_height(Some(start_h - delta_y)).map_or(start_h, |height| height.min(max_h))
+}
+
+/// Computes the rendered height of the docked terminal panel.
+///
+/// Returns `0.0` when the panel is hidden or the window is too short to give it its minimum
+/// height; otherwise the clamped preferred (or default) height, never more than 55% of the height
+/// left over after `chrome_h` (title bar, tab strip, toolbar, status bar, …) so the file panes stay
+/// usable.
+#[must_use]
+pub fn compute_terminal_panel_height(
+    visible: bool,
+    preferred: Option<f32>,
+    viewport_h: f32,
+    chrome_h: f32,
+) -> f32 {
+    let available_h = if viewport_h.is_finite() && chrome_h.is_finite() {
+        (viewport_h - chrome_h).max(0.0)
+    } else {
+        0.0
+    };
+    let max_h = available_h * TERMINAL_MAX_HEIGHT_SHARE;
+    if !visible || max_h < MIN_TERMINAL_HEIGHT {
+        return 0.0;
+    }
+    clamp_terminal_height(preferred)
+        .unwrap_or(DEFAULT_TERMINAL_HEIGHT)
+        .min(max_h)
+}
+
 /// Renders a 6px vertical drag splitter matching `ResizeSplitter` in `splitter.slint`.
 pub fn render_splitter(
     kind: SplitterKind,
@@ -339,12 +391,62 @@ pub fn render_horizontal_splitter(
         .child(div().h(hairline_h).w_full().bg(hairline_bg))
 }
 
+/// Renders the 6px horizontal drag splitter sitting above the docked terminal panel.
+pub fn render_terminal_splitter(
+    is_dragging: bool,
+    theme: OnyxTheme,
+    cx: &mut Context<OnyxExplorer>,
+) -> impl IntoElement {
+    let hairline_h = if is_dragging { px(2.0) } else { px(1.0) };
+    let hairline_bg = if is_dragging {
+        theme.accent_bright()
+    } else if theme.is_celestial() {
+        gpui_kit::transparent_black()
+    } else {
+        theme.border_subtle()
+    };
+
+    div()
+        .id(SplitterKind::Terminal.element_id())
+        .role(Role::Splitter)
+        .aria_label(SplitterKind::Terminal.label())
+        .aria_orientation(Orientation::Horizontal)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(SPLITTER_WIDTH))
+        .flex_shrink_0()
+        .cursor_row_resize()
+        .bg(if is_dragging {
+            theme.accent_subtle()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(move |s| s.bg(theme.accent_subtle()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |explorer, ev: &MouseDownEvent, window, cx| {
+                explorer.begin_splitter_drag(
+                    SplitterKind::Terminal,
+                    ev.position.x.into(),
+                    ev.position.y.into(),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .child(div().h(hairline_h).w_full().bg(hairline_bg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use onyx_config::{
-        MAX_PANE_SPLIT_RATIO, MAX_PREVIEW_WIDTH, MAX_SIDEBAR_WIDTH, MIN_PANE_SPLIT_RATIO,
-        MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH, PreviewSide,
+        DEFAULT_TERMINAL_HEIGHT, MAX_PANE_SPLIT_RATIO, MAX_PREVIEW_WIDTH, MAX_SIDEBAR_WIDTH,
+        MAX_TERMINAL_HEIGHT, MIN_PANE_SPLIT_RATIO, MIN_PREVIEW_WIDTH, MIN_SIDEBAR_WIDTH,
+        MIN_TERMINAL_HEIGHT, PreviewSide,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -483,5 +585,61 @@ mod tests {
         assert!((layout.files_area_w - expected_files).abs() < 1e-4);
         assert!((layout.primary_w - expected_files).abs() < 1e-4);
         assert!((layout.secondary_w - expected_files).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terminal_drag_clamps_to_onyx_config_bounds() {
+        assert!(
+            (apply_terminal_drag(240.0, 2000.0, -10_000.0) - MAX_TERMINAL_HEIGHT).abs() < 1e-4,
+            "dragging far up stops at the configured maximum height"
+        );
+        assert!(
+            (apply_terminal_drag(240.0, 2000.0, 10_000.0) - MIN_TERMINAL_HEIGHT).abs() < 1e-4,
+            "dragging far down stops at the configured minimum height"
+        );
+        // Growth never exceeds the file-pane budget even when the config bound would allow more.
+        assert!((apply_terminal_drag(240.0, 400.0, -10_000.0) - 220.0).abs() < 1e-4);
+        // A degenerate workspace keeps the captured height instead of collapsing it.
+        assert!((apply_terminal_drag(240.0, 0.0, -60.0) - 240.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terminal_drag_direction_grows_when_the_splitter_moves_up() {
+        // Moving the splitter up (negative delta) reveals more terminal.
+        assert!((apply_terminal_drag(240.0, 900.0, -40.0) - 280.0).abs() < 1e-4);
+        // Moving it down shrinks the panel again.
+        assert!((apply_terminal_drag(240.0, 900.0, 60.0) - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terminal_panel_height_hides_when_short_and_caps_on_tall_windows() {
+        assert!(
+            compute_terminal_panel_height(false, Some(300.0), 1200.0, 178.0).abs() < 1e-4,
+            "a hidden panel takes no height"
+        );
+        assert!(
+            (compute_terminal_panel_height(true, Some(300.0), 1200.0, 178.0) - 300.0).abs() < 1e-4
+        );
+        assert!(
+            (compute_terminal_panel_height(true, None, 1200.0, 178.0) - DEFAULT_TERMINAL_HEIGHT)
+                .abs()
+                < 1e-4,
+            "a missing preference falls back to the config default"
+        );
+        assert!(
+            (compute_terminal_panel_height(true, Some(10.0), 1200.0, 178.0) - MIN_TERMINAL_HEIGHT)
+                .abs()
+                < 1e-4,
+            "a tiny preference is raised to the minimum height"
+        );
+
+        // 55% of the available height on a tall window keeps the file panes workable.
+        let tall = compute_terminal_panel_height(true, Some(MAX_TERMINAL_HEIGHT), 1200.0, 178.0);
+        assert!((tall - (1200.0 - 178.0) * 0.55).abs() < 1e-4);
+
+        // Too short for even the minimum height: the panel hides instead of squeezing the panes.
+        assert!(compute_terminal_panel_height(true, None, 300.0, 178.0).abs() < 1e-4);
+        // A non-finite viewport degrades to hidden rather than a NaN height.
+        assert!(compute_terminal_panel_height(true, None, f32::NAN, 178.0).abs() < 1e-4);
     }
 }

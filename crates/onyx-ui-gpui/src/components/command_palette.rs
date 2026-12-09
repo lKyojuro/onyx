@@ -391,9 +391,15 @@ pub const COMMANDS: &[PaletteCommand] = &[
         category: "Files",
     },
     PaletteCommand {
-        id: "terminal",
-        title: "Open Terminal",
+        id: "terminal-panel",
+        title: "Open Terminal Panel",
         shortcut: "Ctrl+`",
+        category: "Tools",
+    },
+    PaletteCommand {
+        id: "terminal",
+        title: "Open Terminal in Windows Terminal",
+        shortcut: "",
         category: "Tools",
     },
     PaletteCommand {

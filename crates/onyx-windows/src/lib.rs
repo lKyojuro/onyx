@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod com;
+pub mod conpty;
 mod console;
 pub mod context_menu;
 pub mod default_explorer;
