@@ -13,6 +13,11 @@ Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
 - [ ] **Suche & Skalierung:** FTS5 + NTFS-USN-Index und Scroll-/Suchverhalten bei großen Verzeichnissen (50k+ Dateien) prüfen.
 - [ ] **Barrierefreiheit & Tastatur:** Kompletter Tastaturdurchlauf (inkl. Custom-Keybindings, Fokusfallen in Modals) und Narrator-Prüfung.
 - [ ] **Papierkorb:** Auflistung, Wiederherstellen und Leeren mit echtem Inhalt prüfen.
+- [ ] **Eingebettetes Terminal — Andocken:** Panel über Toolbar-Knopf, `Ctrl+Shift+´` und den Palette-Befehl öffnen/schließen, unten/links/rechts andocken (Header-Knopf und die drei `Terminal: Dock …`-Befehle), beide Dock-Arten am Splitter ziehen, `Esc` löscht zuerst eine Auswahl und gibt erst dann die Tastatur an die Dateiliste zurück, und beim Wiederöffnen bleibt dieselbe Shell-Session samt Scrollback stehen. Klickpfad: [TERMINAL-MANUAL.md](TERMINAL-MANUAL.md).
+- [ ] **Eingebettetes Terminal — Eingabe & Ordner folgen:** Tippen, `Ctrl+C` als Abbruch, `Tab`/`Ctrl+W` gehen an die Shell statt an die Oberfläche, Scrollback mit `Latest`-Chip; Ordnerwechsel bei `terminal_follow_folder` an und aus, bei fokussiertem Panel und während eines laufenden `cargo build` (dann darf kein `cd` dazwischenfunken).
+- [ ] **Eingebettetes Terminal — Clipboard & Tastaturlayout:** Mehrzeiliges Paste (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`) inkl. Bracketed Paste, Auswahl per Ziehen/Doppelklick/Dreifachklick/`Ctrl+A`, Kopieren mit `Ctrl+Shift+C` (ohne `Shift` bleibt `Ctrl+C` Abbruch), Rechtsklick-Menü (Copy, Paste, „Open this folder in the explorer", „Restart shell here", Clear) und die AltGr-Zeichen `@ € { } [ ] \ | ~` auf deutscher Tastatur prüfen.
+- [ ] **Eingebettetes Terminal — Seiten-/Größen-Persistenz:** Seite, Höhe bzw. Breite und Sichtbarkeit nach einem echten App-Neustart prüfen (`Ctrl+Q`, neu starten), inklusive geschlossenem Panel, das geschlossen bleiben muss.
+- [ ] **Eingebettetes Terminal — offene Lücken bestätigen:** Maus-Reporting (kein Klick-/Rad im `vim`/`less`/`htop`), Auswahl überlebt kein Scrollen, Wide-Chars/Emoji verschieben Spalten, kein Reflow beim Resize, keine Scrollback-Suche, keine klickbaren Pfade/URLs, keine Tabs — jeweils kurz gegenprüfen und im Manual als bekannte Lücke notieren.
 
 ## 2. Technische Konsolidierung (nach dem Dogfooding)
 

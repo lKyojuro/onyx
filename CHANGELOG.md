@@ -7,6 +7,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 ## [Unreleased]
 
 ### Added
+- **Embedded ConPTY Terminal Panel** (`onyx-terminal`, `onyx-windows::conpty`, `onyx-ui-gpui`, `onyx-config`):
+  - New UI-free `onyx-terminal` crate: incremental VT parser (CSI/SGR/OSC/DECSET, UTF-8 split across reads, alternate screen), styled grid with `2,000`-line scrollback and cursor shapes, and `encode_key` for keystroke -> byte encoding.
+  - `onyx-windows::conpty` wraps `CreatePseudoConsole` with RAII handles, `64 KiB` non-inheritable pipes, `ResizePseudoConsole`, and a non-blocking `try_wait` exit poll.
+  - Dockable panel (`Bottom`/`Left`/`Right`) with shell label, folder badge, `Clear`, `Restart shell here`, dock-cycle and close buttons, cell-accurate grid rendering with one repaint per output batch (`25 ms` generation poll), and splitter resize (`96–800 px` tall, `240–720 px` wide).
+  - Reachable from the toolbar, `Ctrl+Shift+´` and the palette (`Open Terminal Panel`, `Terminal: Dock …`, `Terminal: Restart Shell in This Folder`); `Esc` hands the keyboard back to the file pane.
+  - The shell follows the active folder by typing `Set-Location -LiteralPath '…'` / `cd /d "…"` while it is unfocused and idle for `700 ms` (setting `terminal_follow_folder`, on by default).
+  - Dock side, panel size and visibility persist in the session file; the shell process is started per window and never outlives it.
+  - Documented in `docs/ARCHITECTURE.md`, `docs/decisions/0005-embedded-conpty-terminal.md`, and a manual click-through script in `docs/TERMINAL-MANUAL.md` (the GUI path is still unverified by hand).
 - **Switchable Custom Vector Folder Styles** (`onyx-core::FolderIconStyle`, `onyx-config::AppConfig`, `onyx-ui-gpui`):
   - Added `Warm` (gold-amber, default), `Obsidian` (monochrome dark), and `Classic` folder SVG styles with a **Folder icon style** selector in Settings.
 - **Calm Obsidian Glass Design Reference** (`docs/design-inspo/02-obsidian-glass-ui.html`, `docs/design-inspo/README.md`):

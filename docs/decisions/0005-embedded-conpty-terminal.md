@@ -1,0 +1,38 @@
+# ADR 0005: An Embedded ConPTY Terminal Instead of an External One
+
+## Status
+Accepted
+
+## Context
+
+Switching between Onyx and a shell window is the most common interruption in file-manager work: every `cd` to the folder you are already looking at is typed by hand, and the terminal window covers the file list it belongs to. Onyx already could launch an external terminal in the target folder (`launch_terminal_with_profile`, still reachable from the context menu and the palette command "Open Terminal in Windows Terminal"), which starts a separate process in a separate window with no shared state, no docking and no knowledge of what the explorer shows.
+
+The terminal therefore had to live inside the window, docked bottom/left/right, with the shell following the active folder and with per-cell styling (SGR colours, bold/underline, background fills) as in Windows Terminal. That raises two separate questions: how the shell process is hosted, and who owns the escape-sequence parser and the screen model.
+
+Constraints that shaped the answers: `onyx-terminal` may not depend on GPUI or `gpui-kit`, all `unsafe` stays in `onyx-windows` with `// SAFETY:` comments, the UI thread never blocks on a pipe, and the workspace is licensed `MIT OR Apache-2.0`.
+
+## Decision
+
+1. **Host the shell in a `ConPTY` pseudoconsole** owned by `onyx-windows::conpty` (`CreatePseudoConsole`, `ResizePseudoConsole`, `ClosePseudoConsole`). The child is started with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, `STARTF_USESTDHANDLES` and three null standard handles, so it opens the pseudoconsole as its own console instead of inheriting ours. Both pipes are non-inheritable, requested at 64 KiB, and every raw `HANDLE`/`HPCON` lives in an RAII guard.
+2. **Write the VT parser, grid and key encoder ourselves**, in a new UI-free `onyx-terminal` crate that depends only on `onyx-core`, `onyx-windows` and `tracing`. It contains an incremental byte-at-a-time parser (CSI/SGR/OSC/DECSET, UTF-8 sequences split across reads), a `Screen` with scrollback, alternate screen, scrolling regions and cursor shapes, a `Mutex`-guarded session with its own reader thread and a monotonic generation counter, and `encode_key` for keystroke → byte encoding.
+3. **Render in `onyx-ui-gpui`** from `Screen` snapshots: cells are grouped into styled runs per row and painted as monospace text, the cursor is an overlay block, and the rows are rebuilt only when the session generation moved. A 25 ms wake loop compares the generation and polls the shell's exit state, so the panel repaints at most once per tick regardless of how much the shell writes.
+4. **Reuse the existing `default_terminal` setting** for shell choice: `"cmd"` runs `cmd.exe`, `"pwsh"` runs `pwsh.exe` (or `powershell.exe`), and `"wt"` falls back to PowerShell because Windows Terminal cannot host a pseudo console.
+
+## Rejected Alternatives
+
+- **Launching Windows Terminal in the folder** — kept as a separate convenience command, but unusable for this feature: it is a different process and window, cannot be docked into the workspace row, cannot share the explorer's active folder in both directions, and gives Onyx no access to the screen contents.
+- **Embedding a `conhost` window** (`SetParent` on a console window) — the pre-`ConPTY` way to fake an embedded console. It is undocumented as an embedding mechanism, mixes two window procedures and DPI contexts, offers no cell-level control over painting or selection, and `ConPTY` exists precisely to replace it. Every painter in the panel would fight it.
+- **`alacritty_terminal` as parser + grid** — licence-compatible (Apache-2.0), so this is a design rejection, not a legal one: it brings its own term/event type model and dependency tree, and Onyx needs a small screen type it can snapshot cheaply per frame, clone into render runs, and unit-test in isolation (`Screen::row`, `cursor`, `scroll`). The feature set Onyx runs — `cmd.exe`, PowerShell, occasional `git`/`cargo` output — needs a parser an order of magnitude smaller than a full terminal emulator's, and the deliberate omissions are easier to keep honest in code we own.
+- **Zed's `terminal` crate** — **licence position:** Onyx ships under `MIT OR Apache-2.0`; Zed's terminal crate is **GPL-3.0**, which cannot be linked into an MIT/Apache-2.0 binary. It was read as a **reference only** — for how a PTY-backed session, an event-driven parse loop and GPUI-side rendering fit together — and **no code from it was copied or adapted**: the parser, grid and key encoder were written against documented VT/ANSI behaviour, not against its source.
+- **An `xterm.js` frontend in a WebView** — adds a browser runtime to a native DirectX 11 app, duplicates font metrics and focus handling outside GPUI, and makes the terminal the only part of the UI that cannot follow Onyx's theme tokens and accessibility roles.
+
+## Consequences
+
+- **No reflow yet.** Resizing keeps content bottom-anchored: shrinking hands rows that leave the viewport to scrollback, growing pulls them back and pads above, but the column count only truncates or pads each line — no line is rewrapped. Long wrapped commands lose their right-hand columns when the panel narrows.
+- **Wide characters occupy one cell.** Every `char` fills exactly one cell, so emoji and CJK text drift out of column alignment against monospaced glyphs. Nothing overflows the row; the renderer simply sees a glyph it cannot fit into the reserved advance.
+- **No shell integration yet.** Falling back to OSC 7 / OSC 133 is not implemented and the parser deliberately ignores those payloads, so "the shell follows the folder" is a typed `cd` (`cd /d "<path>"` for `cmd.exe`, `Set-Location -LiteralPath '<path>'` for PowerShell) written only while the panel is unfocused and the shell has been quiet for 700 ms. A directory change the user types is invisible to the UI; "Restart shell here" is the recovery path. The header badge therefore shows the folder Onyx last sent the shell to, not the folder the shell is actually in.
+- **Not implemented, and visible to the user:** bracketed paste, mouse reporting (`vim`/`less` scrolling), IME composition, text selection and copy, and `AltGr`-safe input — the panel forwards every keystroke through `encode_key` and has no clipboard or composition path of its own. `Ctrl+V` therefore reaches the shell as a `SYN` byte and `AltGr` combinations arrive as `Ctrl+Alt`, so they encode as control bytes. These are tracked in the terminal plan (phases 2, 3 and 5) rather than hidden here.
+- **Output EOF is not shell exit.** `conhost` owns the output pipe's write end and outlives its client, so a shell that exits on its own is invisible to the reader thread, and output still queued when the last client exits can be dropped. Exit is therefore detected by polling the process (`WaitForSingleObject(handle, 0)`), and a shell that is expected to print has to stay alive — which is why the round-trip test runs `cmd.exe /k`.
+- **`ConPTY` needs Windows 10 1809 (build 17763) or newer.** The code contains no runtime build check and no fallback to an external terminal, so an older host has no happy path; this matches the project's Windows 10/11 x64 target.
+- **`ClosePseudoConsole` runs on the UI thread** from `kill`/`Drop`, after a bounded 200 ms wait for the terminated child. If a full pipe turns out to make it block, moving it to a worker is a tracked follow-up (phase 6).
+- **One session per panel.** Spawning is synchronous on the UI thread and happens on the first open, on "Restart shell here", and once after the first frame for a panel that was restored as open; tabs and terminal splits are future work, and the process does not survive an app restart — only the dock side, size and visibility do.
