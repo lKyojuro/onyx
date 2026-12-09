@@ -372,6 +372,28 @@ pub(crate) fn canonical_db_path(path: &Path) -> String {
     }
 }
 
+/// Normalizes a path into its case-folded (on Windows) lookup key for SQLite indexing.
+pub(crate) fn normalize_db_path_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let canon = if let Some(prefix) = raw.get(..8)
+            && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+            && let Some(rest) = raw.get(8..)
+        {
+            let unc_fixed = format!(r"\\{rest}");
+            canonical_db_path(Path::new(&unc_fixed))
+        } else {
+            canonical_db_path(path)
+        };
+        canon.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        canonical_db_path(path)
+    }
+}
+
 /// Returns whether a directory metadata entry is safe to descend into (not a symlink or reparse point).
 pub(crate) fn is_safe_traversable_dir(meta: &Metadata) -> bool {
     if !meta.is_dir() || meta.file_type().is_symlink() {

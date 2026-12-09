@@ -71,11 +71,55 @@ impl OnyxExplorer {
         {
             player.pause();
             self.preview.media_playing = false;
+            cx.notify();
         }
-        if let Err(err) = open_file(&path) {
-            self.status_message = Some(format!("Could not open media: {err}"));
+
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
+
+        if let Some(vpath) = ArchiveVirtualPath::parse(&path) {
+            let cancel = CancellationToken::new();
+            runtime.spawn(async move {
+                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                let res = match extract_archive_member_to_temp(
+                    vpath.archive_path,
+                    vpath.inner_path,
+                    temp_root,
+                    64 * 1024 * 1024,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(temp_path) => spawn_open_file_blocking(temp_path).await,
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+        } else if let Some(vpath) = RemoteVirtualPath::parse(&path) {
+            let creds = self.credentials_for_remote(&vpath);
+            let cancel = CancellationToken::new();
+            runtime.spawn(async move {
+                let res = match remote::download_remote_to_temp_async(vpath, creds, cancel).await {
+                    Ok(temp_path) => spawn_open_file_blocking(temp_path).await,
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+        } else {
+            runtime.spawn_blocking(move || {
+                let _ = tx.send(open_file(&path));
+            });
         }
-        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.status_message = Some(format!("Could not open file: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn stop_media_playback(&mut self) {
@@ -637,4 +681,12 @@ impl OnyxExplorer {
         let snapshot = self.session_snapshot();
         save_session_snapshot(&self.config_store, &self.session_write_gate, snapshot);
     }
+}
+
+async fn spawn_open_file_blocking(path: PathBuf) -> OnyxResult<()> {
+    tokio::task::spawn_blocking(move || open_file(&path))
+        .await
+        .map_err(|err| OnyxError::OperationFailed {
+            message: format!("Open file task failed: {err}"),
+        })?
 }

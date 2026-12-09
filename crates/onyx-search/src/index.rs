@@ -1,7 +1,7 @@
 use crate::types::{
     CompiledQuery, IndexStats, SearchQuery, SearchResult, SearchSource, canonical_db_path,
-    current_unix_secs, file_entry_from_metadata, is_safe_traversable_dir, normalize_extension,
-    path_starts_with_dir, score_filename, sort_search_results,
+    current_unix_secs, file_entry_from_metadata, is_safe_traversable_dir, normalize_db_path_key,
+    normalize_extension, path_starts_with_dir, score_filename, sort_search_results,
 };
 use onyx_core::{
     FileAttributes, FileEntry, FileKind, OnyxError, OnyxResult, infer_type_label,
@@ -51,9 +51,9 @@ impl SearchIndex {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path).map_err(db_err)?;
+        let mut conn = Connection::open(db_path).map_err(db_err)?;
         configure_connection(&conn, true)?;
-        init_schema(&conn)?;
+        init_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             excluded_dirs: Mutex::new(Vec::new()),
@@ -62,9 +62,9 @@ impl SearchIndex {
 
     /// Opens an isolated in-memory SQLite search index (ideal for tests and ephemeral caches).
     pub fn open_in_memory() -> OnyxResult<Self> {
-        let conn = Connection::open_in_memory().map_err(db_err)?;
+        let mut conn = Connection::open_in_memory().map_err(db_err)?;
         configure_connection(&conn, false)?;
-        init_schema(&conn)?;
+        init_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             excluded_dirs: Mutex::new(Vec::new()),
@@ -316,14 +316,21 @@ impl SearchIndex {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(db_err)?;
 
-        let exact = canonical_db_path(path);
-        let like_pattern = dir_descendants_like_pattern(&exact);
-
-        tx.execute(
-            "DELETE FROM indexed_files WHERE LOWER(path) = LOWER(?1) OR LOWER(path) LIKE LOWER(?2) ESCAPE '!'",
-            params![exact, like_pattern],
-        )
-        .map_err(db_err)?;
+        let exact_key = normalize_db_path_key(path);
+        if !exact_key.is_empty() {
+            tx.execute(
+                "DELETE FROM indexed_files WHERE path_key = ?1",
+                params![exact_key],
+            )
+            .map_err(db_err)?;
+            if let Some((lower, upper)) = dir_descendant_bounds(path) {
+                tx.execute(
+                    "DELETE FROM indexed_files WHERE path_key > ?1 AND path_key < ?2",
+                    params![lower, upper],
+                )
+                .map_err(db_err)?;
+            }
+        }
         set_meta_in_tx(&tx, "last_indexed_at", &current_unix_secs().to_string())?;
 
         tx.commit().map_err(db_err)?;
@@ -352,43 +359,56 @@ impl SearchIndex {
             return Err(OnyxError::Cancelled);
         }
 
-        let root_str = canonical_db_path(root);
-        let like_pattern = dir_descendants_like_pattern(&root_str);
+        let exact_key = normalize_db_path_key(root);
+        let bounds = dir_descendant_bounds(root);
 
-        let paths: Vec<String> = {
+        let entries: Vec<(String, String)> = if exact_key.is_empty() {
+            Vec::new()
+        } else {
             let conn = self.lock_conn()?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path FROM indexed_files WHERE LOWER(path) = LOWER(?1) OR LOWER(path) LIKE LOWER(?2) ESCAPE '!'",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![root_str, like_pattern], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(db_err)?;
-
             let mut collected = Vec::new();
-            for row in rows {
-                collected.push(row.map_err(db_err)?);
+            let mut collect_rows = |sql: &str, p: &[&str]| -> OnyxResult<()> {
+                let mut stmt = conn.prepare(sql).map_err(db_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(p.iter().copied()), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                for row in rows {
+                    collected.push(row.map_err(db_err)?);
+                }
+                Ok(())
+            };
+            if let Some((ref lower, ref upper)) = bounds {
+                collect_rows(
+                    "SELECT path_key, path FROM indexed_files WHERE path_key = ?1
+                     UNION ALL
+                     SELECT path_key, path FROM indexed_files WHERE path_key > ?2 AND path_key < ?3",
+                    &[&exact_key, lower, upper],
+                )?;
+            } else {
+                collect_rows(
+                    "SELECT path_key, path FROM indexed_files WHERE path_key = ?1",
+                    &[&exact_key],
+                )?;
             }
             collected
         };
 
-        let mut stale = Vec::new();
-        for (idx, p) in paths.into_iter().enumerate() {
+        let mut stale_keys = Vec::new();
+        for (idx, (key, p)) in entries.into_iter().enumerate() {
             if idx.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.is_cancelled() {
                 return Err(OnyxError::Cancelled);
             }
             let path_obj = Path::new(&p);
             if self.is_excluded(path_obj) {
-                stale.push(p);
+                stale_keys.push(key);
                 continue;
             }
             let ext_path = to_extended_length_path(path_obj);
             if let Err(err) = std::fs::symlink_metadata(&ext_path) {
                 if is_definitely_missing_io_error(&err) {
-                    stale.push(p);
+                    stale_keys.push(key);
                 } else {
                     tracing::debug!(
                         path = %path_obj.display(),
@@ -399,16 +419,16 @@ impl SearchIndex {
             }
         }
 
-        let pruned_count = stale.len();
-        if !stale.is_empty() {
+        let pruned_count = stale_keys.len();
+        if !stale_keys.is_empty() {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction().map_err(db_err)?;
             {
                 let mut del_stmt = tx
-                    .prepare("DELETE FROM indexed_files WHERE path = ?1")
+                    .prepare("DELETE FROM indexed_files WHERE path_key = ?1")
                     .map_err(db_err)?;
-                for p in &stale {
-                    del_stmt.execute(params![p]).map_err(db_err)?;
+                for key in &stale_keys {
+                    del_stmt.execute(params![key]).map_err(db_err)?;
                 }
             }
             set_meta_in_tx(&tx, "last_indexed_at", &current_unix_secs().to_string())?;
@@ -445,7 +465,7 @@ impl SearchIndex {
 
         if let Some(ref expr) = fts_expr {
             sql.push_str(
-                "SELECT f.path, f.name, f.extension, f.size, f.modified, f.is_dir \
+                "SELECT f.path, f.name, f.extension, f.size, f.modified, f.is_dir, f.is_hidden \
                  FROM indexed_files f \
                  JOIN files_fts ON files_fts.rowid = f.rowid \
                  WHERE files_fts MATCH ?",
@@ -453,7 +473,7 @@ impl SearchIndex {
             values.push(Value::Text(expr.clone()));
         } else {
             sql.push_str(
-                "SELECT f.path, f.name, f.extension, f.size, f.modified, f.is_dir \
+                "SELECT f.path, f.name, f.extension, f.size, f.modified, f.is_dir, f.is_hidden \
                  FROM indexed_files f \
                  WHERE 1=1",
             );
@@ -465,10 +485,16 @@ impl SearchIndex {
         }
 
         if let Some(root_path) = root {
-            let root_str = canonical_db_path(root_path);
-            let like_pattern = dir_descendants_like_pattern(&root_str);
-            sql.push_str(" AND LOWER(f.path) LIKE LOWER(?) ESCAPE '!'");
-            values.push(Value::Text(like_pattern));
+            let Some((lower, upper)) = dir_descendant_bounds(root_path) else {
+                return Ok(Vec::new());
+            };
+            sql.push_str(" AND f.path_key > ? AND f.path_key < ?");
+            values.push(Value::Text(lower));
+            values.push(Value::Text(upper));
+        }
+
+        if !compiled.include_hidden {
+            sql.push_str(" AND f.is_hidden = 0 AND f.name NOT LIKE '.%'");
         }
 
         if !compiled.extensions.is_empty() {
@@ -520,6 +546,7 @@ impl SearchIndex {
                 let size_i64: i64 = row.get(3)?;
                 let modified: Option<i64> = row.get(4)?;
                 let is_dir_int: i64 = row.get(5)?;
+                let is_hidden_int: i64 = row.get(6)?;
                 Ok((
                     path_str,
                     name,
@@ -527,20 +554,21 @@ impl SearchIndex {
                     size_i64,
                     modified,
                     is_dir_int != 0,
+                    is_hidden_int != 0,
                 ))
             })
             .map_err(db_err)?;
 
         let mut results = Vec::new();
         for row_res in rows {
-            let (path_str, name, extension, size_i64, modified, is_dir) =
+            let (path_str, name, extension, size_i64, modified, is_dir, is_hidden) =
                 row_res.map_err(db_err)?;
 
             let path = PathBuf::from(path_str);
             if self.is_excluded(&path) {
                 continue;
             }
-            let hidden = name.starts_with('.');
+            let hidden = is_hidden || name.starts_with('.');
             if !compiled.include_hidden && hidden {
                 continue;
             }
@@ -588,14 +616,15 @@ impl SearchIndex {
 
     /// Returns whether the index contains at least one entry under `root`.
     pub fn has_entries_under(&self, root: &Path) -> OnyxResult<bool> {
-        let root_str = canonical_db_path(root);
-        let like_pattern = dir_descendants_like_pattern(&root_str);
+        let Some((lower, upper)) = dir_descendant_bounds(root) else {
+            return Ok(false);
+        };
 
         let conn = self.lock_conn()?;
         let found: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM indexed_files WHERE LOWER(path) LIKE LOWER(?1) ESCAPE '!' LIMIT 1",
-                params![like_pattern],
+                "SELECT 1 FROM indexed_files WHERE path_key > ?1 AND path_key < ?2 LIMIT 1",
+                params![lower, upper],
                 |row| row.get(0),
             )
             .optional()
@@ -805,63 +834,235 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> OnyxResult<()> {
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> OnyxResult<()> {
+fn init_schema(conn: &mut Connection) -> OnyxResult<()> {
+    let cols = read_indexed_files_columns(conn)?;
+    if cols.is_empty() {
+        create_fresh_schema(conn)?;
+        return Ok(());
+    }
+
+    let has_path_key = cols.iter().any(|(name, _)| name == "path_key");
+    let path_key_is_pk = cols.iter().any(|(name, pk)| name == "path_key" && *pk > 0);
+    let has_parent_key = cols.iter().any(|(name, _)| name == "parent_key");
+    let has_is_hidden = cols.iter().any(|(name, _)| name == "is_hidden");
+
+    if !has_path_key || !path_key_is_pk || !has_parent_key || !has_is_hidden {
+        migrate_indexed_files_schema(conn, has_is_hidden)?;
+    } else {
+        ensure_indexes_and_aux_tables(conn)?;
+    }
+
+    Ok(())
+}
+
+fn read_indexed_files_columns(conn: &Connection) -> OnyxResult<Vec<(String, i64)>> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(indexed_files)")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })
+        .map_err(db_err)?;
+    let mut cols = Vec::new();
+    for row in rows {
+        cols.push(row.map_err(db_err)?);
+    }
+    Ok(cols)
+}
+
+const CREATE_INDEXES_AND_AUX_SQL: &str = "
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_indexed_files_path_key ON indexed_files(path_key);
+    CREATE INDEX IF NOT EXISTS idx_indexed_files_parent_key ON indexed_files(parent_key);
+    CREATE INDEX IF NOT EXISTS idx_indexed_files_parent ON indexed_files(parent_dir);
+    CREATE INDEX IF NOT EXISTS idx_indexed_files_ext ON indexed_files(extension);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+        name,
+        path,
+        content='indexed_files',
+        content_rowid='rowid',
+        tokenize='unicode61'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS indexed_files_ai AFTER INSERT ON indexed_files BEGIN
+        INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS indexed_files_ad AFTER DELETE ON indexed_files BEGIN
+        INSERT INTO files_fts(files_fts, rowid, name, path) VALUES ('delete', old.rowid, old.name, old.path);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS indexed_files_au AFTER UPDATE ON indexed_files BEGIN
+        INSERT INTO files_fts(files_fts, rowid, name, path) VALUES ('delete', old.rowid, old.name, old.path);
+        INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
+    END;
+
+    CREATE TABLE IF NOT EXISTS index_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS usn_checkpoints (
+        volume TEXT PRIMARY KEY,
+        journal_id TEXT NOT NULL,
+        last_usn INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );";
+
+fn create_fresh_schema(conn: &Connection) -> OnyxResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS indexed_files (
-            path TEXT PRIMARY KEY,
+            path_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            parent_key TEXT NOT NULL,
             parent_dir TEXT NOT NULL,
             name TEXT NOT NULL,
             extension TEXT,
             size INTEGER NOT NULL,
             modified INTEGER,
-            is_dir INTEGER NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_indexed_files_parent ON indexed_files(parent_dir);
-        CREATE INDEX IF NOT EXISTS idx_indexed_files_ext ON indexed_files(extension);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-            name,
-            path,
-            content='indexed_files',
-            content_rowid='rowid',
-            tokenize='unicode61'
-        );
-
-        CREATE TRIGGER IF NOT EXISTS indexed_files_ai AFTER INSERT ON indexed_files BEGIN
-            INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS indexed_files_ad AFTER DELETE ON indexed_files BEGIN
-            INSERT INTO files_fts(files_fts, rowid, name, path) VALUES ('delete', old.rowid, old.name, old.path);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS indexed_files_au AFTER UPDATE ON indexed_files BEGIN
-            INSERT INTO files_fts(files_fts, rowid, name, path) VALUES ('delete', old.rowid, old.name, old.path);
-            INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
-        END;
-
-        CREATE TABLE IF NOT EXISTS index_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS usn_checkpoints (
-            volume TEXT PRIMARY KEY,
-            journal_id TEXT NOT NULL,
-            last_usn INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            is_dir INTEGER NOT NULL,
+            is_hidden INTEGER NOT NULL DEFAULT 0
         );",
     )
-    .map_err(db_err)
+    .map_err(db_err)?;
+    conn.execute_batch(CREATE_INDEXES_AND_AUX_SQL)
+        .map_err(db_err)
+}
+
+fn ensure_indexes_and_aux_tables(conn: &Connection) -> OnyxResult<()> {
+    conn.execute_batch(CREATE_INDEXES_AND_AUX_SQL)
+        .map_err(db_err)
+}
+
+fn migrate_indexed_files_schema(conn: &mut Connection, has_is_hidden: bool) -> OnyxResult<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS indexed_files_ai;
+         DROP TRIGGER IF EXISTS indexed_files_ad;
+         DROP TRIGGER IF EXISTS indexed_files_au;
+         DROP TABLE IF EXISTS indexed_files_migrated;
+         CREATE TABLE indexed_files_migrated (
+             path_key TEXT PRIMARY KEY,
+             path TEXT NOT NULL,
+             parent_key TEXT NOT NULL,
+             parent_dir TEXT NOT NULL,
+             name TEXT NOT NULL,
+             extension TEXT,
+             size INTEGER NOT NULL,
+             modified INTEGER,
+             is_dir INTEGER NOT NULL,
+             is_hidden INTEGER NOT NULL DEFAULT 0
+         );",
+    )
+    .map_err(db_err)?;
+
+    let select_sql = if has_is_hidden {
+        "SELECT path, parent_dir, name, extension, size, modified, is_dir, COALESCE(is_hidden, 0) \
+         FROM indexed_files \
+         ORDER BY COALESCE(modified, 0) ASC, rowid ASC"
+    } else {
+        "SELECT path, parent_dir, name, extension, size, modified, is_dir, 0 AS is_hidden \
+         FROM indexed_files \
+         ORDER BY COALESCE(modified, 0) ASC, rowid ASC"
+    };
+
+    {
+        let mut sel_stmt = tx.prepare(select_sql).map_err(db_err)?;
+        let mut ins_stmt = tx
+            .prepare(
+                "INSERT INTO indexed_files_migrated (
+                     path_key, path, parent_key, parent_dir, name, extension, size, modified, is_dir, is_hidden
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(path_key) DO UPDATE SET
+                     path = excluded.path,
+                     parent_key = excluded.parent_key,
+                     parent_dir = excluded.parent_dir,
+                     name = excluded.name,
+                     extension = excluded.extension,
+                     size = excluded.size,
+                     modified = excluded.modified,
+                     is_dir = excluded.is_dir,
+                     is_hidden = excluded.is_hidden",
+            )
+            .map_err(db_err)?;
+
+        let rows = sel_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(db_err)?;
+
+        for row_res in rows {
+            let (raw_path, raw_parent_dir, name, ext, size, modified, is_dir, raw_is_hidden) =
+                row_res.map_err(db_err)?;
+            let raw_path_obj = Path::new(&raw_path);
+            let norm_path = canonical_db_path(raw_path_obj);
+            let path_key = normalize_db_path_key(raw_path_obj);
+            if path_key.is_empty() {
+                continue;
+            }
+            let norm_parent = Path::new(&norm_path)
+                .parent()
+                .map(canonical_db_path)
+                .unwrap_or_else(|| canonical_db_path(Path::new(&raw_parent_dir)));
+            let parent_key = normalize_db_path_key(Path::new(&norm_parent));
+            let is_hidden = i64::from(raw_is_hidden != 0 || name.starts_with('.'));
+
+            ins_stmt
+                .execute(params![
+                    path_key,
+                    norm_path,
+                    parent_key,
+                    norm_parent,
+                    name,
+                    ext,
+                    size,
+                    modified,
+                    is_dir,
+                    is_hidden
+                ])
+                .map_err(db_err)?;
+        }
+    }
+
+    tx.execute_batch(
+        "DROP TABLE indexed_files;
+         ALTER TABLE indexed_files_migrated RENAME TO indexed_files;
+         DROP TABLE IF EXISTS files_fts;",
+    )
+    .map_err(db_err)?;
+    tx.execute_batch(CREATE_INDEXES_AND_AUX_SQL)
+        .map_err(db_err)?;
+    tx.execute_batch("INSERT INTO files_fts(files_fts) VALUES('rebuild');")
+        .map_err(db_err)?;
+
+    tx.commit().map_err(db_err)?;
+    Ok(())
 }
 
 fn upsert_entry_in_tx(tx: &rusqlite::Transaction<'_>, entry: &FileEntry) -> OnyxResult<()> {
     let path_str = canonical_db_path(&entry.path);
+    let path_key = normalize_db_path_key(&entry.path);
     let parent_dir = entry
         .path
         .parent()
         .map(canonical_db_path)
+        .unwrap_or_default();
+    let parent_key = entry
+        .path
+        .parent()
+        .map(normalize_db_path_key)
         .unwrap_or_default();
     let ext = entry
         .extension
@@ -870,30 +1071,42 @@ fn upsert_entry_in_tx(tx: &rusqlite::Transaction<'_>, entry: &FileEntry) -> Onyx
         .filter(|e| !e.is_empty());
     let size = i64::try_from(entry.size).unwrap_or(i64::MAX);
     let is_dir = i64::from(entry.is_dir());
+    let is_hidden = i64::from(entry.attributes.hidden);
 
     tx.execute(
-        "INSERT INTO indexed_files (path, parent_dir, name, extension, size, modified, is_dir)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(path) DO UPDATE SET
+        "INSERT INTO indexed_files (
+             path_key, path, parent_key, parent_dir, name, extension, size, modified, is_dir, is_hidden
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(path_key) DO UPDATE SET
+             path = excluded.path,
+             parent_key = excluded.parent_key,
              parent_dir = excluded.parent_dir,
              name = excluded.name,
              extension = excluded.extension,
              size = excluded.size,
              modified = excluded.modified,
-             is_dir = excluded.is_dir
-         WHERE excluded.size IS NOT size
+             is_dir = excluded.is_dir,
+             is_hidden = excluded.is_hidden
+         WHERE excluded.path IS NOT path
+            OR excluded.parent_dir IS NOT parent_dir
+            OR excluded.name IS NOT name
+            OR excluded.extension IS NOT extension
+            OR excluded.size IS NOT size
             OR excluded.modified IS NOT modified
             OR excluded.is_dir IS NOT is_dir
-            OR excluded.name IS NOT name
-            OR excluded.extension IS NOT extension",
+            OR excluded.is_hidden IS NOT is_hidden",
         params![
+            path_key,
             path_str,
+            parent_key,
             parent_dir,
             entry.name,
             ext,
             size,
             entry.modified,
-            is_dir
+            is_dir,
+            is_hidden
         ],
     )
     .map_err(db_err)?;
@@ -958,13 +1171,38 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-fn dir_descendants_like_pattern(root_str: &str) -> String {
+/// Returns `(lower_exclusive, upper_exclusive)` bounds for all descendants strictly under
+/// `root` using SQLite `BINARY` collation against `path_key` (`path_key > lower AND path_key < upper`).
+fn dir_descendant_bounds(root: &Path) -> Option<(String, String)> {
+    let key = normalize_db_path_key(root);
+    if key.is_empty() {
+        return None;
+    }
     let sep = if cfg!(windows) { '\\' } else { '/' };
-    let trimmed = root_str.trim_end_matches(['\\', '/']);
-    let mut prefix = escape_like(trimmed);
-    prefix.push(sep);
-    prefix.push('%');
-    prefix
+    let lower = if key.ends_with(sep) {
+        key
+    } else {
+        format!("{key}{sep}")
+    };
+    let upper = next_prefix_bound(&lower)?;
+    Some((lower, upper))
+}
+
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let next_u32 = match u32::from(last) {
+            0xD7FF => 0xE000,
+            n if n < u32::from(char::MAX) => n + 1,
+            _ => continue,
+        };
+        if let Some(next_ch) = char::from_u32(next_u32) {
+            let mut out: String = chars.into_iter().collect();
+            out.push(next_ch);
+            return Some(out);
+        }
+    }
+    None
 }
 
 fn normalize_usn_volume_key(volume: &str) -> String {
@@ -1017,5 +1255,312 @@ mod tests {
 
         index.delete_usn_checkpoint(r"\\?\c:").unwrap();
         assert!(index.get_usn_checkpoint("C:").unwrap().is_none());
+    }
+
+    #[test]
+    fn case_only_rename_and_mixed_casing_deduplicate_without_duplicate_fts_hits() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let make_entry = |path: &str, name: &str, modified: i64| FileEntry {
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            extension: Some("txt".to_string()),
+            kind: FileKind::File,
+            size: 64,
+            modified: Some(modified),
+            created: None,
+            attributes: FileAttributes::default(),
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "Text Document".to_string(),
+        };
+
+        index
+            .upsert_entry(&make_entry(
+                r"C:\Projects\Docs\readme.txt",
+                "readme.txt",
+                100,
+            ))
+            .unwrap();
+        // Case-only rename + mixed drive/folder casing + forward slashes
+        index
+            .upsert_entry(&make_entry(
+                r"c:/projects/DOCS/README.txt",
+                "README.txt",
+                200,
+            ))
+            .unwrap();
+
+        assert_eq!(index.stats().unwrap().total_entries, 1);
+
+        let fts_count: i64 = {
+            let conn = index.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'name : \"readme\"*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(fts_count, 1);
+
+        let hits = index
+            .query(
+                Some(Path::new(r"C:\projects\docs")),
+                &SearchQuery {
+                    text: "readme".to_string(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name, "README.txt");
+        assert_eq!(
+            hits[0].entry.path,
+            PathBuf::from(r"c:\projects\DOCS\README.txt")
+        );
+    }
+
+    #[test]
+    fn migration_deduplicates_legacy_case_collisions_and_rebuilds_fts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db_path = temp.path().join("legacy.db");
+
+        // Create a legacy v1 schema database with case-colliding paths.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE indexed_files (
+                    path TEXT PRIMARY KEY,
+                    parent_dir TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    extension TEXT,
+                    size INTEGER NOT NULL,
+                    modified INTEGER,
+                    is_dir INTEGER NOT NULL
+                );
+                CREATE VIRTUAL TABLE files_fts USING fts5(
+                    name,
+                    path,
+                    content='indexed_files',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+                CREATE TRIGGER indexed_files_ai AFTER INSERT ON indexed_files BEGIN
+                    INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
+                END;
+                INSERT INTO indexed_files (path, parent_dir, name, extension, size, modified, is_dir)
+                VALUES
+                    ('C:\\Work\\readme.txt', 'C:\\Work', 'readme.txt', 'txt', 10, 100, 0),
+                    ('c:\\work\\README.TXT', 'c:\\work', 'README.TXT', 'txt', 20, 200, 0),
+                    ('C:\\Work\\other.rs', 'C:\\Work', 'other.rs', 'rs', 30, 150, 0);",
+            )
+            .unwrap();
+        }
+
+        let index = SearchIndex::open(&db_path).unwrap();
+        assert_eq!(index.stats().unwrap().total_entries, 2);
+
+        let hits = index
+            .query(
+                Some(Path::new(r"C:\work")),
+                &SearchQuery {
+                    text: "readme".to_string(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name, "README.TXT");
+
+        // Re-opening an already-migrated database is idempotent and preserves entries.
+        drop(index);
+        let reopened = SearchIndex::open(&db_path).unwrap();
+        assert_eq!(reopened.stats().unwrap().total_entries, 2);
+    }
+
+    #[test]
+    fn include_hidden_filters_windows_hidden_entries_without_leading_dot() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let make_entry = |name: &str, hidden: bool| FileEntry {
+            path: PathBuf::from(format!(r"C:\Folder\{name}")),
+            name: name.to_string(),
+            extension: Some("ini".to_string()),
+            kind: FileKind::File,
+            size: 128,
+            modified: Some(1_700_000_000),
+            created: None,
+            attributes: FileAttributes {
+                hidden,
+                ..FileAttributes::default()
+            },
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "Configuration Settings".to_string(),
+        };
+
+        index
+            .upsert_entry(&make_entry("desktop.ini", true))
+            .unwrap();
+        index
+            .upsert_entry(&make_entry("visible.ini", false))
+            .unwrap();
+        index
+            .upsert_entry(&make_entry(".dotfile.ini", false))
+            .unwrap();
+
+        let without_hidden = index
+            .query(
+                Some(Path::new(r"C:\folder")),
+                &SearchQuery {
+                    text: String::new(),
+                    include_hidden: false,
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(without_hidden.len(), 1);
+        assert_eq!(without_hidden[0].entry.name, "visible.ini");
+
+        let with_hidden = index
+            .query(
+                Some(Path::new(r"C:\folder")),
+                &SearchQuery {
+                    text: String::new(),
+                    include_hidden: true,
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(with_hidden.len(), 3);
+        let desktop_hit = with_hidden
+            .iter()
+            .find(|r| r.entry.name == "desktop.ini")
+            .unwrap();
+        assert!(desktop_hit.entry.attributes.hidden);
+    }
+
+    #[test]
+    fn prefix_scoped_query_excludes_sibling_directories_with_shared_prefix() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let make_entry = |path: &str, name: &str| FileEntry {
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            extension: Some("txt".to_string()),
+            kind: FileKind::File,
+            size: 32,
+            modified: Some(1_700_000_000),
+            created: None,
+            attributes: FileAttributes::default(),
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "Text Document".to_string(),
+        };
+
+        index
+            .upsert_entry(&make_entry(r"C:\Root\subdir\alpha.txt", "alpha.txt"))
+            .unwrap();
+        index
+            .upsert_entry(&make_entry(r"C:\Root\subdir\nested\beta.txt", "beta.txt"))
+            .unwrap();
+        index
+            .upsert_entry(&make_entry(r"C:\Root\subdir2\alpha.txt", "alpha.txt"))
+            .unwrap();
+        index
+            .upsert_entry(&make_entry(r"C:\Root\subdir_extra\alpha.txt", "alpha.txt"))
+            .unwrap();
+
+        let hits = index
+            .query(
+                Some(Path::new(r"C:\Root\subdir")),
+                &SearchQuery {
+                    text: "alpha".to_string(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].entry.path,
+            PathBuf::from(r"C:\Root\subdir\alpha.txt")
+        );
+
+        let all_in_subdir = index
+            .query(
+                Some(Path::new(r"C:\Root\subdir")),
+                &SearchQuery {
+                    text: String::new(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(all_in_subdir.len(), 2);
+        assert!(
+            index
+                .has_entries_under(Path::new(r"C:\Root\subdir"))
+                .unwrap()
+        );
+        assert!(!index.has_entries_under(Path::new(r"C:\Root\sub")).unwrap());
+
+        // Verify SQLite uses the path_key index (SEARCH) rather than a full-table SCAN.
+        let (lower, upper) = dir_descendant_bounds(Path::new(r"C:\Root\subdir")).unwrap();
+        let plan_detail: String = {
+            let conn = index.conn.lock().unwrap();
+            conn.query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM indexed_files WHERE path_key > ?1 AND path_key < ?2 LIMIT 1",
+                params![lower, upper],
+                |row| row.get(3),
+            )
+            .unwrap()
+        };
+        assert!(
+            plan_detail.contains("SEARCH"),
+            "Expected index SEARCH plan, got: {plan_detail}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn index_and_live_search_match_on_windows_hidden_attribute_without_leading_dot() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let hidden_file = temp.path().join("desktop.ini");
+        let visible_file = temp.path().join("settings.ini");
+        std::fs::write(&hidden_file, "[.ShellClassInfo]\n").unwrap();
+        std::fs::write(&visible_file, "visible=true\n").unwrap();
+
+        let status = std::process::Command::new("attrib")
+            .arg("+H")
+            .arg(&hidden_file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let index = SearchIndex::open_in_memory().unwrap();
+        index
+            .index_directory(temp.path(), &CancellationToken::new())
+            .unwrap();
+
+        let live = crate::LiveSearchEngine::new();
+
+        for include_hidden in [false, true] {
+            let q = SearchQuery {
+                text: "ini".to_string(),
+                include_hidden,
+                ..SearchQuery::default()
+            };
+            let idx_hits = index.query(Some(temp.path()), &q).unwrap();
+            let live_hits = live
+                .search(temp.path().to_path_buf(), q, CancellationToken::new())
+                .await
+                .unwrap();
+
+            let idx_names: Vec<&str> = idx_hits.iter().map(|r| r.entry.name.as_str()).collect();
+            let live_names: Vec<&str> = live_hits.iter().map(|r| r.entry.name.as_str()).collect();
+            assert_eq!(idx_names, live_names);
+            if include_hidden {
+                assert!(idx_names.contains(&"desktop.ini"));
+            } else {
+                assert!(!idx_names.contains(&"desktop.ini"));
+            }
+        }
     }
 }

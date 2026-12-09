@@ -84,55 +84,61 @@ impl OnyxExplorer {
             .join("cache")
             .join("metadata.sqlite");
         let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel::<OnyxResult<_>>();
         runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            let mut added = 0usize;
-            let mut removed = 0usize;
-            for path in &paths {
-                match store.toggle_tag(path, tag.id()) {
-                    Ok(true) => added += 1,
-                    Ok(false) => removed += 1,
-                    Err(_) => {}
+            let res = (|| -> OnyxResult<_> {
+                let store = match existing_store {
+                    Some(s) => s,
+                    None => Arc::new(MetadataStore::open(&meta_db_path)?),
+                };
+                let mut added = 0usize;
+                let mut removed = 0usize;
+                for path in &paths {
+                    match store.toggle_tag(path, tag.id()) {
+                        Ok(true) => added += 1,
+                        Ok(false) => removed += 1,
+                        Err(_) => {}
+                    }
                 }
-            }
-            let batch = store.tags_for_paths(&paths).unwrap_or_default();
-            let mut updated_entries = HashMap::new();
-            for path in &paths {
-                let ids = batch.get(path).cloned().unwrap_or_default();
-                updated_entries.insert(tag_key(path), tags_from_ids(&ids));
-            }
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, updated_entries, counts, added, removed));
+                let batch = store.tags_for_paths(&paths).unwrap_or_default();
+                let mut updated_entries = HashMap::new();
+                for path in &paths {
+                    let ids = batch.get(path).cloned().unwrap_or_default();
+                    updated_entries.insert(tag_key(path), tags_from_ids(&ids));
+                }
+                let counts = store
+                    .tag_counts()
+                    .map(raw_tag_counts_to_map)
+                    .unwrap_or_default();
+                Ok((store, updated_entries, counts, added, removed))
+            })();
+            let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((store, updated_entries, counts, added, removed)) = rx.await else {
+            let Ok(result) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.metadata_store = Some(store);
-                explorer.entry_tags.extend(updated_entries);
-                explorer.tag_counts = counts;
-                explorer.status_message = Some(match (added, removed) {
-                    (a, 0) => format!("Applied {} tag to {a} item(s).", tag.label()),
-                    (0, r) => format!("Removed {} tag from {r} item(s).", tag.label()),
-                    (a, r) => {
-                        format!("{} tag: {a} added, {r} removed.", tag.label())
+            let _ = this.update(cx, |explorer, cx| match result {
+                Ok((store, updated_entries, counts, added, removed)) => {
+                    explorer.metadata_store = Some(store);
+                    explorer.entry_tags.extend(updated_entries);
+                    explorer.tag_counts = counts;
+                    explorer.status_message = Some(match (added, removed) {
+                        (a, 0) => format!("Applied {} tag to {a} item(s).", tag.label()),
+                        (0, r) => format!("Removed {} tag from {r} item(s).", tag.label()),
+                        (a, r) => {
+                            format!("{} tag: {a} added, {r} removed.", tag.label())
+                        }
+                    });
+                    if removed > 0 && explorer.active_tag_filter() == Some(tag) {
+                        explorer.reload_tag_view(tag, cx);
+                    } else {
+                        cx.notify();
                     }
-                });
-                if removed > 0 && explorer.active_tag_filter() == Some(tag) {
-                    explorer.open_tag_view(tag, cx);
-                } else {
+                }
+                Err(err) => {
+                    explorer.status_message = Some(err.to_string());
                     cx.notify();
                 }
             });
@@ -157,40 +163,46 @@ impl OnyxExplorer {
             .join("cache")
             .join("metadata.sqlite");
         let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel::<OnyxResult<_>>();
         runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            for path in &paths {
-                let _ = store.clear_tags_for_path(path);
-            }
-            let cleared_keys: Vec<String> = paths.iter().map(|p| tag_key(p)).collect();
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, cleared_keys, counts));
+            let res = (|| -> OnyxResult<_> {
+                let store = match existing_store {
+                    Some(s) => s,
+                    None => Arc::new(MetadataStore::open(&meta_db_path)?),
+                };
+                for path in &paths {
+                    let _ = store.clear_tags_for_path(path);
+                }
+                let cleared_keys: Vec<String> = paths.iter().map(|p| tag_key(p)).collect();
+                let counts = store
+                    .tag_counts()
+                    .map(raw_tag_counts_to_map)
+                    .unwrap_or_default();
+                Ok((store, cleared_keys, counts))
+            })();
+            let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((store, cleared_keys, counts)) = rx.await else {
+            let Ok(result) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.metadata_store = Some(store);
-                for key in cleared_keys {
-                    explorer.entry_tags.remove(&key);
+            let _ = this.update(cx, |explorer, cx| match result {
+                Ok((store, cleared_keys, counts)) => {
+                    explorer.metadata_store = Some(store);
+                    for key in cleared_keys {
+                        explorer.entry_tags.remove(&key);
+                    }
+                    explorer.tag_counts = counts;
+                    explorer.status_message = Some("Cleared tags on selection.".to_string());
+                    if let Some(active) = explorer.active_tag_filter() {
+                        explorer.reload_tag_view(active, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
-                explorer.tag_counts = counts;
-                explorer.status_message = Some("Cleared tags on selection.".to_string());
-                if let Some(active) = explorer.active_tag_filter() {
-                    explorer.open_tag_view(active, cx);
-                } else {
+                Err(err) => {
+                    explorer.status_message = Some(err.to_string());
                     cx.notify();
                 }
             });
@@ -205,7 +217,10 @@ impl OnyxExplorer {
             self.load_directory(current, false, true, cx);
             return;
         }
+        self.reload_tag_view(tag, cx);
+    }
 
+    pub(super) fn reload_tag_view(&mut self, tag: FileTag, cx: &mut Context<Self>) {
         self.cancel_token.cancel();
         self.folder_size_cancel.cancel();
         self.thumbnail_cancel.cancel();
@@ -236,50 +251,64 @@ impl OnyxExplorer {
             .join("cache")
             .join("metadata.sqlite");
         let runtime = Arc::clone(&self.runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        type TagLoadResult =
+            OnyxResult<(Arc<MetadataStore>, Vec<FileEntry>, HashMap<FileTag, usize>)>;
+        let (tx, rx) = tokio::sync::oneshot::channel::<TagLoadResult>();
         runtime.spawn_blocking(move || {
-            let store = match existing_store {
-                Some(s) => Some(s),
-                None => MetadataStore::open(&meta_db_path).ok().map(Arc::new),
-            };
-            let Some(store) = store else {
-                return;
-            };
-            let tagged_paths = store.paths_with_tag(tag.id()).unwrap_or_default();
-            let mut entries = Vec::with_capacity(tagged_paths.len());
-            for path in tagged_paths {
-                if let Some(entry) = file_entry_from_disk_path(&path) {
-                    entries.push(entry);
+            let res = (|| -> TagLoadResult {
+                let store = match existing_store {
+                    Some(s) => s,
+                    None => Arc::new(MetadataStore::open(&meta_db_path)?),
+                };
+                let tagged_paths = store.paths_with_tag(tag.id())?;
+                let mut entries = Vec::with_capacity(tagged_paths.len());
+                for path in tagged_paths {
+                    if let Some(entry) = file_entry_from_disk_path(&path) {
+                        entries.push(entry);
+                    }
                 }
-            }
-            let counts = store
-                .tag_counts()
-                .map(raw_tag_counts_to_map)
-                .unwrap_or_default();
-            let _ = tx.send((store, entries, counts));
+                let counts = raw_tag_counts_to_map(store.tag_counts()?);
+                Ok((store, entries, counts))
+            })();
+            let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((store, mut entries, counts)) = rx.await else {
-                return;
-            };
+            let result = rx.await;
             let _ = this.update(cx, |explorer, cx| {
                 if explorer.generation != generation {
                     return;
                 }
                 explorer.is_loading = false;
-                explorer.metadata_store = Some(store);
-                explorer.tag_counts = counts;
-                sort_entries(&mut entries, explorer.sort_spec);
-                let total = entries.len();
-                explorer.all_entries = entries;
-                explorer.apply_filter_and_sort();
-                explorer.queue_entry_icons(cx);
-                explorer.queue_thumbnails(cx);
-                explorer.refresh_tags_for_visible_entries(cx);
-                explorer.update_preview(cx);
-                explorer.status_message =
-                    Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
+                match result {
+                    Ok(Ok((store, mut entries, counts))) => {
+                        explorer.metadata_store = Some(store);
+                        explorer.tag_counts = counts;
+                        sort_entries(&mut entries, explorer.sort_spec);
+                        let total = entries.len();
+                        explorer.all_entries = entries;
+                        explorer.apply_filter_and_sort();
+                        explorer.queue_entry_icons(cx);
+                        explorer.queue_thumbnails(cx);
+                        explorer.refresh_tags_for_visible_entries(cx);
+                        explorer.update_preview(cx);
+                        explorer.status_message =
+                            Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
+                    }
+                    Ok(Err(err)) => {
+                        explorer.all_entries.clear();
+                        explorer.entries.clear();
+                        explorer.tree_rows.clear();
+                        explorer.error_message = Some(err.to_string());
+                    }
+                    Err(_) => {
+                        explorer.all_entries.clear();
+                        explorer.entries.clear();
+                        explorer.tree_rows.clear();
+                        explorer.error_message =
+                            Some("Tag loading task failed unexpectedly.".to_string());
+                    }
+                }
                 cx.notify();
             });
         })

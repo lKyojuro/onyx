@@ -388,6 +388,16 @@ impl OnyxExplorer {
         if !self.dual_pane {
             return;
         }
+        if self.is_recycle_bin_mode()
+            || Self::is_recycle_bin_path(self.current_path())
+            || Self::is_recycle_bin_path(&self.secondary.path)
+        {
+            self.status_message = Some(
+                "Cannot swap panes while the Recycle Bin is open in the primary pane.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let primary = self.current_path().to_path_buf();
         let secondary = self.secondary.path.clone();
         if same_path(&primary, &secondary) {

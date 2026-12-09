@@ -1,9 +1,10 @@
 //! Rich formatted Markdown preview renderer with headings, blockquotes,
 //! task/bullet/numbered lists, inline formatting, and syntax-highlighted code blocks.
 
-use crate::components::syntax::{token_color, tokenize_line};
+use crate::components::syntax::{SyntaxKind, token_color, tokenize_line};
 use crate::theme::{FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, OnyxTheme, RADIUS_MD, RADIUS_SM};
-use gpui_kit::{FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::{FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Structural block parsed from Markdown source text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,167 @@ pub enum InlineSpan {
 }
 
 const MAX_RENDERED_BLOCKS: usize = 250;
+const MARKDOWN_CACHE_CAPACITY: usize = 8;
+
+#[derive(Debug, Clone)]
+enum CachedInlineSpan {
+    Text(SharedString),
+    Bold(SharedString),
+    Italic(SharedString),
+    Code(SharedString),
+}
+
+#[derive(Debug, Clone)]
+enum CachedMarkdownBlock {
+    Heading {
+        level: u8,
+        spans: Arc<Vec<CachedInlineSpan>>,
+    },
+    CodeBlock {
+        lang: SharedString,
+        lines: Arc<Vec<Vec<(SyntaxKind, SharedString)>>>,
+    },
+    Quote(Arc<Vec<CachedInlineSpan>>),
+    ListItem {
+        marker: SharedString,
+        spans: Arc<Vec<CachedInlineSpan>>,
+        checked: Option<bool>,
+    },
+    Rule,
+    Paragraph(Arc<Vec<CachedInlineSpan>>),
+}
+
+struct CachedMarkdownDoc {
+    hash: u64,
+    len: usize,
+    source: Arc<str>,
+    blocks: Arc<Vec<MarkdownBlock>>,
+    rendered: Arc<Vec<CachedMarkdownBlock>>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn cache_inline_spans(text: &str) -> Arc<Vec<CachedInlineSpan>> {
+    let spans = parse_inline_spans(text)
+        .into_iter()
+        .map(|span| match span {
+            InlineSpan::Text(s) => CachedInlineSpan::Text(SharedString::from(s)),
+            InlineSpan::Bold(s) => CachedInlineSpan::Bold(SharedString::from(s)),
+            InlineSpan::Italic(s) => CachedInlineSpan::Italic(SharedString::from(s)),
+            InlineSpan::Code(s) => CachedInlineSpan::Code(SharedString::from(s)),
+        })
+        .collect();
+    Arc::new(spans)
+}
+
+fn build_cached_blocks(blocks: &[MarkdownBlock]) -> Arc<Vec<CachedMarkdownBlock>> {
+    let rendered = blocks
+        .iter()
+        .take(MAX_RENDERED_BLOCKS)
+        .map(|block| match block {
+            MarkdownBlock::Heading { level, text } => CachedMarkdownBlock::Heading {
+                level: *level,
+                spans: cache_inline_spans(text),
+            },
+            MarkdownBlock::CodeBlock { lang, lines } => {
+                let syntax_lang = if lang.is_empty() {
+                    "txt"
+                } else {
+                    lang.as_str()
+                };
+                let tokenized_lines = lines
+                    .iter()
+                    .take(120)
+                    .map(|line| {
+                        tokenize_line(line, syntax_lang)
+                            .into_iter()
+                            .map(|(kind, seg)| (kind, SharedString::from(seg.to_string())))
+                            .collect()
+                    })
+                    .collect();
+                CachedMarkdownBlock::CodeBlock {
+                    lang: SharedString::from(lang.clone()),
+                    lines: Arc::new(tokenized_lines),
+                }
+            }
+            MarkdownBlock::Quote(text) => CachedMarkdownBlock::Quote(cache_inline_spans(text)),
+            MarkdownBlock::ListItem {
+                marker,
+                text,
+                checked,
+            } => CachedMarkdownBlock::ListItem {
+                marker: SharedString::from(marker.clone()),
+                spans: cache_inline_spans(text),
+                checked: *checked,
+            },
+            MarkdownBlock::Rule => CachedMarkdownBlock::Rule,
+            MarkdownBlock::Paragraph(text) => {
+                CachedMarkdownBlock::Paragraph(cache_inline_spans(text))
+            }
+        })
+        .collect();
+    Arc::new(rendered)
+}
+
+fn get_or_parse_markdown(source: &str) -> Arc<CachedMarkdownDoc> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedMarkdownDoc>>>> = OnceLock::new();
+    let cache_lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+
+    let hash = fnv1a_64(source.as_bytes());
+    let len = source.len();
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = cache.iter().position(|entry| {
+            entry.hash == hash && entry.len == len && entry.source.as_ref() == source
+        }) {
+            if idx + 1 < cache.len() {
+                let entry = cache.remove(idx);
+                cache.push(Arc::clone(&entry));
+                return entry;
+            }
+            return Arc::clone(&cache[idx]);
+        }
+    }
+
+    let blocks = Arc::new(parse_markdown(source));
+    let rendered = build_cached_blocks(&blocks);
+    let doc = Arc::new(CachedMarkdownDoc {
+        hash,
+        len,
+        source: Arc::from(source),
+        blocks,
+        rendered,
+    });
+
+    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache
+        .iter()
+        .find(|entry| entry.hash == hash && entry.len == len && entry.source.as_ref() == source)
+    {
+        return Arc::clone(existing);
+    }
+    if cache.len() >= MARKDOWN_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(Arc::clone(&doc));
+    doc
+}
+
+/// Parses Markdown text into structured blocks, reusing a bounded thread-safe
+/// cache keyed by content hash and byte length across repeated calls.
+#[cfg(test)]
+#[must_use]
+fn parse_markdown_cached(source: &str) -> Arc<Vec<MarkdownBlock>> {
+    Arc::clone(&get_or_parse_markdown(source).blocks)
+}
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
@@ -221,14 +383,13 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     spans
 }
 
-fn render_inline_row(
-    text: &str,
+fn render_cached_inline_row(
+    spans: &[CachedInlineSpan],
     size: gpui_kit::Pixels,
     base_weight: FontWeight,
     base_color: gpui_kit::Hsla,
     theme: OnyxTheme,
 ) -> impl IntoElement {
-    let spans = parse_inline_spans(text);
     let mut row = div()
         .flex()
         .flex_row()
@@ -237,35 +398,35 @@ fn render_inline_row(
         .gap(px(0.0));
     for span in spans {
         match span {
-            InlineSpan::Text(s) => {
+            CachedInlineSpan::Text(s) => {
                 row = row.child(
                     div()
                         .text_size(size)
                         .font_weight(base_weight)
                         .text_color(base_color)
-                        .child(s),
+                        .child(s.clone()),
                 );
             }
-            InlineSpan::Bold(s) => {
+            CachedInlineSpan::Bold(s) => {
                 row = row.child(
                     div()
                         .text_size(size)
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary())
-                        .child(s),
+                        .child(s.clone()),
                 );
             }
-            InlineSpan::Italic(s) => {
+            CachedInlineSpan::Italic(s) => {
                 row = row.child(
                     div()
                         .text_size(size)
                         .font_weight(base_weight)
                         .italic()
                         .text_color(base_color)
-                        .child(s),
+                        .child(s.clone()),
                 );
             }
-            InlineSpan::Code(s) => {
+            CachedInlineSpan::Code(s) => {
                 row = row.child(
                     div()
                         .px(px(4.0))
@@ -275,7 +436,7 @@ fn render_inline_row(
                         .font_family("Consolas")
                         .text_size(px(11.5))
                         .text_color(theme.accent_bright())
-                        .child(s),
+                        .child(s.clone()),
                 );
             }
         }
@@ -286,10 +447,10 @@ fn render_inline_row(
 /// Renders formatted Markdown blocks with headings, syntax-highlighted code fences,
 /// blockquotes, task/bullet lists, and inline code spans.
 pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElement {
-    let blocks = parse_markdown(source);
+    let cached = get_or_parse_markdown(source);
     let mut doc = div().flex().flex_col().w_full().gap(px(8.0));
 
-    if blocks.is_empty() {
+    if cached.blocks.is_empty() {
         return doc.child(
             div()
                 .text_size(FONT_XS)
@@ -298,9 +459,9 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
         );
     }
 
-    for block in blocks.into_iter().take(MAX_RENDERED_BLOCKS) {
+    for block in cached.rendered.iter() {
         match block {
-            MarkdownBlock::Heading { level, text } => {
+            CachedMarkdownBlock::Heading { level, spans } => {
                 let size = match level {
                     1 => FONT_XL,
                     2 => FONT_LG,
@@ -313,24 +474,19 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                     .w_full()
                     .pt(px(4.0))
                     .gap(px(4.0))
-                    .child(render_inline_row(
-                        &text,
+                    .child(render_cached_inline_row(
+                        spans,
                         size,
                         FontWeight::BOLD,
                         theme.text_primary(),
                         theme,
                     ));
-                if level <= 2 {
+                if *level <= 2 {
                     heading = heading.child(div().w_full().h(px(1.0)).bg(theme.border_subtle()));
                 }
                 doc = doc.child(heading);
             }
-            MarkdownBlock::CodeBlock { lang, lines } => {
-                let syntax_lang = if lang.is_empty() {
-                    "txt"
-                } else {
-                    lang.as_str()
-                };
+            CachedMarkdownBlock::CodeBlock { lang, lines } => {
                 let mut code_box = div()
                     .flex()
                     .flex_col()
@@ -354,8 +510,7 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                     );
                 }
 
-                for line in lines.into_iter().take(120) {
-                    let tokens = tokenize_line(&line, syntax_lang);
+                for tokens in lines.iter() {
                     let mut line_row = div()
                         .flex()
                         .flex_row()
@@ -372,8 +527,8 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_color(token_color(kind, theme))
-                                    .child(seg.to_string()),
+                                    .text_color(token_color(*kind, theme))
+                                    .child(seg.clone()),
                             );
                         }
                     }
@@ -381,32 +536,31 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                 }
                 doc = doc.child(code_box);
             }
-            MarkdownBlock::Quote(text) => {
-                doc =
-                    doc.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_stretch()
-                            .w_full()
-                            .rounded(RADIUS_SM)
-                            .bg(theme.accent_subtle())
-                            .overflow_hidden()
-                            .child(div().w(px(3.0)).flex_shrink_0().bg(theme.accent_bright()))
-                            .child(div().flex_1().px(px(10.0)).py(px(6.0)).child(
-                                render_inline_row(
-                                    &text,
-                                    FONT_SM,
-                                    FontWeight::NORMAL,
-                                    theme.text_secondary(),
-                                    theme,
-                                ),
-                            )),
-                    );
+            CachedMarkdownBlock::Quote(spans) => {
+                doc = doc.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_stretch()
+                        .w_full()
+                        .rounded(RADIUS_SM)
+                        .bg(theme.accent_subtle())
+                        .overflow_hidden()
+                        .child(div().w(px(3.0)).flex_shrink_0().bg(theme.accent_bright()))
+                        .child(div().flex_1().px(px(10.0)).py(px(6.0)).child(
+                            render_cached_inline_row(
+                                spans,
+                                FONT_SM,
+                                FontWeight::NORMAL,
+                                theme.text_secondary(),
+                                theme,
+                            ),
+                        )),
+                );
             }
-            MarkdownBlock::ListItem {
+            CachedMarkdownBlock::ListItem {
                 marker,
-                text,
+                spans,
                 checked,
             } => {
                 let marker_color = match checked {
@@ -428,18 +582,23 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                                 .text_size(FONT_SM)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(marker_color)
-                                .child(marker),
+                                .child(marker.clone()),
                         )
-                        .child(div().flex_1().min_w(px(0.0)).child(render_inline_row(
-                            &text,
-                            FONT_SM,
-                            FontWeight::NORMAL,
-                            theme.text_primary(),
-                            theme,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(render_cached_inline_row(
+                                    spans,
+                                    FONT_SM,
+                                    FontWeight::NORMAL,
+                                    theme.text_primary(),
+                                    theme,
+                                )),
+                        ),
                 );
             }
-            MarkdownBlock::Rule => {
+            CachedMarkdownBlock::Rule => {
                 doc = doc.child(
                     div()
                         .w_full()
@@ -449,9 +608,9 @@ pub fn render_markdown_document(source: &str, theme: OnyxTheme) -> impl IntoElem
                         .bg(theme.border_subtle()),
                 );
             }
-            MarkdownBlock::Paragraph(text) => {
-                doc = doc.child(render_inline_row(
-                    &text,
+            CachedMarkdownBlock::Paragraph(spans) => {
+                doc = doc.child(render_cached_inline_row(
+                    spans,
                     FONT_SM,
                     FontWeight::NORMAL,
                     theme.text_primary(),
@@ -534,5 +693,37 @@ mod tests {
                 InlineSpan::Text(" runs.".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_markdown_cached_hits_cache_and_matches_parse_markdown() {
+        let src = "# Cached Heading\n\nParagraph with **bold** and `inline`.\n\n```rust\nlet v = 42;\n```\n";
+        let expected = parse_markdown(src);
+        let first = parse_markdown_cached(src);
+        let second = parse_markdown_cached(src);
+
+        assert_eq!(*first, expected);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let other = parse_markdown_cached("# Different Heading\n\nNew content.\n");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_ne!(*first, *other);
+    }
+
+    #[test]
+    fn parse_markdown_cached_evicts_cleanly_above_capacity() {
+        let docs: Vec<String> = (0..(MARKDOWN_CACHE_CAPACITY + 4))
+            .map(|i| format!("# Doc {i}\n\nBody line {i}.\n"))
+            .collect();
+
+        for doc in &docs {
+            let parsed = parse_markdown_cached(doc);
+            assert_eq!(*parsed, parse_markdown(doc));
+        }
+
+        let latest = &docs[docs.len() - 1];
+        let a = parse_markdown_cached(latest);
+        let b = parse_markdown_cached(latest);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

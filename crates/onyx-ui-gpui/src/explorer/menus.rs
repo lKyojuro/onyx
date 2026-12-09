@@ -61,7 +61,7 @@ impl OnyxExplorer {
                 },
                 f32::from(position.x),
                 f32::from(position.y),
-                self.can_paste,
+                self.can_paste(),
             )
             .with_folder_apps(folder_apps),
         );
@@ -75,7 +75,7 @@ impl OnyxExplorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_recycle_bin_mode() {
+        if self.pane_shows_recycle_bin(self.active_pane) {
             self.context_menu = Some(ContextMenuState::new(
                 ContextMenuTarget::RecycleBackground {
                     has_items: self.can_empty_recycle_bin(),
@@ -100,7 +100,7 @@ impl OnyxExplorer {
                 },
                 f32::from(position.x),
                 f32::from(position.y),
-                self.can_paste,
+                self.can_paste(),
             )
             .with_folder_apps(folder_apps),
         );
@@ -213,8 +213,8 @@ impl OnyxExplorer {
             (ContextMenuAction::BatchRename, ContextMenuTarget::Item { .. }) => {
                 self.open_batch_rename(window, cx);
             }
-            (ContextMenuAction::Duplicate, ContextMenuTarget::Item { path, .. }) => {
-                self.start_operation(FileOperation::Duplicate(path), cx);
+            (ContextMenuAction::Duplicate, ContextMenuTarget::Item { .. }) => {
+                self.duplicate_selection(cx);
             }
             (ContextMenuAction::CompressZip, ContextMenuTarget::Item { .. }) => {
                 self.compress_selection_to_zip(cx);

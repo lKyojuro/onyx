@@ -8,14 +8,17 @@
 
 use onyx_core::{OnyxError, OnyxResult};
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use windows::Win32::Foundation::{
     ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM,
 };
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW,
-    WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDPROC, XBUTTON1, XBUTTON2,
+    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindow, SetWindowLongPtrW, WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDPROC, XBUTTON1,
+    XBUTTON2,
 };
 
 /// Navigation direction triggered by a mouse side button.
@@ -61,6 +64,14 @@ impl HookRegistry {
         }
     }
 
+    fn update_prev_wndproc_matching(&mut self, hwnd: isize, expected_id: u64, prev_wndproc: isize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd)
+            && entry.id == expected_id
+        {
+            entry.prev_wndproc = prev_wndproc;
+        }
+    }
+
     fn insert(&mut self, hwnd: isize, id: u64, prev_wndproc: isize, callback: MouseNavCallback) {
         self.entries.insert(
             hwnd,
@@ -86,17 +97,27 @@ impl HookRegistry {
         }
     }
 
-    /// Clears the callback without removing `prev_wndproc` when another subclass sits
-    /// on top of ours, turning our wndproc into a transparent pass-through until
-    /// `WM_NCDESTROY`.
-    fn deactivate_matching(&mut self, hwnd: isize, expected_id: Option<u64>) -> bool {
+    /// Clears the callback while retaining `prev_wndproc` and returns `(entry_id, prev_wndproc)`
+    /// when `expected_id` matches.
+    fn deactivate_for_uninstall(
+        &mut self,
+        hwnd: isize,
+        expected_id: Option<u64>,
+    ) -> Option<(u64, isize)> {
         if let Some(entry) = self.entries.get_mut(&hwnd)
             && expected_id.is_none_or(|id| entry.id == id)
         {
             entry.callback = None;
-            return true;
+            return Some((entry.id, entry.prev_wndproc));
         }
-        false
+        None
+    }
+
+    /// Clears the callback without removing `prev_wndproc` when another subclass sits
+    /// on top of ours, turning our wndproc into a transparent pass-through until
+    /// `WM_NCDESTROY`.
+    fn deactivate_matching(&mut self, hwnd: isize, expected_id: Option<u64>) -> bool {
+        self.deactivate_for_uninstall(hwnd, expected_id).is_some()
     }
 
     fn remove_on_destroy(&mut self, hwnd: isize) -> Option<isize> {
@@ -187,6 +208,32 @@ fn hook_wndproc_addr() -> isize {
     mouse_nav_wndproc as *const () as isize
 }
 
+fn own_thread_window(hwnd: isize) -> OnyxResult<HWND> {
+    if hwnd == 0 {
+        return Err(OnyxError::Platform {
+            message: format!("HWND 0x{hwnd:X} is not a valid window handle"),
+        });
+    }
+    let window = HWND(hwnd as _);
+    let mut process = 0;
+    // SAFETY: `GetWindowThreadProcessId` accepts any `HWND` value and writes to a valid
+    // process ID out-pointer; `GetCurrentThreadId` and `GetCurrentProcessId` take no
+    // arguments and are always safe to call.
+    let (thread, own_thread, own_process) = unsafe {
+        (
+            GetWindowThreadProcessId(window, Some(&raw mut process)),
+            GetCurrentThreadId(),
+            GetCurrentProcessId(),
+        )
+    };
+    if thread == 0 || thread != own_thread || process != own_process {
+        return Err(OnyxError::Platform {
+            message: format!("HWND 0x{hwnd:X} is not a window on the current thread and process"),
+        });
+    }
+    Ok(window)
+}
+
 /// Installs (or replaces) a Win32 window subclass hook on `hwnd` to intercept
 /// `WM_XBUTTONDOWN` and `WM_XBUTTONUP` for mouse back/forward navigation.
 ///
@@ -200,28 +247,50 @@ pub fn install_mouse_nav_hook<F>(hwnd: isize, callback: F) -> OnyxResult<MouseNa
 where
     F: Fn(MouseNavDirection) + Send + Sync + 'static,
 {
-    let window = crate::own_window(hwnd)?;
+    let window = own_thread_window(hwnd)?;
     let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
     let callback: MouseNavCallback = Arc::new(callback);
     let our_proc = hook_wndproc_addr();
 
-    let mut registry = HOOKS.lock().map_err(|error| OnyxError::Platform {
-        message: format!("Could not lock mouse navigation hook registry: {error}"),
-    })?;
+    let current_proc = {
+        let mut registry = HOOKS.lock().map_err(|error| OnyxError::Platform {
+            message: format!("Could not lock mouse navigation hook registry: {error}"),
+        })?;
 
-    // SAFETY: `window` was validated by `own_window` to belong to the current process.
-    let current_proc = unsafe { GetWindowLongPtrW(window, GWLP_WNDPROC) };
-    if current_proc == our_proc && registry.has_active_entry(hwnd) {
-        registry.update_callback(hwnd, id, callback);
-        return Ok(MouseNavHook {
-            hwnd,
-            id,
-            active: true,
-        });
-    }
+        // SAFETY: `window` was validated by `own_thread_window` to belong to the current thread and process.
+        let current_proc = unsafe { GetWindowLongPtrW(window, GWLP_WNDPROC) };
+        if current_proc == our_proc {
+            if registry.update_callback(hwnd, id, callback) {
+                return Ok(MouseNavHook {
+                    hwnd,
+                    id,
+                    active: true,
+                });
+            }
+            return Err(OnyxError::Platform {
+                message: format!("HWND 0x{hwnd:X} is already subclassed without a registry entry"),
+            });
+        }
+
+        if registry.has_active_entry(hwnd) {
+            // Another subclass currently sits above us in the chain, so `mouse_nav_wndproc`
+            // is already installed lower down; update in place without double-hooking.
+            registry.update_callback(hwnd, id, callback);
+            return Ok(MouseNavHook {
+                hwnd,
+                id,
+                active: true,
+            });
+        }
+
+        // Pre-register before `SetWindowLongPtrW` and release `HOOKS` so any re-entrant
+        // message arriving during subclassing can read `prev_wndproc` without deadlocking.
+        registry.insert(hwnd, id, current_proc, callback);
+        current_proc
+    };
 
     // SAFETY: `SetLastError` is thread-local and always safe to call. `SetWindowLongPtrW`
-    // subclasses `window` (owned by the current process) with our `extern "system"` wndproc.
+    // subclasses `window` (owned by the current thread and process) with our `extern "system"` wndproc.
     let prev_proc = unsafe {
         SetLastError(ERROR_SUCCESS);
         SetWindowLongPtrW(window, GWLP_WNDPROC, our_proc)
@@ -230,6 +299,11 @@ where
     if prev_proc == 0 {
         // SAFETY: `GetLastError` reads the calling thread's last-error code.
         let last_err = unsafe { GetLastError() };
+        let mut registry = match HOOKS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = registry.remove_matching(hwnd, Some(id));
         return Err(OnyxError::Platform {
             message: format!(
                 "SetWindowLongPtrW(GWLP_WNDPROC) failed for HWND 0x{hwnd:X} (error {})",
@@ -240,12 +314,24 @@ where
 
     if prev_proc == our_proc {
         // Defensive guard against self-chaining if the registry was somehow out of sync.
+        let mut registry = match HOOKS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = registry.remove_matching(hwnd, Some(id));
         return Err(OnyxError::Platform {
             message: format!("HWND 0x{hwnd:X} is already subclassed without a registry entry"),
         });
     }
 
-    registry.insert(hwnd, id, prev_proc, callback);
+    if prev_proc != current_proc {
+        let mut registry = match HOOKS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        registry.update_prev_wndproc_matching(hwnd, id, prev_proc);
+    }
+
     Ok(MouseNavHook {
         hwnd,
         id,
@@ -268,31 +354,50 @@ fn uninstall_hook_impl(hwnd: isize, expected_id: Option<u64>) -> bool {
     // SAFETY: `IsWindow` accepts any HWND value and checks whether the window still exists.
     let window_alive = hwnd != 0 && unsafe { IsWindow(Some(window)) }.as_bool();
 
-    let mut registry = match HOOKS.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+    let uninstall_target = {
+        let mut registry = match HOOKS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if !window_alive {
+            return registry.remove_matching(hwnd, expected_id).is_some();
+        }
+
+        // SAFETY: `window` was confirmed alive by `IsWindow` above.
+        let current_proc = unsafe { GetWindowLongPtrW(window, GWLP_WNDPROC) };
+        if current_proc == our_proc {
+            // Deactivate the callback while retaining `prev_wndproc` in `HOOKS` until
+            // `SetWindowLongPtrW` completes, so any message arriving during unsubclassing
+            // still forwards cleanly without deadlocking on `HOOKS`.
+            registry.deactivate_for_uninstall(hwnd, expected_id)
+        } else {
+            // Another subclass sits above us in the chain; keep `prev_wndproc` intact and
+            // turn our proc into a pass-through until `WM_NCDESTROY`.
+            return registry.deactivate_matching(hwnd, expected_id);
+        }
     };
 
-    if !window_alive {
-        return registry.remove_matching(hwnd, expected_id).is_some();
+    let Some((entry_id, prev_proc)) = uninstall_target else {
+        return false;
+    };
+
+    // Drop the registry lock before calling `SetWindowLongPtrW` to avoid deadlocks on
+    // re-entrant `mouse_nav_wndproc` messages during unsubclassing.
+    // SAFETY: `window` is alive and `prev_proc` is the valid WNDPROC saved during install.
+    let replaced_proc = unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, prev_proc) };
+
+    // SAFETY: `IsWindow` accepts any HWND value and checks whether the window still exists.
+    let still_alive = unsafe { IsWindow(Some(window)) }.as_bool();
+    if replaced_proc != 0 || !still_alive {
+        let mut registry = match HOOKS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = registry.remove_matching(hwnd, Some(entry_id));
     }
 
-    // SAFETY: `window` was confirmed alive by `IsWindow` above.
-    let current_proc = unsafe { GetWindowLongPtrW(window, GWLP_WNDPROC) };
-    if current_proc == our_proc {
-        let Some(prev_proc) = registry.remove_matching(hwnd, expected_id) else {
-            return false;
-        };
-        // Drop the registry lock before calling into Win32 window procedure state.
-        drop(registry);
-        // SAFETY: `window` is alive and `prev_proc` is the valid WNDPROC saved during install.
-        let _ = unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, prev_proc) };
-        true
-    } else {
-        // Another subclass sits above us in the chain; keep `prev_wndproc` intact and
-        // turn our proc into a pass-through until `WM_NCDESTROY`.
-        registry.deactivate_matching(hwnd, expected_id)
-    }
+    true
 }
 
 unsafe extern "system" fn mouse_nav_wndproc(
@@ -301,6 +406,21 @@ unsafe extern "system" fn mouse_nav_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| {
+        mouse_nav_wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            // Forget the panic payload rather than dropping it across the Win32 FFI
+            // boundary, in case its destructor could panic.
+            std::mem::forget(payload);
+            // SAFETY: Fallback to the default window procedure with the exact incoming message arguments.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn mouse_nav_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hwnd_key = hwnd.0 as isize;
 
     if msg == WM_NCDESTROY {
@@ -557,6 +677,173 @@ mod tests {
 
         assert!(hook2.uninstall());
         assert!(!uninstall_mouse_nav_hook(raw_hwnd));
+
+        // SAFETY: Destroying the test window we created above.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn wndproc_catches_panicking_callback_without_unwinding() {
+        use std::sync::atomic::AtomicBool;
+
+        let class_name = crate::to_wide_null("STATIC".as_ref());
+        // SAFETY: Creating a message-only STATIC window owned by this test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let raw_hwnd = hwnd.0 as isize;
+
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_flag = Arc::clone(&panicked);
+        let hook = install_mouse_nav_hook(raw_hwnd, move |_dir| {
+            panicked_flag.store(true, Ordering::SeqCst);
+            panic!("simulated callback panic across FFI");
+        })
+        .unwrap();
+
+        // SAFETY: Sending WM_XBUTTONDOWN to trigger the panicking callback inside mouse_nav_wndproc.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_XBUTTONDOWN,
+                Some(WPARAM((XBUTTON1 as usize) << 16)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(hwnd, WM_APP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+
+        assert!(panicked.load(Ordering::SeqCst));
+        assert!(hook.uninstall());
+        assert!(!uninstall_mouse_nav_hook(raw_hwnd));
+
+        // SAFETY: Destroying the test window we created above.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn rejects_hwnd_owned_by_another_thread() {
+        use std::sync::mpsc;
+
+        let (tx_hwnd, rx_hwnd) = mpsc::channel();
+        let (tx_done, rx_done) = mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let class_name = crate::to_wide_null("STATIC".as_ref());
+            // SAFETY: Creating a message-only STATIC window owned by this background thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR::null(),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            tx_hwnd.send(hwnd.0 as isize).unwrap();
+            let _ = rx_done.recv();
+            // SAFETY: Destroying the test window on its owning thread.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+
+        let other_thread_hwnd = rx_hwnd.recv().unwrap();
+        assert!(matches!(
+            install_mouse_nav_hook(other_thread_hwnd, |_| {}),
+            Err(OnyxError::Platform { .. })
+        ));
+        tx_done.send(()).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_uninstall_and_reinstall_from_callback_do_not_deadlock() {
+        use std::sync::atomic::AtomicUsize;
+
+        let class_name = crate::to_wide_null("STATIC".as_ref());
+        // SAFETY: Creating a message-only STATIC window owned by this test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let raw_hwnd = hwnd.0 as isize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_reinstall = Arc::clone(&calls);
+        let hook = install_mouse_nav_hook(raw_hwnd, move |_| {
+            calls_reinstall.fetch_add(1, Ordering::SeqCst);
+            let calls_inner = Arc::clone(&calls_reinstall);
+            let replacement = install_mouse_nav_hook(raw_hwnd, move |_| {
+                calls_inner.fetch_add(10, Ordering::SeqCst);
+                assert!(uninstall_mouse_nav_hook(raw_hwnd));
+            })
+            .unwrap();
+            // Leak the guard intentionally; the inner callback uninstalls it on the next message.
+            std::mem::forget(replacement);
+        })
+        .unwrap();
+
+        // SAFETY: Sending two XBUTTON1 clicks; first triggers reinstall, second triggers uninstall.
+        unsafe {
+            let r1 = SendMessageW(
+                hwnd,
+                WM_XBUTTONDOWN,
+                Some(WPARAM((XBUTTON1 as usize) << 16)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(r1.0, 1);
+
+            let r2 = SendMessageW(
+                hwnd,
+                WM_XBUTTONDOWN,
+                Some(WPARAM((XBUTTON1 as usize) << 16)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(r2.0, 1);
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 11);
+        // `hook` was superseded and then uninstalled by the inner callback.
+        assert!(!hook.uninstall());
 
         // SAFETY: Destroying the test window we created above.
         unsafe {

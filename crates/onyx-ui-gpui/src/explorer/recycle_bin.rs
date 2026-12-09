@@ -48,7 +48,7 @@ impl OnyxExplorer {
     /// Selected Recycle Bin item, when one is selected in Recycle Bin mode.
     #[must_use]
     pub fn selected_recycle_item(&self) -> Option<&RecycleBinItem> {
-        if !self.is_recycle_bin_mode() {
+        if !self.pane_shows_recycle_bin(self.active_pane) {
             return None;
         }
         let entry = self.selected_entry()?;
@@ -163,11 +163,9 @@ impl OnyxExplorer {
 
     /// Opens the Windows Recycle Bin in the primary pane.
     pub fn open_recycle_bin(&mut self, cx: &mut Context<Self>) {
-        if self.is_recycle_bin_mode() {
-            self.refresh(cx);
-            return;
-        }
-        self.navigate_to(Self::recycle_bin_path(), cx);
+        self.active_pane = PaneId::Primary;
+        let record_history = !self.is_recycle_bin_mode();
+        self.load_recycle_bin(record_history, cx);
     }
 
     /// Fills the primary pane with the Recycle Bin listing.
@@ -283,7 +281,7 @@ impl OnyxExplorer {
     /// Recycled items have no live path to act on, so the refusal explains itself in
     /// the status bar instead of failing deep inside an operation.
     pub(super) fn refuse_in_recycle_bin(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
-        if !self.is_recycle_bin_mode() {
+        if !self.pane_shows_recycle_bin(self.active_pane) {
             return false;
         }
         self.status_message = Some(format!("{action} is not available in the Recycle Bin yet."));

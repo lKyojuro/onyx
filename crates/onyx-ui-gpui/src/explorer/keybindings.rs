@@ -245,6 +245,40 @@ impl OnyxExplorer {
                         }
                     }
                 }
+                ModalSurface::RemoteConnect => {
+                    if let Some(dialog) = &self.remote_connect_dialog {
+                        let secret_input = if dialog.protocol == onyx_core::RemoteProtocol::Ftp {
+                            dialog.password_input.clone()
+                        } else {
+                            dialog.key_path_input.clone()
+                        };
+                        let inputs = [
+                            dialog.host_input.clone(),
+                            dialog.port_input.clone(),
+                            dialog.initial_path_input.clone(),
+                            dialog.name_input.clone(),
+                            dialog.username_input.clone(),
+                            secret_input,
+                        ];
+                        let slot = a11y::modal_focused_slot(self, surface, window);
+                        let focused_input = inputs
+                            .iter()
+                            .position(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                        let current = match (slot, focused_input) {
+                            (Some(s), _) if s <= 1 => Some(s),
+                            (_, Some(i)) => Some(2 + i),
+                            (Some(s), _) if (2..=4).contains(&s) => Some(6 + s),
+                            _ => None,
+                        };
+                        let next = a11y::next_stop(current, !mods.shift, 11);
+                        match next {
+                            0..=1 => a11y::focus_modal_slot(self, surface, next, window, cx),
+                            2..=7 => inputs[next - 2].update(cx, |i, cx| i.focus(window, cx)),
+                            8..=10 => a11y::focus_modal_slot(self, surface, next - 6, window, cx),
+                            _ => {}
+                        }
+                    }
+                }
                 _ => a11y::step_modal_focus(self, surface, !mods.shift, window, cx),
             }
             cx.stop_propagation();
@@ -635,7 +669,7 @@ impl OnyxExplorer {
 
         // In Recycle Bin mode, navigation keys move selection, Enter restores the
         // selected item, and Shift+Delete opens the Empty Recycle Bin confirmation modal.
-        if self.is_recycle_bin_mode() {
+        if self.pane_shows_recycle_bin(self.active_pane) {
             match key {
                 "up" | "left" => self.move_selection(-1, cx),
                 "down" | "right" => self.move_selection(1, cx),

@@ -276,7 +276,7 @@ impl OnyxExplorer {
         // The pointer already left the client area, so the drag image is anchored
         // at the point the drag started from: that is where the held item sits.
         let drag_image = drag_image_source(window, drag.origin);
-        self.start_external_drag(drag.source, drag_image, cx);
+        self.start_external_drag(drag.sources, drag_image, cx);
     }
 
     /// Handles files dropped into Onyx from Windows Explorer, the Desktop, or another
@@ -299,6 +299,15 @@ impl OnyxExplorer {
         destination: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.handle_external_path_list_drop_to(paths.paths(), destination, cx);
+    }
+
+    pub(super) fn handle_external_path_list_drop_to(
+        &mut self,
+        raw_paths: &[PathBuf],
+        destination: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         // When Onyx itself is the active OLE drag source, releasing back inside our own
         // window cancels cleanly instead of running a self-drop or recycling the file.
         if self.external_drag_active {
@@ -307,13 +316,11 @@ impl OnyxExplorer {
             cx.notify();
             return;
         }
-        if Self::is_recycle_bin_path(&destination) {
-            self.status_message =
-                Some("Dropping files here is not available in Recycle Bin.".to_string());
+        if let Some(message) = external_drop_destination_error(&destination) {
+            self.status_message = Some(message.to_string());
             cx.notify();
             return;
         }
-        let raw_paths = paths.paths();
         if raw_paths.is_empty() {
             return;
         }
@@ -387,18 +394,7 @@ impl OnyxExplorer {
                     return;
                 };
                 let destination = self.active_directory();
-                // Same volume moves, another volume copies - the Windows rule the
-                // shell applies for `CF_HDROP` drops.
-                let same_volume = drop
-                    .paths
-                    .iter()
-                    .all(|path| path.components().next() == destination.components().next());
-                let kind = if same_volume {
-                    TransferKind::Move
-                } else {
-                    TransferKind::Copy
-                };
-                self.initiate_transfer(kind, drop.paths, destination, false, cx);
+                self.handle_external_path_list_drop_to(&drop.paths, destination, cx);
             }
             FileDropEvent::Exited | FileDropEvent::Ended => {
                 if self.external_drop.take().is_some() {
@@ -420,11 +416,11 @@ impl OnyxExplorer {
     /// `App` borrows held.
     pub(super) fn start_external_drag(
         &mut self,
-        source: PathBuf,
+        sources: Vec<PathBuf>,
         drag_image: Option<DragImageSource>,
         cx: &mut Context<Self>,
     ) {
-        if self.external_drag_active {
+        if self.external_drag_active || sources.is_empty() {
             return;
         }
         self.external_drag_active = true;
@@ -433,10 +429,10 @@ impl OnyxExplorer {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = start_external_file_drag(std::slice::from_ref(&source), drag_image)
-                .map_err(|err| err.to_string());
+            let result =
+                start_external_file_drag(&sources, drag_image).map_err(|err| err.to_string());
             let _ = this.update(cx, |explorer, cx| {
-                explorer.finish_external_drag(result, &source, cx);
+                explorer.finish_external_drag(result, sources, cx);
             });
         })
         .detach();
@@ -446,28 +442,81 @@ impl OnyxExplorer {
     pub(super) fn finish_external_drag(
         &mut self,
         result: Result<DragOutcome, String>,
-        source: &Path,
+        sources: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         self.external_drag_active = false;
         let returned_inside = std::mem::take(&mut self.external_drag_returned_inside);
-        let source_still_exists = source.exists();
-        log_drag(format!(
-            "finished source={} outcome={:?} returned_inside={} still_exists={}",
-            source.display(),
-            result.as_ref().map(|outcome| format!("{outcome:?}")),
-            returned_inside,
-            source_still_exists,
-        ));
-        let mut affected = Vec::new();
-        add_parent(&mut affected, source);
+        let runtime = Arc::clone(&self.runtime);
+        let sources_for_check = sources.clone();
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let all_still_exist = sources_for_check.iter().all(|src| src.exists());
+            let _ = tx.send(all_still_exist);
+        });
 
-        let (should_refresh, message) =
-            resolve_external_drag_outcome(result, returned_inside, source_still_exists);
-        if should_refresh {
-            self.refresh_affected_paths(&affected, cx);
-        }
-        self.status_message = Some(message);
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(source_still_exists) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                if let Some(first) = sources.first() {
+                    log_drag(format!(
+                        "finished count={} first={} outcome={:?} returned_inside={} still_exists={}",
+                        sources.len(),
+                        first.display(),
+                        result.as_ref().map(|outcome| format!("{outcome:?}")),
+                        returned_inside,
+                        source_still_exists,
+                    ));
+                }
+                let mut affected = Vec::with_capacity(sources.len());
+                for source in &sources {
+                    add_parent(&mut affected, source);
+                }
+
+                let (should_refresh, message) =
+                    resolve_external_drag_outcome(result, returned_inside, source_still_exists);
+                if should_refresh {
+                    explorer.refresh_affected_paths(&affected, cx);
+                }
+                explorer.status_message = Some(message);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub(super) fn external_drop_destination_error(destination: &Path) -> Option<&'static str> {
+    if OnyxExplorer::is_recycle_bin_path(destination) {
+        Some("Dropping files here is not available in Recycle Bin.")
+    } else if ArchiveVirtualPath::parse(destination).is_some() {
+        Some("Archives are read-only — copy items out to modify them.")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_drop_destination_rejects_recycle_bin_and_virtual_archives() {
+        assert!(external_drop_destination_error(&OnyxExplorer::recycle_bin_path()).is_some());
+        assert!(
+            external_drop_destination_error(
+                &ArchiveVirtualPath::root(PathBuf::from(r"C:\Temp\bundle.zip")).to_path_buf(),
+            )
+            .is_some()
+        );
+        assert!(
+            external_drop_destination_error(
+                &ArchiveVirtualPath::new(PathBuf::from(r"C:\Temp\bundle.7z"), "sub").to_path_buf(),
+            )
+            .is_some()
+        );
+        assert!(external_drop_destination_error(Path::new(r"C:\Temp\Dest")).is_none());
     }
 }

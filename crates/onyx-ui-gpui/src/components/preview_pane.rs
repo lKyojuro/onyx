@@ -5,7 +5,7 @@
 
 use crate::components::a11y;
 use crate::components::markdown;
-use crate::components::syntax::{token_color, tokenize_line};
+use crate::components::syntax::{SyntaxKind, token_color, tokenize_line};
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::OnyxExplorer;
@@ -15,14 +15,102 @@ use crate::theme::{
 };
 use gpui_kit::{
     AnyElement, Context, FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled,
-    StyledImage, deferred, div, img, prelude::FluentBuilder, px, relative, rgb, rgba,
+    MouseButton, ObjectFit, ParentElement, RenderImage, Role, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, prelude::FluentBuilder,
+    px, relative, rgb, rgba,
 };
 use onyx_core::{FileEntry, format_bytes, format_timestamp, normalize_display_path};
 use onyx_preview::PreviewContent;
 use onyx_windows::format_media_time;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_HIGHLIGHTED_LINES: usize = 400;
+const CODE_CACHE_CAPACITY: usize = 8;
+
+struct CachedCodePreview {
+    path: Option<PathBuf>,
+    language: String,
+    text_hash: u64,
+    text_len: usize,
+    text: Arc<str>,
+    total_lines: usize,
+    lines: Arc<Vec<Vec<(SyntaxKind, SharedString)>>>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn cached_code_preview(path: Option<&Path>, language: &str, text: &str) -> Arc<CachedCodePreview> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedCodePreview>>>> = OnceLock::new();
+    let cache_lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+
+    let text_hash = fnv1a_64(text.as_bytes());
+    let text_len = text.len();
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = cache.iter().position(|entry| {
+            entry.text_hash == text_hash
+                && entry.text_len == text_len
+                && entry.language == language
+                && entry.path.as_deref() == path
+                && entry.text.as_ref() == text
+        }) {
+            if idx + 1 < cache.len() {
+                let entry = cache.remove(idx);
+                cache.push(Arc::clone(&entry));
+                return entry;
+            }
+            return Arc::clone(&cache[idx]);
+        }
+    }
+
+    let mut total_lines = 0usize;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        total_lines += 1;
+        if lines.len() < MAX_HIGHLIGHTED_LINES {
+            let tokens = tokenize_line(line, language)
+                .into_iter()
+                .map(|(kind, seg)| (kind, SharedString::from(seg.to_string())))
+                .collect();
+            lines.push(tokens);
+        }
+    }
+
+    let entry = Arc::new(CachedCodePreview {
+        path: path.map(Path::to_path_buf),
+        language: language.to_string(),
+        text_hash,
+        text_len,
+        text: Arc::from(text),
+        total_lines,
+        lines: Arc::new(lines),
+    });
+
+    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.iter().find(|item| {
+        item.text_hash == text_hash
+            && item.text_len == text_len
+            && item.language == language
+            && item.path.as_deref() == path
+            && item.text.as_ref() == text
+    }) {
+        return Arc::clone(existing);
+    }
+    if cache.len() >= CODE_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(Arc::clone(&entry));
+    entry
+}
 
 /// Active visual state of the Preview Pane / Quick Look modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1037,8 +1125,6 @@ fn render_preview_surface(
                     )
                     .into_any_element()
             } else {
-                const MAX_HIGHLIGHTED_LINES: usize = 400;
-                let total_lines = preview.text.lines().count();
                 let mut code_lines = div().flex().flex_col().w_full().gap(px(1.0));
 
                 if preview.text.is_empty() {
@@ -1049,9 +1135,12 @@ fn render_preview_surface(
                             .child("(Empty file)"),
                     );
                 } else {
-                    for (idx, line) in preview.text.lines().take(MAX_HIGHLIGHTED_LINES).enumerate()
-                    {
-                        let tokens = tokenize_line(line, &preview.language);
+                    let cached = cached_code_preview(
+                        preview.path.as_deref(),
+                        &preview.language,
+                        &preview.text,
+                    );
+                    for (idx, tokens) in cached.lines.iter().enumerate() {
                         let mut spans = div()
                             .flex()
                             .flex_row()
@@ -1067,8 +1156,8 @@ fn render_preview_surface(
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .text_color(token_color(kind, theme))
-                                        .child(text.to_string()),
+                                        .text_color(token_color(*kind, theme))
+                                        .child(text.clone()),
                                 );
                             }
                         }
@@ -1094,7 +1183,7 @@ fn render_preview_surface(
                         );
                     }
 
-                    if total_lines > MAX_HIGHLIGHTED_LINES {
+                    if cached.total_lines > MAX_HIGHLIGHTED_LINES {
                         code_lines = code_lines.child(
                             div()
                                 .pt(px(6.0))
@@ -1102,7 +1191,7 @@ fn render_preview_surface(
                                 .text_color(theme.text_muted())
                                 .child(format!(
                                     "… {} more lines omitted from preview.",
-                                    total_lines - MAX_HIGHLIGHTED_LINES
+                                    cached.total_lines - MAX_HIGHLIGHTED_LINES
                                 )),
                         );
                     }
@@ -1846,5 +1935,27 @@ mod tests {
         assert!(!state.media_muted);
         assert!(state.media_error.is_none());
         assert!(state.video_frame.is_none());
+    }
+
+    #[test]
+    fn code_preview_cache_hits_and_keys_by_path_language_and_content() {
+        let path = Path::new("C:\\temp\\sample.rs");
+        let src = "pub fn hello() -> u32 {\n    42\n}\n";
+
+        let first = cached_code_preview(Some(path), "Rust", src);
+        let second = cached_code_preview(Some(path), "Rust", src);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.total_lines, 3);
+        assert_eq!(first.lines.len(), 3);
+
+        let diff_lang = cached_code_preview(Some(path), "Python", src);
+        assert!(!Arc::ptr_eq(&first, &diff_lang));
+
+        let diff_path = cached_code_preview(Some(Path::new("C:\\temp\\other.rs")), "Rust", src);
+        assert!(!Arc::ptr_eq(&first, &diff_path));
+
+        let diff_text = cached_code_preview(Some(path), "Rust", "pub fn hello() -> u32 { 7 }\n");
+        assert!(!Arc::ptr_eq(&first, &diff_text));
+        assert_eq!(diff_text.total_lines, 1);
     }
 }

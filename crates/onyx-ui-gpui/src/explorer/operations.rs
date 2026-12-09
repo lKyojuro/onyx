@@ -10,7 +10,10 @@ pub(super) enum ClipboardCommand {
 }
 
 pub(super) enum ClipboardUpdate {
-    CanPaste(bool),
+    State {
+        has_files: bool,
+        external_changed: bool,
+    },
     Status(String),
 }
 
@@ -238,6 +241,93 @@ impl FileOperation {
 
     pub(super) const fn is_recycle_bin_operation(&self) -> bool {
         matches!(self, Self::RestoreRecycleItems(_) | Self::EmptyRecycleBin)
+    }
+
+    pub(super) fn refusal_message(&self) -> Option<&'static str> {
+        fn is_forbidden_local_path(path: &Path) -> Option<&'static str> {
+            if is_shell_recycle_bin_path(path) || same_path(path, &OnyxExplorer::recycle_bin_path())
+            {
+                Some("Editing recycled items is not available in the Recycle Bin yet.")
+            } else if ArchiveVirtualPath::parse(path).is_some() {
+                Some(
+                    "Modifying items is read-only inside archives — copy items out to modify them.",
+                )
+            } else {
+                None
+            }
+        }
+
+        fn check_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<&'static str> {
+            for path in paths {
+                if let Some(msg) = is_forbidden_local_path(path) {
+                    return Some(msg);
+                }
+            }
+            None
+        }
+
+        match self {
+            Self::Create { parent, .. } | Self::CreateFile { parent, .. } => {
+                is_forbidden_local_path(parent)
+            }
+            Self::Rename { source, .. } | Self::Duplicate(source) => {
+                is_forbidden_local_path(source)
+            }
+            Self::BatchRename(pairs) => {
+                check_paths(pairs.iter().map(|(source, _)| source.as_path()))
+            }
+            Self::Recycle(paths) => check_paths(paths.iter().map(PathBuf::as_path)),
+            Self::PermanentDelete(request) => {
+                check_paths(request.paths.iter().map(PathBuf::as_path))
+            }
+            Self::CopyItems {
+                sources,
+                destination,
+                ..
+            }
+            | Self::MoveItems {
+                sources,
+                destination,
+                ..
+            } => is_forbidden_local_path(destination)
+                .or_else(|| check_paths(sources.iter().map(PathBuf::as_path))),
+            Self::CreateArchive {
+                sources,
+                current_dir,
+                ..
+            } => is_forbidden_local_path(current_dir)
+                .or_else(|| check_paths(sources.iter().map(PathBuf::as_path))),
+            Self::ExtractArchive {
+                archive_path,
+                dest_dir,
+                ..
+            }
+            | Self::ExtractArchiveMembers {
+                archive_path,
+                dest_dir,
+                ..
+            } => {
+                is_forbidden_local_path(archive_path).or_else(|| is_forbidden_local_path(dest_dir))
+            }
+            Self::ZipAdd {
+                archive_path,
+                sources,
+                ..
+            } => is_forbidden_local_path(archive_path)
+                .or_else(|| check_paths(sources.iter().map(PathBuf::as_path))),
+            Self::ZipRename { archive_path, .. } | Self::ZipRemove { archive_path, .. } => {
+                is_forbidden_local_path(archive_path)
+            }
+            Self::RemoteDownload { dest_dir, .. } => is_forbidden_local_path(dest_dir),
+            Self::RemoteUpload { sources, .. } => check_paths(sources.iter().map(PathBuf::as_path)),
+            Self::RemoteCreateDir { .. }
+            | Self::RemoteRename { .. }
+            | Self::RemoteDelete { .. }
+            | Self::RestoreRecycleItems(_)
+            | Self::EmptyRecycleBin
+            | Self::Undo
+            | Self::Redo => None,
+        }
     }
 
     pub(super) fn edited_archive_path(&self) -> Option<PathBuf> {
@@ -847,6 +937,8 @@ impl OnyxExplorer {
                         _ = timer.tick() => Some(None),
                     }
                 });
+                let is_write = matches!(command, Some(Some(ClipboardCommand::Write(_))));
+                let prev_observed = clipboard.observed.clone();
                 match command {
                     None => break,
                     Some(Some(ClipboardCommand::Write(files))) => {
@@ -870,9 +962,13 @@ impl OnyxExplorer {
                     Some(None) => {}
                 }
                 let has_files = clipboard.read().is_some();
-                if has_files != last_has_files {
+                let external_changed = !is_write && clipboard.observed != prev_observed;
+                if external_changed || has_files != last_has_files {
                     last_has_files = has_files;
-                    let _ = update_tx.send(ClipboardUpdate::CanPaste(has_files));
+                    let _ = update_tx.send(ClipboardUpdate::State {
+                        has_files,
+                        external_changed,
+                    });
                 }
             }
         });
@@ -882,10 +978,18 @@ impl OnyxExplorer {
                 let ok = this
                     .update(cx, |explorer, cx| {
                         match update {
-                            ClipboardUpdate::CanPaste(can_paste) => {
-                                explorer.can_paste = can_paste;
+                            ClipboardUpdate::State {
+                                has_files,
+                                external_changed,
+                            } => {
+                                if external_changed {
+                                    explorer.archive_clipboard = None;
+                                    explorer.remote_clipboard = None;
+                                }
+                                explorer.can_paste = has_files;
+                                let effective_can_paste = explorer.can_paste();
                                 if let Some(menu) = &mut explorer.context_menu {
-                                    menu.can_paste = can_paste;
+                                    menu.can_paste = effective_can_paste;
                                 }
                             }
                             ClipboardUpdate::Status(msg) => {
@@ -904,7 +1008,9 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_in_virtual_archive("Creating folders", cx) {
+        if self.refuse_in_virtual_archive("Creating folders", cx)
+            || self.refuse_in_recycle_bin("Creating folders", cx)
+        {
             return;
         }
         let parent = self.active_directory();
@@ -1093,7 +1199,9 @@ impl OnyxExplorer {
     }
 
     pub fn prompt_permanent_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_in_virtual_archive("Permanent deletion", cx) {
+        if self.refuse_in_virtual_archive("Permanent deletion", cx)
+            || self.refuse_in_recycle_bin("Deleting recycled items", cx)
+        {
             return;
         }
         let selected: Vec<FileEntry> = self.selected_entries().into_iter().cloned().collect();
@@ -1399,7 +1507,10 @@ impl OnyxExplorer {
     }
 
     pub(super) fn initiate_paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
-        if self.refuse_in_recycle_bin("Editing recycled items", cx) {
+        if Self::is_recycle_bin_path(&destination) {
+            self.status_message =
+                Some("Editing recycled items is not available in the Recycle Bin yet.".to_string());
+            cx.notify();
             return;
         }
         if let Some(dest_avp) = ArchiveVirtualPath::parse(&destination) {
@@ -1615,7 +1726,10 @@ impl OnyxExplorer {
         from_cut_clipboard: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_in_recycle_bin("Editing recycled items", cx) {
+        if Self::is_recycle_bin_path(&destination) {
+            self.status_message =
+                Some("Editing recycled items is not available in the Recycle Bin yet.".to_string());
+            cx.notify();
             return;
         }
         if self.active_operation.is_some()
@@ -1766,7 +1880,8 @@ impl OnyxExplorer {
     }
 
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_in_virtual_archive("Duplicating items", cx)
+        if self.refuse_in_recycle_bin("Duplicating recycled items", cx)
+            || self.refuse_in_virtual_archive("Duplicating items", cx)
             || self.refuse_in_remote("Duplicating remote items", cx)
         {
             return;
@@ -1780,6 +1895,9 @@ impl OnyxExplorer {
     /// Moves the selected item(s) to the Windows Recycle Bin (default safe delete),
     /// or removes selected entries when browsing inside a `.zip` archive.
     pub fn recycle_selection(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_in_recycle_bin("Recycling items", cx) {
+            return;
+        }
         let active_dir = self.active_directory();
         if let Some(vp) = ArchiveVirtualPath::parse(&active_dir) {
             if ArchiveFormat::from_path(&vp.archive_path) != Some(ArchiveFormat::Zip) {
@@ -1940,23 +2058,12 @@ impl OnyxExplorer {
     }
 
     pub(super) fn start_operation(&mut self, operation: FileOperation, cx: &mut Context<Self>) {
+        if let Some(message) = operation.refusal_message() {
+            self.status_message = Some(message.to_string());
+            cx.notify();
+            return;
+        }
         let is_recycle_bin_op = operation.is_recycle_bin_operation();
-        let allowed_while_browsing_archive = matches!(
-            operation,
-            FileOperation::ExtractArchiveMembers { .. }
-                | FileOperation::ZipAdd { .. }
-                | FileOperation::ZipRename { .. }
-                | FileOperation::ZipRemove { .. }
-                | FileOperation::Undo
-                | FileOperation::Redo
-        );
-        if !is_recycle_bin_op && self.refuse_in_recycle_bin("Editing recycled items", cx) {
-            return;
-        }
-        if !allowed_while_browsing_archive && self.refuse_in_virtual_archive("Modifying items", cx)
-        {
-            return;
-        }
         if self.active_operation.is_some() {
             let queued_title = operation.title();
             self.queued_operations.push_back(operation);
@@ -2216,8 +2323,13 @@ impl OnyxExplorer {
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
                             }
-                            if let Some(next_op) = explorer.queued_operations.pop_front() {
+                            while let Some(next_op) = explorer.queued_operations.pop_front() {
+                                if let Some(message) = next_op.refusal_message() {
+                                    explorer.status_message = Some(message.to_string());
+                                    continue;
+                                }
                                 explorer.start_operation(next_op, cx);
+                                break;
                             }
                             cx.notify();
                         }
@@ -2372,5 +2484,48 @@ impl OnyxExplorer {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_local_operation_is_not_blocked_by_path_validation() {
+        let copy_op = FileOperation::CopyItems {
+            sources: vec![PathBuf::from(r"C:\Source\a.txt")],
+            destination: PathBuf::from(r"C:\Dest"),
+            conflict: ConflictPolicy::AutoRename,
+            per_destination: HashMap::new(),
+        };
+        assert!(copy_op.refusal_message().is_none());
+
+        let extract_op = FileOperation::ExtractArchiveMembers {
+            archive_path: PathBuf::from(r"C:\Archives\bundle.zip"),
+            inner_paths: vec!["docs/readme.md".to_string()],
+            dest_dir: PathBuf::from(r"C:\Dest"),
+        };
+        assert!(extract_op.refusal_message().is_none());
+    }
+
+    #[test]
+    fn operations_targeting_recycle_bin_or_virtual_archive_are_refused_by_own_paths() {
+        let recycle_create = FileOperation::Create {
+            parent: OnyxExplorer::recycle_bin_path(),
+            name: "folder".to_string(),
+        };
+        assert!(recycle_create.refusal_message().is_some());
+
+        let archive_copy = FileOperation::CopyItems {
+            sources: vec![PathBuf::from(r"C:\Src\a.txt")],
+            destination: ArchiveVirtualPath::root(PathBuf::from(r"C:\Dest\test.zip")).to_path_buf(),
+            conflict: ConflictPolicy::AutoRename,
+            per_destination: HashMap::new(),
+        };
+        assert!(archive_copy.refusal_message().is_some());
+
+        assert!(FileOperation::EmptyRecycleBin.refusal_message().is_none());
+        assert!(FileOperation::Undo.refusal_message().is_none());
     }
 }

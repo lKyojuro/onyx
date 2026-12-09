@@ -1448,11 +1448,34 @@ impl OnyxExplorer {
             return;
         };
 
+        if Self::is_recycle_bin_path(&path) {
+            self.open_ipc_target(path, true, cx);
+            return;
+        }
+
+        let runtime = Arc::clone(&self.runtime);
+        let path_for_check = path.clone();
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let _ = tx.send(path_for_check.is_dir());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(is_dir) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.open_ipc_target(path, is_dir, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_ipc_target(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         // A forwarded file opens its folder with that file revealed.
-        let (directory, selection) = if Self::is_recycle_bin_path(&path) || path.is_dir() {
-            (path.clone(), None)
+        let (directory, selection) = if Self::is_recycle_bin_path(&path) || is_dir {
+            (path, None)
         } else if let Some(parent) = path.parent() {
-            (parent.to_path_buf(), Some(path.clone()))
+            (parent.to_path_buf(), Some(path))
         } else {
             return;
         };
@@ -1762,9 +1785,7 @@ impl OnyxExplorer {
 
     #[must_use]
     pub(crate) fn pane_can_go_up(&self, pane: PaneId) -> bool {
-        self.pane_path(pane)
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty())
+        parent_path_for(self.pane_path(pane)).is_some()
     }
 
     #[must_use]
@@ -1927,7 +1948,7 @@ impl OnyxExplorer {
 
     #[must_use]
     pub fn can_paste(&self) -> bool {
-        self.can_paste || self.archive_clipboard.is_some()
+        self.can_paste || self.archive_clipboard.is_some() || self.remote_clipboard.is_some()
     }
 
     #[must_use]
@@ -2583,6 +2604,18 @@ fn log_drag(message: impl AsRef<str>) {
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or(0);
     let _ = writeln!(file, "{stamp} {}", message.as_ref());
+}
+
+pub(super) fn parent_path_for(path: &Path) -> Option<PathBuf> {
+    if let Some(rpath) = RemoteVirtualPath::parse(path) {
+        rpath.parent()
+    } else if let Some(vpath) = ArchiveVirtualPath::parse(path) {
+        Some(vpath.parent())
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
 }
 
 /// Resolves the post-drag UI update (`(should_refresh_parent, status_message)`) after an
@@ -4194,5 +4227,45 @@ mod tests {
         let (dl_src, dl_dst) = download.transfer_route_summary();
         assert_eq!(dl_src, "sftp://example.com/var/www/archive.tar.gz");
         assert_eq!(dl_dst, r"C:\proj\downloads");
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn parent_path_for_handles_remote_root_archive_and_recycle_bin() {
+        let remote_root = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            None,
+            "example.com",
+            None,
+            "/",
+        )
+        .expect("valid remote root");
+        assert_eq!(parent_path_for(&remote_root.to_path_buf()), None);
+
+        let remote_sub = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            None,
+            "example.com",
+            None,
+            "/var/www",
+        )
+        .expect("valid remote subdir");
+        assert_eq!(
+            parent_path_for(&remote_sub.to_path_buf()),
+            Some(PathBuf::from("sftp://example.com/var"))
+        );
+
+        let arch_root = ArchiveVirtualPath::root(PathBuf::from(r"C:\Temp\demo.zip"));
+        assert_eq!(
+            parent_path_for(&arch_root.to_path_buf()),
+            Some(PathBuf::from(r"C:\Temp"))
+        );
+
+        assert_eq!(parent_path_for(&OnyxExplorer::recycle_bin_path()), None);
+        assert_eq!(parent_path_for(Path::new(r"C:\")), None);
+        assert_eq!(
+            parent_path_for(Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"C:\"))
+        );
     }
 }

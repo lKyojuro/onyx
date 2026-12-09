@@ -13,6 +13,8 @@ impl OnyxExplorer {
             Some(ModalSurface::Conflict)
         } else if self.network_connect_dialog.is_some() {
             Some(ModalSurface::NetworkConnect)
+        } else if self.remote_connect_dialog.is_some() {
+            Some(ModalSurface::RemoteConnect)
         } else if self.prompt_state.is_some() {
             Some(ModalSurface::Prompt)
         } else if self.command_palette.is_some() {
@@ -36,6 +38,8 @@ impl OnyxExplorer {
             || self.undo_history_open
             || self.batch_rename.is_some()
             || self.network_connect_dialog.is_some()
+            || self.remote_connect_dialog.is_some()
+            || self.prompt_state.is_some()
             || self.archive_is_open()
             || self.conflict_dialog.is_some()
     }
@@ -382,39 +386,35 @@ impl OnyxExplorer {
         self.quick_look_open = false;
         self.undo_history_open = false;
         self.settings_open = true;
-        self.custom_themes = discover_custom_themes(&themes_dir_for(self.config_store.dir()));
         self.ui_anim.trigger_modal_open();
         // Start on the first settings control; the header close affordances are
         // reachable with Shift+Tab.
         a11y::open_modal(self, ModalSurface::Settings, 2, window, cx);
+        let themes_dir = themes_dir_for(self.config_store.dir());
         let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = oneshot::channel();
         runtime.spawn_blocking(move || {
             let _ = tx.send((
+                discover_custom_themes(&themes_dir),
                 onyx_windows::is_default_file_manager(),
                 onyx_windows::is_win_e_intercept_enabled(),
                 onyx_windows::is_launch_at_startup(),
             ));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((is_default, is_win_e, launch_at_startup)) = rx.await {
+            if let Ok((themes, is_default, is_win_e, launch_at_startup)) = rx.await {
                 let _ = this.update(cx, |explorer, cx| {
-                    let mut changed = false;
+                    explorer.custom_themes = themes;
                     if explorer.is_default_file_manager != is_default {
                         explorer.is_default_file_manager = is_default;
-                        changed = true;
                     }
                     if explorer.is_win_e_intercept_enabled != is_win_e {
                         explorer.is_win_e_intercept_enabled = is_win_e;
-                        changed = true;
                     }
                     if explorer.launch_at_startup != launch_at_startup {
                         explorer.launch_at_startup = launch_at_startup;
-                        changed = true;
                     }
-                    if changed {
-                        cx.notify();
-                    }
+                    cx.notify();
                 });
             }
         })
@@ -456,7 +456,7 @@ impl OnyxExplorer {
         {
             self.theme.accent_rgb = rgb_val;
         } else if self.theme.is_celestial() {
-            self.theme.accent_rgb = crate::theme::resolve_theme_accent_rgb(mode, None);
+            self.theme.accent_rgb = OnyxTheme::from_palette(self.theme.palette).accent_rgb;
         } else {
             let runtime = Arc::clone(&self.runtime);
             let (tx, rx) = oneshot::channel();
@@ -491,42 +491,108 @@ impl OnyxExplorer {
             return;
         };
         let themes_dir = themes_dir_for(self.config_store.dir());
-        self.custom_themes = discover_custom_themes(&themes_dir);
-        let Some(entry) = self
-            .custom_themes
-            .iter()
-            .find(|t| t.id.eq_ignore_ascii_case(&target_id))
-            .cloned()
-        else {
-            self.status_message = Some(format!("Theme '{target_id}' not found."));
-            cx.notify();
-            return;
-        };
-        let fallback_accent = crate::theme::resolve_theme_accent_rgb(
-            self.config.theme,
-            self.config.accent_hex.as_deref(),
-        );
-        self.config.custom_theme = Some(entry.id.clone());
-        self.theme = self.theme.with_custom_colors(entry.colors, fallback_accent);
-        self.theme.sync_gpui_theme(Some(window), cx);
-        self.persist_config();
-        self.status_message = Some(format!("Applied theme: {}", entry.name));
-        cx.notify();
+        let theme_mode = self.config.theme;
+        let accent_hex = self.config.accent_hex.clone();
+        let window_handle = self.window_handle;
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let themes = discover_custom_themes(&themes_dir);
+            let fallback_accent =
+                crate::theme::resolve_theme_accent_rgb(theme_mode, accent_hex.as_deref());
+            let _ = tx.send((themes, fallback_accent));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((themes, fallback_accent)) = rx.await else {
+                return;
+            };
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.custom_themes = themes;
+                    let Some(entry) = explorer
+                        .custom_themes
+                        .iter()
+                        .find(|t| t.id.eq_ignore_ascii_case(&target_id))
+                        .cloned()
+                    else {
+                        explorer.status_message = Some(format!("Theme '{target_id}' not found."));
+                        cx.notify();
+                        return;
+                    };
+                    explorer.config.custom_theme = Some(entry.id.clone());
+                    explorer.theme = explorer
+                        .theme
+                        .with_custom_colors(entry.colors, fallback_accent);
+                    explorer.theme.sync_gpui_theme(Some(window), cx);
+                    explorer.persist_config();
+                    explorer.status_message = Some(format!("Applied theme: {}", entry.name));
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
-    pub fn create_sample_theme_and_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn create_sample_theme_and_open(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let themes_dir = themes_dir_for(self.config_store.dir());
-        match write_sample_custom_theme(&themes_dir) {
-            Ok(_) => {
-                self.custom_themes = discover_custom_themes(&themes_dir);
-                self.set_custom_theme(Some("nord-night".to_string()), window, cx);
-                self.navigate_pane(self.active_pane, themes_dir, cx);
+        let themes_dir_for_nav = themes_dir.clone();
+        let theme_mode = self.config.theme;
+        let accent_hex = self.config.accent_hex.clone();
+        let active_pane = self.active_pane;
+        let window_handle = self.window_handle;
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let res = write_sample_custom_theme(&themes_dir).map(|_| {
+                let themes = discover_custom_themes(&themes_dir);
+                let fallback_accent =
+                    crate::theme::resolve_theme_accent_rgb(theme_mode, accent_hex.as_deref());
+                (themes, fallback_accent)
+            });
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            match res {
+                Ok((themes, fallback_accent)) => {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |explorer, cx| {
+                            explorer.custom_themes = themes;
+                            if let Some(entry) = explorer
+                                .custom_themes
+                                .iter()
+                                .find(|t| t.id.eq_ignore_ascii_case("nord-night"))
+                                .cloned()
+                            {
+                                explorer.config.custom_theme = Some(entry.id.clone());
+                                explorer.theme = explorer
+                                    .theme
+                                    .with_custom_colors(entry.colors, fallback_accent);
+                                explorer.theme.sync_gpui_theme(Some(window), cx);
+                                explorer.persist_config();
+                                explorer.status_message =
+                                    Some(format!("Applied theme: {}", entry.name));
+                            } else {
+                                explorer.status_message =
+                                    Some("Theme 'nord-night' not found.".to_string());
+                            }
+                            explorer.navigate_pane(active_pane, themes_dir_for_nav, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |explorer, cx| {
+                        explorer.status_message =
+                            Some(format!("Failed to write sample theme: {err}"));
+                        cx.notify();
+                    });
+                }
             }
-            Err(err) => {
-                self.status_message = Some(format!("Failed to write sample theme: {err}"));
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
 
     pub fn set_settings_tab(&mut self, tab: settings_overlay::SettingsTab, cx: &mut Context<Self>) {
@@ -578,7 +644,7 @@ impl OnyxExplorer {
         }
         let active_mode = self.config.theme;
         if self.theme.is_celestial() {
-            self.theme.accent_rgb = crate::theme::resolve_theme_accent_rgb(active_mode, None);
+            self.theme.accent_rgb = OnyxTheme::from_palette(self.theme.palette).accent_rgb;
             cx.notify();
             return;
         }

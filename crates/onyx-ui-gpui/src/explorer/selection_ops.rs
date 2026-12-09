@@ -182,13 +182,15 @@ impl OnyxExplorer {
         self.pane_selection_mut(pane)
             .apply_marquee(hits, &base, additive);
         self.sync_pane_selected_index(pane);
-        self.update_preview(cx);
         cx.notify();
     }
 
     /// Ends any active marquee drag.
     pub fn end_marquee(&mut self, cx: &mut Context<Self>) {
-        if self.marquee.take().is_some() {
+        if let Some(marquee) = self.marquee.take() {
+            if marquee.active {
+                self.update_preview(cx);
+            }
             cx.notify();
         }
     }
@@ -212,82 +214,87 @@ impl OnyxExplorer {
             self.restore_recycle_item_at(idx, cx);
             return;
         }
-        if entry.is_dir() {
-            match pane {
-                PaneId::Primary => self.load_directory(entry.path, true, true, cx),
-                PaneId::Secondary => self.load_secondary_directory(entry.path, true, true, cx),
+        match classify_entry_activation(&entry) {
+            ActivationTarget::Directory(path) => match pane {
+                PaneId::Primary => self.load_directory(path, true, true, cx),
+                PaneId::Secondary => self.load_secondary_directory(path, true, true, cx),
+            },
+            ActivationTarget::ArchiveMember(vpath) => {
+                let runtime = Arc::clone(&self.runtime);
+                let cancel = CancellationToken::new();
+                let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
+                runtime.spawn(async move {
+                    let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                    let res = match extract_archive_member_to_temp(
+                        vpath.archive_path,
+                        vpath.inner_path,
+                        temp_root,
+                        64 * 1024 * 1024,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
+                            .await
+                            .map_err(|err| OnyxError::OperationFailed {
+                                message: format!("Open archive member task failed: {err}"),
+                            })
+                            .and_then(|inner| inner),
+                        Err(err) => Err(err),
+                    };
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Err(err)) = rx.await {
+                        let _ = this.update(cx, |explorer, cx| {
+                            explorer.status_message = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
-        } else if entry_is_archive(&entry) {
-            let root_vpath = ArchiveVirtualPath::root(entry.path).to_path_buf();
-            match pane {
-                PaneId::Primary => self.load_directory(root_vpath, true, true, cx),
-                PaneId::Secondary => self.load_secondary_directory(root_vpath, true, true, cx),
+            ActivationTarget::RemoteFile(vpath) => {
+                let creds = self.credentials_for_remote(&vpath);
+                let runtime = Arc::clone(&self.runtime);
+                let cancel = CancellationToken::new();
+                let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
+                runtime.spawn(async move {
+                    let res = match remote::download_remote_to_temp_async(vpath, creds, cancel)
+                        .await
+                    {
+                        Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
+                            .await
+                            .map_err(|err| OnyxError::OperationFailed {
+                                message: format!("Open remote file task failed: {err}"),
+                            })
+                            .and_then(|inner| inner),
+                        Err(err) => Err(err),
+                    };
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Err(err)) = rx.await {
+                        let _ = this.update(cx, |explorer, cx| {
+                            explorer.status_message = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
-        } else if let Some(vpath) = ArchiveVirtualPath::parse(&entry.path) {
-            let runtime = Arc::clone(&self.runtime);
-            let cancel = CancellationToken::new();
-            let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
-            runtime.spawn(async move {
-                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
-                let res = match extract_archive_member_to_temp(
-                    vpath.archive_path,
-                    vpath.inner_path,
-                    temp_root,
-                    64 * 1024 * 1024,
-                    cancel,
-                )
-                .await
-                {
-                    Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
-                        .await
-                        .map_err(|err| OnyxError::OperationFailed {
-                            message: format!("Open archive member task failed: {err}"),
-                        })
-                        .and_then(|inner| inner),
-                    Err(err) => Err(err),
-                };
-                let _ = tx.send(res);
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(err)) = rx.await {
-                    let _ = this.update(cx, |explorer, cx| {
-                        explorer.status_message = Some(err.to_string());
-                        cx.notify();
-                    });
+            ActivationTarget::LocalArchive(path) => {
+                let root_vpath = ArchiveVirtualPath::root(path).to_path_buf();
+                match pane {
+                    PaneId::Primary => self.load_directory(root_vpath, true, true, cx),
+                    PaneId::Secondary => self.load_secondary_directory(root_vpath, true, true, cx),
                 }
-            })
-            .detach();
-        } else if let Some(vpath) = RemoteVirtualPath::parse(&entry.path) {
-            let creds = self.credentials_for_remote(&vpath);
-            let runtime = Arc::clone(&self.runtime);
-            let cancel = CancellationToken::new();
-            let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
-            runtime.spawn(async move {
-                let res = match remote::download_remote_to_temp_async(vpath, creds, cancel).await {
-                    Ok(temp_path) => tokio::task::spawn_blocking(move || open_file(&temp_path))
-                        .await
-                        .map_err(|err| OnyxError::OperationFailed {
-                            message: format!("Open remote file task failed: {err}"),
-                        })
-                        .and_then(|inner| inner),
-                    Err(err) => Err(err),
-                };
-                let _ = tx.send(res);
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(err)) = rx.await {
-                    let _ = this.update(cx, |explorer, cx| {
-                        explorer.status_message = Some(err.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        } else {
-            let path = entry.path;
-            self.runtime.spawn_blocking(move || {
-                let _ = open_file(&path);
-            });
+            }
+            ActivationTarget::LocalFile(path) => {
+                self.runtime.spawn_blocking(move || {
+                    let _ = open_file(&path);
+                });
+            }
         }
     }
 
@@ -299,6 +306,11 @@ impl OnyxExplorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_pane = if self.dual_pane {
+            self.active_pane
+        } else {
+            PaneId::Primary
+        };
         if entry.is_dir() {
             self.navigate_to(entry.path, cx);
         } else {
@@ -306,8 +318,31 @@ impl OnyxExplorer {
                 .path
                 .parent()
                 .map_or_else(|| entry.path.clone(), Path::to_path_buf);
-            self.pending_selection = Some(entry.path.clone());
-            self.navigate_to(parent, cx);
+            match target_pane {
+                PaneId::Primary => {
+                    self.pending_selection = Some(entry.path.clone());
+                    if same_path(&parent, self.pane_path(PaneId::Primary))
+                        && !self.is_loading
+                        && self.list_mode == ListMode::Browse
+                    {
+                        self.apply_pending_selection(cx);
+                        cx.notify();
+                    } else {
+                        self.navigate_to(parent, cx);
+                    }
+                }
+                PaneId::Secondary => {
+                    self.secondary.pending_selection = Some(entry.path.clone());
+                    if same_path(&parent, self.pane_path(PaneId::Secondary))
+                        && !self.secondary.is_loading
+                    {
+                        self.apply_secondary_pending_selection(cx);
+                        cx.notify();
+                    } else {
+                        self.navigate_to(parent, cx);
+                    }
+                }
+            }
         }
         window.focus(&self.focus_handle, cx);
     }
@@ -378,5 +413,84 @@ impl OnyxExplorer {
         }
         self.update_preview(cx);
         cx.notify();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ActivationTarget {
+    Directory(PathBuf),
+    ArchiveMember(ArchiveVirtualPath),
+    RemoteFile(RemoteVirtualPath),
+    LocalArchive(PathBuf),
+    LocalFile(PathBuf),
+}
+
+pub(super) fn classify_entry_activation(entry: &FileEntry) -> ActivationTarget {
+    if entry.is_dir() {
+        ActivationTarget::Directory(entry.path.clone())
+    } else if let Some(vpath) = ArchiveVirtualPath::parse(&entry.path) {
+        ActivationTarget::ArchiveMember(vpath)
+    } else if let Some(vpath) = RemoteVirtualPath::parse(&entry.path) {
+        ActivationTarget::RemoteFile(vpath)
+    } else if entry_is_archive(entry) {
+        ActivationTarget::LocalArchive(entry.path.clone())
+    } else {
+        ActivationTarget::LocalFile(entry.path.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_file(path: PathBuf, ext: &str) -> FileEntry {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        FileEntry {
+            path,
+            name,
+            extension: Some(ext.to_string()),
+            kind: FileKind::File,
+            size: 128,
+            modified: None,
+            created: None,
+            attributes: FileAttributes::default(),
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "Archive".to_string(),
+        }
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn activation_routes_remote_and_nested_archives_before_local_archive_browse() {
+        let remote_zip = RemoteVirtualPath::new(
+            onyx_core::RemoteProtocol::Sftp,
+            Some("deploy".to_string()),
+            "example.com",
+            None,
+            "/backups/site.zip",
+        )
+        .expect("valid remote zip");
+        let remote_entry = test_file(remote_zip.to_path_buf(), "zip");
+        assert_eq!(
+            classify_entry_activation(&remote_entry),
+            ActivationTarget::RemoteFile(remote_zip)
+        );
+
+        let nested_vpath =
+            ArchiveVirtualPath::new(PathBuf::from(r"C:\Outer.zip"), "inner/payload.7z");
+        let nested_entry = test_file(nested_vpath.to_path_buf(), "7z");
+        assert_eq!(
+            classify_entry_activation(&nested_entry),
+            ActivationTarget::ArchiveMember(nested_vpath)
+        );
+
+        let local_zip = test_file(PathBuf::from(r"C:\Local\bundle.zip"), "zip");
+        assert_eq!(
+            classify_entry_activation(&local_zip),
+            ActivationTarget::LocalArchive(PathBuf::from(r"C:\Local\bundle.zip"))
+        );
     }
 }

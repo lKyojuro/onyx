@@ -232,6 +232,12 @@ impl OnyxExplorer {
         let Some(moved) = moved_tab else {
             return;
         };
+        if to_pane == PaneId::Secondary && Self::is_recycle_bin_path(&moved.path) {
+            self.status_message =
+                Some("Recycle Bin is only supported in the primary pane.".to_string());
+            cx.notify();
+            return;
+        }
 
         // Remove from source pane.
         let src_active_before = match from_pane {
@@ -317,6 +323,23 @@ impl OnyxExplorer {
             }
             None => None,
         };
+        let moving_primary_recycle = match primary_tab_index {
+            Some(idx) => self
+                .tabs
+                .tabs()
+                .get(idx)
+                .is_some_and(|t| Self::is_recycle_bin_path(&t.path)),
+            None => {
+                self.active_pane == PaneId::Primary
+                    && Self::is_recycle_bin_path(self.current_path())
+            }
+        };
+        if moving_primary_recycle {
+            self.status_message =
+                Some("Recycle Bin is only supported in the primary pane.".to_string());
+            cx.notify();
+            return;
+        }
 
         let primary_selected = self
             .selected_index
@@ -472,18 +495,7 @@ impl OnyxExplorer {
     }
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
-        let current = self.pane_path(self.active_pane);
-        let parent = if let Some(rpath) = RemoteVirtualPath::parse(current) {
-            rpath.parent()
-        } else if let Some(vpath) = ArchiveVirtualPath::parse(current) {
-            Some(vpath.parent())
-        } else {
-            current
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        };
-        let Some(parent) = parent else {
+        let Some(parent) = parent_path_for(self.pane_path(self.active_pane)) else {
             return;
         };
         match self.active_pane {
@@ -533,6 +545,8 @@ impl OnyxExplorer {
             return;
         }
         let same_root = same_path(&path, self.current_path());
+        let is_same_dir_reload =
+            same_root && !record_history && !use_cache && self.list_mode == ListMode::Browse;
         if !same_root {
             self.context_menu = None;
             self.reset_list_scroll(PaneId::Primary);
@@ -595,12 +609,20 @@ impl OnyxExplorer {
                 index.watch(self.index_roots());
             }
         }
-        self.clear_pane_selection(PaneId::Primary);
-        self.inline_rename = None;
+        if !is_same_dir_reload {
+            self.clear_pane_selection(PaneId::Primary);
+            if self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|r| r.pane == PaneId::Primary)
+            {
+                self.inline_rename = None;
+            }
+            self.update_preview(cx);
+        }
         self.error_message = None;
         self.is_loading = true;
         self.git_status = None;
-        self.update_preview(cx);
         if virtual_archive.is_none() && virtual_remote.is_none() {
             self.spawn_git_status_for(
                 PaneId::Primary,
@@ -737,6 +759,8 @@ impl OnyxExplorer {
                         } else {
                             explorer.tree_state.set_root(path, entries.clone());
                         }
+                        let captured_selection = is_same_dir_reload
+                            .then(|| explorer.capture_pane_selection_paths(PaneId::Primary));
                         explorer.all_entries = entries;
                         explorer.error_message = None;
                         if flatten_active {
@@ -750,6 +774,10 @@ impl OnyxExplorer {
                         explorer.apply_filter_and_sort();
                         if kept_root && !use_cache && !flatten_active {
                             explorer.refresh_expanded_tree_subtrees(PaneId::Primary, cx);
+                        }
+                        if let Some(captured) = captured_selection {
+                            explorer.restore_selection_preserving_lead(PaneId::Primary, captured);
+                            explorer.retain_inline_rename_if_present(PaneId::Primary);
                         }
                         explorer.apply_pending_selection(cx);
                         explorer.queue_entry_icons(cx);
@@ -771,6 +799,14 @@ impl OnyxExplorer {
                         explorer.all_entries.clear();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
+                        explorer.clear_pane_selection(PaneId::Primary);
+                        if explorer
+                            .inline_rename
+                            .as_ref()
+                            .is_some_and(|r| r.pane == PaneId::Primary)
+                        {
+                            explorer.inline_rename = None;
+                        }
                         explorer.error_message = Some(msg);
                     }
                 }
@@ -961,8 +997,18 @@ impl OnyxExplorer {
         use_cache: bool,
         cx: &mut Context<Self>,
     ) {
+        if Self::is_recycle_bin_path(&path) {
+            self.status_message =
+                Some("Recycle Bin is only supported in the primary pane.".to_string());
+            self.secondary.is_loading = false;
+            cx.notify();
+            return;
+        }
         let same_root = same_path(&path, &self.secondary.path);
-        self.reset_list_scroll(PaneId::Secondary);
+        let is_same_dir_reload = same_root && !record_history && !use_cache;
+        if !same_root {
+            self.reset_list_scroll(PaneId::Secondary);
+        }
         self.secondary.cancel_token.cancel();
         self.secondary.folder_size_cancel.cancel();
         self.cancel_all_tree_loads(PaneId::Secondary);
@@ -986,19 +1032,21 @@ impl OnyxExplorer {
             tab.history = sec_hist;
             tab.sort = sec_sort;
         }
-        self.clear_pane_selection(PaneId::Secondary);
-        if self
-            .inline_rename
-            .as_ref()
-            .is_some_and(|r| r.pane == PaneId::Secondary)
-        {
-            self.inline_rename = None;
+        if !is_same_dir_reload {
+            self.clear_pane_selection(PaneId::Secondary);
+            if self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|r| r.pane == PaneId::Secondary)
+            {
+                self.inline_rename = None;
+            }
+            self.update_preview(cx);
         }
         self.secondary.error_message = None;
         self.secondary.is_loading = true;
         self.secondary.git_status = None;
         self.sync_secondary_watcher();
-        self.update_preview(cx);
         let virtual_archive = ArchiveVirtualPath::parse(&path);
         let virtual_remote = RemoteVirtualPath::parse(&path);
         if virtual_archive.is_none() && virtual_remote.is_none() {
@@ -1121,11 +1169,17 @@ impl OnyxExplorer {
                                 .tree_state
                                 .set_root(path, entries.clone());
                         }
+                        let captured_selection = is_same_dir_reload
+                            .then(|| explorer.capture_pane_selection_paths(PaneId::Secondary));
                         explorer.secondary.all_entries = entries;
                         explorer.secondary.error_message = None;
                         explorer.apply_filter_and_sort();
                         if kept_root && !use_cache {
                             explorer.refresh_expanded_tree_subtrees(PaneId::Secondary, cx);
+                        }
+                        if let Some(captured) = captured_selection {
+                            explorer.restore_selection_preserving_lead(PaneId::Secondary, captured);
+                            explorer.retain_inline_rename_if_present(PaneId::Secondary);
                         }
                         explorer.apply_secondary_pending_selection(cx);
                         explorer.queue_entry_icons(cx);
@@ -1146,6 +1200,14 @@ impl OnyxExplorer {
                         explorer.secondary.all_entries.clear();
                         explorer.secondary.entries.clear();
                         explorer.secondary.tree_rows.clear();
+                        explorer.clear_pane_selection(PaneId::Secondary);
+                        if explorer
+                            .inline_rename
+                            .as_ref()
+                            .is_some_and(|r| r.pane == PaneId::Secondary)
+                        {
+                            explorer.inline_rename = None;
+                        }
                         explorer.secondary.error_message = Some(msg);
                     }
                 }
@@ -1221,5 +1283,129 @@ impl OnyxExplorer {
             self.secondary.watched_path = Some(path.clone());
             let _ = self.watch_cmd_tx_secondary.send(path);
         }
+    }
+
+    pub(super) fn restore_selection_preserving_lead(
+        &mut self,
+        pane: PaneId,
+        captured: (Vec<PathBuf>, Option<PathBuf>),
+    ) {
+        let (selected_paths, lead_path) = captured;
+        let entries = self.pane_entries(pane);
+        let Some((ordered, _)) =
+            resolve_preserved_selection_order(entries, &selected_paths, lead_path.as_deref())
+        else {
+            self.clear_pane_selection(pane);
+            return;
+        };
+        self.pane_selection_mut(pane)
+            .apply_marquee(ordered, &BTreeSet::new(), false);
+        self.sync_pane_selected_index(pane);
+    }
+
+    pub(super) fn retain_inline_rename_if_present(&mut self, pane: PaneId) {
+        let should_clear = self.inline_rename.as_ref().is_some_and(|rename| {
+            rename.pane == pane
+                && !self
+                    .pane_entries(pane)
+                    .iter()
+                    .any(|entry| same_path(&entry.path, &rename.path))
+        });
+        if should_clear {
+            self.inline_rename = None;
+        }
+    }
+}
+
+/// Resolves preserved multi-selection indices and lead order for `entries` after a reload.
+/// Returns `Some((ordered_indices_with_lead_last, lead_index))` when at least one path remains.
+pub(super) fn resolve_preserved_selection_order(
+    entries: &[FileEntry],
+    selected_paths: &[PathBuf],
+    lead_path: Option<&Path>,
+) -> Option<(Vec<usize>, usize)> {
+    let mut indices = BTreeSet::new();
+    for path in selected_paths {
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| same_path(&entry.path, path))
+        {
+            indices.insert(pos);
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let lead_idx = lead_path
+        .and_then(|lp| entries.iter().position(|entry| same_path(&entry.path, lp)))
+        .filter(|idx| indices.contains(idx))
+        .or_else(|| indices.iter().next_back().copied())?;
+    let mut ordered = Vec::with_capacity(indices.len());
+    for &idx in &indices {
+        if idx != lead_idx {
+            ordered.push(idx);
+        }
+    }
+    ordered.push(lead_idx);
+    Some((ordered, lead_idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_file(path: &str) -> FileEntry {
+        let pb = PathBuf::from(path);
+        let name = pb
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        FileEntry {
+            path: pb,
+            name,
+            extension: None,
+            kind: FileKind::File,
+            size: 0,
+            modified: None,
+            created: None,
+            attributes: FileAttributes::default(),
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "File".to_string(),
+        }
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn preserved_selection_restores_surviving_items_and_lead_after_reload() {
+        let entries = vec![
+            make_test_file(r"C:\Dir\00_inserted.txt"),
+            make_test_file(r"C:\Dir\a.txt"),
+            make_test_file(r"C:\Dir\c.txt"),
+        ];
+        let captured = vec![
+            PathBuf::from(r"C:\Dir\a.txt"),
+            PathBuf::from(r"C:\Dir\b_deleted.txt"),
+            PathBuf::from(r"C:\Dir\c.txt"),
+        ];
+        let (ordered, lead) = resolve_preserved_selection_order(
+            &entries,
+            &captured,
+            Some(Path::new(r"C:\Dir\a.txt")),
+        )
+        .expect("surviving entries should remain selected");
+
+        let mut sel = PaneSelection::default();
+        sel.apply_marquee(ordered, &BTreeSet::new(), false);
+        assert_eq!(lead, 1);
+        assert_eq!(sel.lead(), Some(1));
+        assert_eq!(sel.anchor(), Some(2));
+        assert_eq!(sel.indices(), &BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn preserved_selection_returns_none_when_all_selected_items_disappear() {
+        let entries = vec![make_test_file(r"C:\Dir\remaining.txt")];
+        let captured = vec![PathBuf::from(r"C:\Dir\gone.txt")];
+        assert!(resolve_preserved_selection_order(&entries, &captured, None).is_none());
     }
 }
