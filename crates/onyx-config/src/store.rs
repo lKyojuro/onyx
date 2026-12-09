@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 const CONFIG_FILE_NAME: &str = "config.toml";
@@ -50,7 +51,11 @@ impl ConfigStore {
         self.dir.join(SESSION_FILE_NAME)
     }
 
-    /// Loads `AppConfig` from disk, falling back to [`AppConfig::default`] if missing or corrupt.
+    /// Loads `AppConfig` from disk, falling back to [`AppConfig::default`] if missing.
+    ///
+    /// An unparsable config file is quarantined to `<config.toml>.corrupt-<unix_secs>` before
+    /// the defaults are returned, so the user's original file survives the next
+    /// [`save_config`](Self::save_config) instead of being silently overwritten.
     #[must_use]
     pub fn load_config(&self) -> AppConfig {
         let path = self.config_path();
@@ -66,7 +71,7 @@ impl ConfigStore {
         match toml::from_str::<AppConfig>(&contents) {
             Ok(cfg) => cfg,
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "Corrupt config TOML; falling back to defaults");
+                log_quarantine(&path, quarantine_corrupt_file(&path), &err);
                 AppConfig::default()
             }
         }
@@ -80,7 +85,10 @@ impl ConfigStore {
         atomic_write(&self.config_path(), serialized.as_bytes())
     }
 
-    /// Loads `SessionState` from disk, falling back to [`SessionState::default`] if missing or corrupt.
+    /// Loads `SessionState` from disk, falling back to [`SessionState::default`] if missing.
+    ///
+    /// Unparsable JSON is quarantined to `<session.json>.corrupt-<unix_secs>` (best effort)
+    /// before defaults are returned, mirroring [`load_config`](Self::load_config).
     #[must_use]
     pub fn load_session(&self) -> SessionState {
         let path = self.session_path();
@@ -101,7 +109,7 @@ impl ConfigStore {
                 session
             }
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "Corrupt session JSON; falling back to defaults");
+                log_quarantine(&path, quarantine_corrupt_file(&path), &err);
                 SessionState::default()
             }
         }
@@ -156,6 +164,51 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
+}
+
+/// Best-effort move of an unparsable file to `<name>.corrupt-<unix_secs>` in the same
+/// directory, returning the quarantine path on success.
+///
+/// This never fails the load: a rename that is refused (permissions, read-only volume) is
+/// logged and the caller falls back to defaults exactly as before.
+fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let base = format!(".corrupt-{}", current_unix_secs());
+    let mut candidate = append_suffix(path, &base);
+    let mut sequence = 0u32;
+    while candidate.exists() && sequence < 1_000 {
+        sequence += 1;
+        candidate = append_suffix(path, &format!("{base}.{sequence}"));
+    }
+
+    match fs::rename(path, &candidate) {
+        Ok(()) => Some(candidate),
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Failed to quarantine corrupt file");
+            None
+        }
+    }
+}
+
+fn log_quarantine(path: &Path, quarantined: Option<PathBuf>, error: &dyn std::fmt::Display) {
+    match quarantined {
+        Some(backup) => warn!(
+            path = %path.display(),
+            quarantined = %backup.display(),
+            error = %error,
+            "Corrupt config or session file quarantined; falling back to defaults"
+        ),
+        None => warn!(
+            path = %path.display(),
+            error = %error,
+            "Corrupt config or session file could not be quarantined; falling back to defaults"
+        ),
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
@@ -221,6 +274,92 @@ mod tests {
 
         fs::write(store.session_path(), b"{corrupt json").unwrap();
         assert_eq!(store.load_session(), SessionState::default());
+    }
+
+    fn files_starting_with(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn corrupt_config_is_quarantined_and_survives_the_next_save() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(tmp.path().to_path_buf());
+        let original = "not = [valid toml";
+        fs::write(store.config_path(), original).unwrap();
+
+        assert_eq!(store.load_config(), AppConfig::default());
+
+        let quarantined = files_starting_with(tmp.path(), "config.toml.corrupt-");
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read_to_string(&quarantined[0]).unwrap(), original);
+        assert!(!store.config_path().exists());
+
+        // A repeated corrupt load must not clobber the file already moved aside.
+        fs::write(store.config_path(), "still = [broken").unwrap();
+        assert_eq!(store.load_config(), AppConfig::default());
+        let quarantined = files_starting_with(tmp.path(), "config.toml.corrupt-");
+        assert_eq!(quarantined.len(), 2);
+        assert!(
+            quarantined.iter().any(|path| {
+                fs::read_to_string(path).is_ok_and(|contents| contents == original)
+            })
+        );
+
+        // Saving defaults afterwards leaves every quarantined copy intact.
+        store.save_config(&AppConfig::default()).unwrap();
+        assert_eq!(store.load_config(), AppConfig::default());
+        assert_eq!(
+            files_starting_with(tmp.path(), "config.toml.corrupt-").len(),
+            2
+        );
+        assert!(
+            files_starting_with(tmp.path(), "config.toml.corrupt-")
+                .iter()
+                .any(|path| fs::read_to_string(path).is_ok_and(|contents| contents == original))
+        );
+    }
+
+    #[test]
+    fn corrupt_session_is_quarantined_and_survives_the_next_save() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(tmp.path().to_path_buf());
+        let original = "{corrupt json";
+        fs::write(store.session_path(), original).unwrap();
+
+        assert_eq!(store.load_session(), SessionState::default());
+
+        let quarantined = files_starting_with(tmp.path(), "session.json.corrupt-");
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read_to_string(&quarantined[0]).unwrap(), original);
+        assert!(!store.session_path().exists());
+
+        store.save_session(&SessionState::default()).unwrap();
+        assert_eq!(fs::read_to_string(&quarantined[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn session_with_out_of_range_active_tab_is_clamped_on_load() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(tmp.path().to_path_buf());
+
+        let json = r#"{
+            "tabs": ["C:\\Users", "D:\\Onyx"],
+            "active_tab": 9
+        }"#;
+        fs::write(store.session_path(), json).unwrap();
+
+        let loaded = store.load_session();
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.active_tab, 1);
     }
 
     #[test]

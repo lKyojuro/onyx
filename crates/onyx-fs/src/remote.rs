@@ -1,7 +1,7 @@
 //! Non-blocking remote virtual filesystem client for `ftp://` (RFC 959 async TCP)
 //! and `sftp://` (Windows OpenSSH `sftp.exe` in batch mode with `CREATE_NO_WINDOW`).
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use onyx_core::{
     FileAttributes, FileEntry, FileKind, OnyxError, OnyxResult, RemoteProtocol, RemoteVirtualPath,
     infer_type_label, normalize_display_path,
@@ -15,13 +15,17 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
+use tracing::debug;
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Upper bound for one `sftp.exe` batch run. `ConnectTimeout` only covers the TCP/SSH
+/// handshake, so without this a black-holed transfer would pin a blocking worker forever.
+const SFTP_EXEC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static NEXT_DL_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -223,6 +227,43 @@ fn validate_ftp_line_arg(value: &str, label: &str) -> OnyxResult<()> {
 }
 
 // ---- Pure-Rust Async RFC 959 FTP Engine ----
+
+/// Deletes a partially written FTP download temp file unless it was handed over to the caller.
+///
+/// A download writes into `.onyx_ftp_tmp_<pid>_<id>` and renames it into place only after the
+/// transfer completed. Every exit in between — a read timeout, a cancel token, an unexpected
+/// completion reply, a failed rename, or even an aborted future/panic — must not leave that
+/// file behind in the user's destination folder, so the cleanup lives in `Drop` rather than at
+/// each `?`.
+struct FtpTempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl FtpTempFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Marks the file as successfully moved into place, so `Drop` leaves it alone.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FtpTempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            // `Drop` cannot await, and a single unlink next to the destination is cheap.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 struct FtpSession {
     reader: BufReader<TcpStream>,
@@ -472,10 +513,16 @@ impl FtpSession {
         })?;
         tokio::fs::create_dir_all(parent).await?;
         let tmp_id = NEXT_DL_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".onyx_ftp_tmp_{}_{}", std::process::id(), tmp_id));
+        // Armed on construction: from here on every `?`, early return or dropped future deletes
+        // the temp file unless the download reaches `disarm`.
+        let mut temp = FtpTempFile::new(parent.join(format!(
+            ".onyx_ftp_tmp_{}_{}",
+            std::process::id(),
+            tmp_id
+        )));
 
         let copy_res: OnyxResult<u64> = async {
-            let mut file = tokio::fs::File::create(&temp_path).await?;
+            let mut file = tokio::fs::File::create(temp.path()).await?;
             let mut total = 0u64;
             let mut buf = vec![0u8; IO_CHUNK_BYTES];
             loop {
@@ -498,31 +545,24 @@ impl FtpSession {
         }
         .await;
 
-        let total_bytes = match copy_res {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(err);
-            }
-        };
+        let total_bytes = copy_res?;
 
         let (done_code, done_msg) = self.read_response(cancel).await?;
         if done_code / 100 != 2 {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(OnyxError::OperationFailed {
                 message: format!("FTP download failed ({done_code}): {done_msg}"),
             });
         }
 
-        if let Err(err) = tokio::fs::rename(&temp_path, local_dest).await {
+        if let Err(err) = tokio::fs::rename(temp.path(), local_dest).await {
             if tokio::fs::metadata(local_dest).await.is_ok() {
                 let _ = tokio::fs::remove_file(local_dest).await;
-                tokio::fs::rename(&temp_path, local_dest).await?;
+                tokio::fs::rename(temp.path(), local_dest).await?;
             } else {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return Err(OnyxError::Io(err));
             }
         }
+        temp.disarm();
         Ok(total_bytes)
     }
 
@@ -714,7 +754,16 @@ fn run_sftp_batch_blocking(
         Some(user) => format!("{user}@{}", vpath.host),
         None => vpath.host.clone(),
     };
-    cmd.arg(target)
+    // An argument starting with `-` would be read by sftp as an option (e.g. `-oProxyCommand=`),
+    // so a hostile host/user string could execute a local command. `--` ends option parsing and
+    // this check rejects the shape outright.
+    if target.starts_with('-') {
+        return Err(OnyxError::InvalidPath {
+            message: "SFTP host or user name must not start with '-'.".to_string(),
+        });
+    }
+    cmd.arg("--")
+        .arg(target)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -750,11 +799,22 @@ fn run_sftp_batch_blocking(
             buf
         });
 
+        let deadline = Instant::now() + SFTP_EXEC_TIMEOUT;
         let wait_res = loop {
             if cancel.is_cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(OnyxError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(OnyxError::OperationFailed {
+                    message: format!(
+                        "OpenSSH sftp did not finish within {} minutes; the transfer was aborted.",
+                        SFTP_EXEC_TIMEOUT.as_secs() / 60
+                    ),
+                });
             }
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
@@ -1017,10 +1077,35 @@ pub fn parse_epsv_port(reply: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
-/// Parses RFC 959 `PASV` endpoint `(h1,h2,h3,h4,p1,p2)`, falling back to `fallback_ip`
-/// if the server advertises an unspecified `0.0.0.0` address.
+/// Chooses the peer address for the passive data connection.
+///
+/// RFC 959 forbids honouring a third-party address in a `PASV` reply: connecting wherever the
+/// server points is an FTP-bounce / port-probe vector, since the control connection is the only
+/// address we actually authenticated against. The control peer therefore wins whenever the
+/// advertised IPv4 address is not literally the same address (an unspecified `0.0.0.0` counts
+/// as "not the same", so it falls back too); a mismatch is logged at debug level.
+fn select_pasv_ip(advertised: Ipv4Addr, control_peer: IpAddr) -> IpAddr {
+    match control_peer {
+        IpAddr::V4(peer) if peer == advertised => control_peer,
+        IpAddr::V4(_) | IpAddr::V6(_) => {
+            // An IPv6 control peer cannot be compared with an IPv4 advertisement at all, so it is
+            // treated as a mismatch rather than trusted.
+            debug!(
+                advertised = %advertised,
+                control_peer = %control_peer,
+                "FTP PASV advertised a data address different from the control peer; using the control peer"
+            );
+            control_peer
+        }
+    }
+}
+
+/// Parses RFC 959 `PASV` endpoint `(h1,h2,h3,h4,p1,p2)`.
+///
+/// The IP in the reply is only used when it matches `control_peer`; otherwise — including an
+/// unspecified `0.0.0.0` — the data connection goes to `control_peer`, see [`select_pasv_ip`].
 #[must_use]
-pub fn parse_pasv_addr(reply: &str, fallback_ip: IpAddr) -> Option<SocketAddr> {
+pub fn parse_pasv_addr(reply: &str, control_peer: IpAddr) -> Option<SocketAddr> {
     let open = reply.find('(')?;
     let close = reply[open + 1..].find(')')?;
     let inner = &reply[open + 1..open + 1 + close];
@@ -1036,12 +1121,7 @@ pub fn parse_pasv_addr(reply: &str, fallback_ip: IpAddr) -> Option<SocketAddr> {
     if port == 0 {
         return None;
     }
-    let ip = if ipv4.is_unspecified() {
-        fallback_ip
-    } else {
-        IpAddr::V4(ipv4)
-    };
-    Some(SocketAddr::new(ip, port))
+    Some(SocketAddr::new(select_pasv_ip(ipv4, control_peer), port))
 }
 
 fn build_remote_entry(
@@ -1209,16 +1289,45 @@ fn month_abbr_to_num(mon: &str) -> Option<u32> {
     }
 }
 
+/// Clock skew tolerated before a timestamped `ls` entry counts as "in the future".
+///
+/// `ls` only prints a time (instead of a year) for entries within roughly the last six
+/// months, so such an entry is never meaningfully ahead of `now`; a day of slack absorbs
+/// servers whose clocks run slightly fast without misdating genuinely recent files.
+const UNIX_LS_FUTURE_GRACE_SECS: i64 = 24 * 60 * 60;
+
 fn parse_unix_ls_date(mon: &str, day: &str, year_or_time: &str) -> Option<i64> {
+    parse_unix_ls_date_at(mon, day, year_or_time, Utc::now())
+}
+
+/// Resolves an `ls` date field against an explicit `now`, which makes the year rollover
+/// testable. See [`parse_unix_ls_date`] for the `now = Utc::now()` entry point.
+fn parse_unix_ls_date_at(
+    mon: &str,
+    day: &str,
+    year_or_time: &str,
+    now: DateTime<Utc>,
+) -> Option<i64> {
     let month = month_abbr_to_num(mon)?;
     let day_num: u32 = day.trim_end_matches('.').parse().ok()?;
     if let Some((hh_s, mm_s)) = year_or_time.split_once(':') {
         let hh: u32 = hh_s.parse().ok()?;
         let mm: u32 = mm_s.parse().ok()?;
-        let year = Utc::now().year();
-        let date = NaiveDate::from_ymd_opt(year, month, day_num)?;
         let time = NaiveTime::from_hms_opt(hh, mm, 0)?;
-        Some(NaiveDateTime::new(date, time).and_utc().timestamp())
+        let now_ts = now.timestamp();
+        let monthday = |year: i32| {
+            NaiveDate::from_ymd_opt(year, month, day_num)
+                .map(|date| NaiveDateTime::new(date, time).and_utc().timestamp())
+        };
+        // No year in the listing: take the most recent past occurrence. Around New Year a
+        // December entry seen in January therefore belongs to the *previous* year.
+        let ts = match monthday(now.year()) {
+            Some(ts) if ts <= now_ts.saturating_add(UNIX_LS_FUTURE_GRACE_SECS) => ts,
+            // Either the date is ahead of `now` (a January listing of a December entry, or a
+            // server clock slightly fast) or it cannot exist in `now.year()` (February 29th).
+            _ => monthday(now.year() - 1)?,
+        };
+        Some(ts)
     } else {
         let year: i32 = year_or_time.parse().ok()?;
         let date = NaiveDate::from_ymd_opt(year, month, day_num)?;
@@ -1227,14 +1336,42 @@ fn parse_unix_ls_date(mon: &str, day: &str, year_or_time: &str) -> Option<i64> {
     }
 }
 
+/// Advances `from` past ASCII whitespace in `s` and returns the new index.
+fn skip_whitespace(s: &str, from: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut idx = from.min(bytes.len());
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+/// Returns the whitespace-delimited field starting at or after `from`, together with its
+/// byte range, so a caller can continue scanning after it.
+fn next_field(s: &str, from: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let start = skip_whitespace(s, from);
+    if start >= bytes.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    Some((&s[start..end], end))
+}
+
 /// Parses DOS/IIS FTP `LIST` lines (`12-03-25  08:42AM       <DIR>          logs` or size).
+///
+/// The name is whatever follows the third field (date, time, size-or-`<DIR>`), found by
+/// walking those fields left to right. Searching for the size text instead would match
+/// digits inside the time (`08:42AM` contains `42`) and corrupt the parsed name.
 #[must_use]
 pub fn parse_dos_list_line(line: &str, base: &RemoteVirtualPath) -> Option<FileEntry> {
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-    let mut parts = trimmed.split_whitespace();
-    let date_s = parts.next()?;
-    let _time_s = parts.next()?;
-    let size_or_dir = parts.next()?;
+    let (date_s, after_date) = next_field(trimmed, 0)?;
+    let (_time_s, after_time) = next_field(trimmed, after_date)?;
+    let (size_or_dir, after_size) = next_field(trimmed, after_time)?;
     if !date_s.contains('-') && !date_s.contains('/') {
         return None;
     }
@@ -1245,8 +1382,7 @@ pub fn parse_dos_list_line(line: &str, base: &RemoteVirtualPath) -> Option<FileE
         (FileKind::File, size_or_dir.parse::<u64>().ok()?)
     };
 
-    let marker_idx = trimmed.find(size_or_dir)? + size_or_dir.len();
-    let name = trimmed[marker_idx..].trim_start();
+    let name = &trimmed[skip_whitespace(trimmed, after_size)..];
     build_remote_entry(base, name, kind, size, None)
 }
 
@@ -1254,6 +1390,7 @@ pub fn parse_dos_list_line(line: &str, base: &RemoteVirtualPath) -> Option<FileE
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
     use tokio::net::TcpListener;
 
     #[test]
@@ -1563,5 +1700,147 @@ mod tests {
         );
         assert_eq!(cleanup, "rm -- \"/folder/.onyx-upload-test.part\"\n");
         assert!(sftp_upload_commands(local, "/", ".onyx-upload-test.part").is_err());
+    }
+
+    #[test]
+    fn dos_list_name_starts_after_the_date_time_and_size_fields() {
+        let base = RemoteVirtualPath::parse_str("ftp://files.local/pub").unwrap();
+
+        // `42` also occurs inside the time `08:42AM`, so the name must come from field positions.
+        let file = parse_dos_list_line("12-03-25  08:42AM   42 index.html", &base).unwrap();
+        assert_eq!(file.name, "index.html");
+        assert_eq!(file.size, 42);
+        assert!(!file.is_dir());
+
+        let dir =
+            parse_dos_list_line("12-03-25  08:42AM       <DIR>          logs", &base).unwrap();
+        assert_eq!(dir.name, "logs");
+        assert!(dir.is_dir());
+        assert_eq!(dir.size, 0);
+
+        let spaced = parse_dos_list_line(
+            "12-03-25  08:42AM   1048576 quarterly report 2025.txt",
+            &base,
+        )
+        .unwrap();
+        assert_eq!(spaced.name, "quarterly report 2025.txt");
+        assert_eq!(spaced.size, 1_048_576);
+
+        // A name that repeats the size text still starts after the size field.
+        let repeated = parse_dos_list_line("12-03-25  08:42AM   42 42 copy.txt", &base).unwrap();
+        assert_eq!(repeated.name, "42 copy.txt");
+
+        // A line without the full date/time/size triple is rejected rather than misparsed.
+        assert!(parse_dos_list_line("12-03-25  08:42AM", &base).is_none());
+        assert!(parse_dos_list_line("total 12 08:42AM nope", &base).is_none());
+    }
+
+    #[test]
+    fn unix_ls_date_without_a_year_resolves_to_the_most_recent_past_occurrence() {
+        let at = |y: i32, m: u32, d: u32, hh: u32, mm: u32| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(hh, mm, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        let now = NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap()
+            .and_utc();
+
+        // Early January: December entries belong to the previous year, not the current one.
+        assert_eq!(
+            parse_unix_ls_date_at("Dec", "31", "23:30", now),
+            Some(at(2025, 12, 31, 23, 30))
+        );
+        assert_eq!(
+            parse_unix_ls_date_at("Dec", "3", "10:30", now),
+            Some(at(2025, 12, 3, 10, 30))
+        );
+        // Yesterday and today stay in the current year.
+        assert_eq!(
+            parse_unix_ls_date_at("Jan", "1", "08:00", now),
+            Some(at(2026, 1, 1, 8, 0))
+        );
+        assert_eq!(
+            parse_unix_ls_date_at("Jan", "2", "09:00", now),
+            Some(at(2026, 1, 2, 9, 0))
+        );
+        // Later in the year a same-day entry is not rolled back a year.
+        let june = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(11, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(
+            parse_unix_ls_date_at("Jun", "15", "10:00", june),
+            Some(at(2026, 6, 15, 10, 0))
+        );
+        // A leap day resolves against the year that actually has one.
+        let after_leap_year = NaiveDate::from_ymd_opt(2025, 1, 10)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(
+            parse_unix_ls_date_at("Feb", "29", "10:00", after_leap_year),
+            Some(at(2024, 2, 29, 10, 0))
+        );
+        // Explicit years are reported as written.
+        assert_eq!(
+            parse_unix_ls_date_at("Dec", "31", "2024", now),
+            Some(at(2024, 12, 31, 0, 0))
+        );
+    }
+
+    #[test]
+    fn pasv_data_address_falls_back_to_the_control_peer_on_mismatch() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+        // Advertised address equals the control peer: it is used as-is.
+        assert_eq!(select_pasv_ip(Ipv4Addr::new(10, 0, 0, 5), peer), peer);
+        // A third-party address would let the server bounce the transfer elsewhere.
+        assert_eq!(select_pasv_ip(Ipv4Addr::new(203, 0, 113, 9), peer), peer);
+        // Unspecified addresses are not an address match either.
+        assert_eq!(select_pasv_ip(Ipv4Addr::UNSPECIFIED, peer), peer);
+        // An IPv6 control peer cannot be compared with an IPv4 advertisement.
+        let v6_peer = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        assert_eq!(select_pasv_ip(Ipv4Addr::new(10, 0, 0, 5), v6_peer), v6_peer);
+
+        // The port still comes from the reply, only the address is pinned to the control peer.
+        assert_eq!(
+            parse_pasv_addr("227 Entering Passive Mode (203,0,113,9,19,137).", peer),
+            Some(SocketAddr::new(peer, 5001))
+        );
+    }
+
+    #[test]
+    fn ftp_temp_file_is_removed_unless_the_download_completed() {
+        let dir = TempDir::new().unwrap();
+
+        let abandoned = dir.path().join(".onyx_ftp_tmp_7_1");
+        std::fs::write(&abandoned, b"partial").unwrap();
+        {
+            let guard = FtpTempFile::new(abandoned.clone());
+            assert_eq!(guard.path(), abandoned.as_path());
+        }
+        assert!(
+            !abandoned.exists(),
+            "a dropped download must not leave its temp file behind"
+        );
+
+        let completed = dir.path().join(".onyx_ftp_tmp_7_2");
+        std::fs::write(&completed, b"complete").unwrap();
+        {
+            let mut guard = FtpTempFile::new(completed.clone());
+            guard.disarm();
+        }
+        assert!(
+            completed.exists(),
+            "a temp file renamed into place is left alone"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use onyx_core::{OnyxError, OnyxResult};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
@@ -16,6 +16,55 @@ pub const DEFAULT_DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WatchEvent {
     pub path: PathBuf,
+    /// `true` when the watcher could not enumerate what changed — the OS queue overflowed, the
+    /// backend asked for a rescan, or it reported an error — so the directory must be re-read
+    /// from the filesystem instead of applying the change incrementally.
+    pub needs_rescan: bool,
+}
+
+impl WatchEvent {
+    /// A change that the consumer can apply to what it already shows.
+    fn changed(path: PathBuf) -> Self {
+        Self {
+            path,
+            needs_rescan: false,
+        }
+    }
+
+    /// A change the consumer cannot enumerate on its own, so it re-reads `path`.
+    fn rescan(path: PathBuf) -> Self {
+        Self {
+            path,
+            needs_rescan: true,
+        }
+    }
+}
+
+/// Pre-debounce signal: whether a path changed in a way the consumer can enumerate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawWatchSignal {
+    /// The backend named the entries that changed.
+    Changed,
+    /// Events were dropped, so the whole directory has to be re-read.
+    Rescan,
+}
+
+impl RawWatchSignal {
+    /// Combines two signals for one path. A rescan implies a change, never the reverse.
+    fn merge(self, other: Self) -> Self {
+        if self == Self::Rescan || other == Self::Rescan {
+            Self::Rescan
+        } else {
+            Self::Changed
+        }
+    }
+
+    fn into_event(self, path: PathBuf) -> WatchEvent {
+        match self {
+            Self::Changed => WatchEvent::changed(path),
+            Self::Rescan => WatchEvent::rescan(path),
+        }
+    }
 }
 
 /// Watches one or more directories and emits debounced [`WatchEvent`] notifications.
@@ -34,23 +83,25 @@ impl DirectoryWatcher {
 
     /// Creates a `DirectoryWatcher` with a custom debounce interval.
     pub fn with_debounce(tx: UnboundedSender<WatchEvent>, debounce: Duration) -> OnyxResult<Self> {
-        let (raw_tx, raw_rx) = std_mpsc::channel::<PathBuf>();
+        let (raw_tx, raw_rx) = std_mpsc::channel::<(PathBuf, RawWatchSignal)>();
         let watched = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
         let watched_for_cb = Arc::clone(&watched);
 
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
             Ok(event) => {
-                let watched_snapshot: Vec<PathBuf> = {
-                    let guard = lock_unpoisoned(&watched_for_cb);
-                    guard.iter().cloned().collect()
-                };
-                for event_path in event.paths {
-                    let resolved = resolve_watched_dir(&event_path, &watched_snapshot);
-                    let _ = raw_tx.send(resolved);
+                let watched_snapshot = watched_snapshot(&watched_for_cb);
+                for (path, signal) in classify_event(&event, &watched_snapshot) {
+                    let _ = raw_tx.send((path, signal));
                 }
             }
             Err(err) => {
-                warn!(error = %err, "Filesystem watcher error");
+                // An OS-level watcher error is how a queue overflow surfaces during a large copy
+                // or delete storm: events were dropped, so the consumer cannot patch what it
+                // shows and must re-read every watched directory.
+                warn!(error = %err, "Filesystem watcher error; requesting a directory rescan");
+                for dir in watched_snapshot(&watched_for_cb) {
+                    let _ = raw_tx.send((dir, RawWatchSignal::Rescan));
+                }
             }
         })
         .map_err(|err| OnyxError::OperationFailed {
@@ -192,15 +243,53 @@ fn resolve_watched_dir(event_path: &Path, watched_dirs: &[PathBuf]) -> PathBuf {
         .unwrap_or_else(|| event_path.to_path_buf())
 }
 
+/// Copies the current watch set so the notify callback does not hold the lock.
+fn watched_snapshot(watched: &Mutex<HashSet<PathBuf>>) -> Vec<PathBuf> {
+    let guard = lock_unpoisoned(watched);
+    guard.iter().cloned().collect()
+}
+
+/// Maps one raw notify event onto the signals sent to consumers.
+///
+/// A backend that lost events reports either [`notify::event::Flag::Rescan`] or an error; both
+/// mean the individual entries are unknown, so the affected directory is classified as needing a
+/// rescan. Each watched directory appears at most once, keeping the strongest signal for it.
+fn classify_event(event: &Event, watched_dirs: &[PathBuf]) -> Vec<(PathBuf, RawWatchSignal)> {
+    let signal = if event.need_rescan() {
+        RawWatchSignal::Rescan
+    } else {
+        RawWatchSignal::Changed
+    };
+
+    let mut out: Vec<(PathBuf, RawWatchSignal)> = Vec::with_capacity(event.paths.len());
+    for event_path in &event.paths {
+        let resolved = resolve_watched_dir(event_path, watched_dirs);
+        match out.iter_mut().find(|(dir, _)| dir == &resolved) {
+            Some((_, existing)) => *existing = existing.merge(signal),
+            None => out.push((resolved, signal)),
+        }
+    }
+    // A rescan may be flagged without naming a path; every watched directory is stale then.
+    if out.is_empty() && signal == RawWatchSignal::Rescan {
+        out.extend(
+            watched_dirs
+                .iter()
+                .cloned()
+                .map(|dir| (dir, RawWatchSignal::Rescan)),
+        );
+    }
+    out
+}
+
 fn run_debounce_loop(
-    raw_rx: std_mpsc::Receiver<PathBuf>,
+    raw_rx: std_mpsc::Receiver<(PathBuf, RawWatchSignal)>,
     tx: UnboundedSender<WatchEvent>,
     debounce: Duration,
 ) {
-    let mut pending = HashSet::<PathBuf>::new();
+    let mut pending = HashMap::<PathBuf, RawWatchSignal>::new();
 
-    while let Ok(first) = raw_rx.recv() {
-        pending.insert(first);
+    while let Ok((first, signal)) = raw_rx.recv() {
+        pending.insert(first, signal);
         let deadline = Instant::now() + debounce;
 
         loop {
@@ -209,21 +298,24 @@ fn run_debounce_loop(
                 break;
             }
             match raw_rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok(path) => {
-                    pending.insert(path);
+                Ok((path, signal)) => {
+                    pending
+                        .entry(path)
+                        .and_modify(|existing| *existing = existing.merge(signal))
+                        .or_insert(signal);
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                    for path in pending.drain() {
-                        let _ = tx.send(WatchEvent { path });
+                    for (path, signal) in pending.drain() {
+                        let _ = tx.send(signal.into_event(path));
                     }
                     return;
                 }
             }
         }
 
-        for path in pending.drain() {
-            if tx.send(WatchEvent { path }).is_err() {
+        for (path, signal) in pending.drain() {
+            if tx.send(signal.into_event(path)).is_err() {
                 return;
             }
         }
@@ -238,6 +330,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use notify::event::{EventKind, Flag};
     use std::fs;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -261,6 +354,10 @@ mod tests {
             .expect("timed out waiting for watch event")
             .expect("watcher channel closed unexpectedly");
         assert_eq!(event.path, dir_a.path());
+        assert!(
+            !event.needs_rescan,
+            "an ordinary write must not ask for a full rescan"
+        );
 
         // Switch to dir_b and verify events come from dir_b.
         watcher.switch_path(dir_b.path()).unwrap();
@@ -277,5 +374,77 @@ mod tests {
         assert_eq!(event_b.path, dir_b.path());
 
         drop(watcher);
+    }
+
+    #[test]
+    fn rescan_flagged_and_plain_events_classify_separately() {
+        let dir = TempDir::new().unwrap();
+        let watched = vec![dir.path().to_path_buf()];
+
+        let plain = Event::new(EventKind::Any).add_path(dir.path().join("one.txt"));
+        assert_eq!(
+            classify_event(&plain, &watched),
+            vec![(dir.path().to_path_buf(), RawWatchSignal::Changed)]
+        );
+
+        // A backend that lost events sets `Flag::Rescan`, so the folder must be re-read.
+        let overflow = Event::new(EventKind::Any)
+            .add_path(dir.path().to_path_buf())
+            .set_flag(Flag::Rescan);
+        let classified = classify_event(&overflow, &watched);
+        assert_eq!(
+            classified,
+            vec![(dir.path().to_path_buf(), RawWatchSignal::Rescan)]
+        );
+        assert_eq!(
+            classified
+                .into_iter()
+                .map(|(path, signal)| signal.into_event(path))
+                .collect::<Vec<_>>(),
+            vec![WatchEvent {
+                path: dir.path().to_path_buf(),
+                needs_rescan: true,
+            }]
+        );
+
+        // Several paths in one directory collapse into a single rescan signal.
+        let mixed = Event::new(EventKind::Any)
+            .add_path(dir.path().join("a.txt"))
+            .add_path(dir.path().join("b.txt"))
+            .set_flag(Flag::Rescan);
+        assert_eq!(
+            classify_event(&mixed, &watched),
+            vec![(dir.path().to_path_buf(), RawWatchSignal::Rescan)]
+        );
+
+        // A rescan flagged without a path still marks every watched directory as stale.
+        let pathless = Event::new(EventKind::Any).set_flag(Flag::Rescan);
+        assert_eq!(
+            classify_event(&pathless, &watched),
+            vec![(dir.path().to_path_buf(), RawWatchSignal::Rescan)]
+        );
+        // Whereas a pathless ordinary event carries no directory and is ignored.
+        assert!(classify_event(&Event::new(EventKind::Any), &watched).is_empty());
+    }
+
+    #[test]
+    fn debounce_promotes_a_change_to_a_rescan_for_the_same_directory() {
+        let dir = PathBuf::from("watched");
+        let (raw_tx, raw_rx) = std_mpsc::channel();
+        raw_tx.send((dir.clone(), RawWatchSignal::Changed)).unwrap();
+        raw_tx.send((dir.clone(), RawWatchSignal::Rescan)).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle =
+            thread::spawn(move || run_debounce_loop(raw_rx, tx, Duration::from_millis(10)));
+
+        let event = rx.blocking_recv().expect("a debounced watch event");
+        assert_eq!(event.path, dir);
+        assert!(event.needs_rescan, "the rescan signal must win the merge");
+
+        // Dropping the raw sender ends the loop, which closes the event channel.
+        drop(raw_tx);
+        assert!(rx.blocking_recv().is_none());
+        handle.join().unwrap();
     }
 }

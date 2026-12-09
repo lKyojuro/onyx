@@ -222,6 +222,7 @@ impl RemoteVirtualPath {
     ) -> Option<Self> {
         let host = host.into().trim().to_string();
         if host.is_empty()
+            || host.starts_with('-')
             || host.contains('/')
             || host.contains('\\')
             || host.chars().any(char::is_whitespace)
@@ -229,9 +230,14 @@ impl RemoteVirtualPath {
         {
             return None;
         }
-        let clean_user = username
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty() && !u.chars().any(char::is_control));
+        // A leading '-' or an '@' would be reinterpreted by the OpenSSH client as an option or
+        // split the `user@host` destination, so such user names are rejected rather than escaped.
+        let clean_user = username.map(|u| u.trim().to_string()).filter(|u| {
+            !u.is_empty()
+                && !u.starts_with('-')
+                && !u.contains('@')
+                && !u.chars().any(char::is_control)
+        });
         let port = match port {
             Some(0) | None => protocol.default_port(),
             Some(p) => p,
@@ -476,6 +482,23 @@ pub fn normalize_display_path(path: &Path) -> String {
     }
 }
 
+/// Strips `prefix` from `path` ASCII-case-insensitively, returning the remainder.
+///
+/// Full-path prefix checks in the UI compare two independently normalized display strings,
+/// so the byte length of `prefix` can land in the middle of a multi-byte character of `path`.
+/// Slicing there would panic; this helper bails out instead, which is correct because a byte
+/// prefix that is not a character boundary cannot be a real prefix.
+#[must_use]
+pub fn strip_prefix_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path.len() <= prefix.len() {
+        return None;
+    }
+    if !path.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    path.get(prefix.len()..)
+}
+
 /// Converts a path into a Windows extended-length path (`\\?\...` or `\\?\UNC\...`)
 /// when needed to safely handle paths longer than `MAX_PATH` (260 chars).
 #[must_use]
@@ -484,11 +507,13 @@ pub fn to_extended_length_path(path: &Path) -> PathBuf {
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
         return path.to_path_buf();
     }
-    if let Some(unc) = raw.strip_prefix(r"\\") {
+    // Extended-length paths are handed to Win32 verbatim, so a `/` left in place is not a
+    // separator there. Normalize first, then decide between the UNC and drive forms.
+    let cleaned = raw.replace('/', r"\");
+    if let Some(unc) = cleaned.strip_prefix(r"\\") {
         return PathBuf::from(format!(r"\\?\UNC\{unc}"));
     }
-    if raw.len() >= 248 && path.is_absolute() {
-        let cleaned = raw.replace('/', r"\");
+    if cleaned.len() >= 248 && path.is_absolute() {
         return PathBuf::from(format!(r"\\?\{cleaned}"));
     }
     path.to_path_buf()
@@ -684,6 +709,70 @@ pub fn populate_type_label(entry: &mut FileEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_strip_matches_ascii_case_insensitively() {
+        assert_eq!(
+            strip_prefix_ignore_ascii_case(r"c:\Users\me\docs", r"C:\users\ME"),
+            Some(r"\docs")
+        );
+        assert_eq!(
+            strip_prefix_ignore_ascii_case(r"C:\Users\me", r"C:\Users\me"),
+            None
+        );
+        assert_eq!(
+            strip_prefix_ignore_ascii_case(r"C:\Users", r"D:\Users"),
+            None
+        );
+    }
+
+    #[test]
+    fn prefix_strip_never_slices_inside_a_code_point() {
+        // `C:\Ü` is five bytes; index five falls inside the second `Ö`, which used to panic
+        // when the prefix length was applied to an unrelated path.
+        assert_eq!(strip_prefix_ignore_ascii_case(r"C:\ÖÖx", r"C:\Ü"), None);
+        assert_eq!(
+            strip_prefix_ignore_ascii_case(r"c:\Ünicode\sub", r"C:\Ü"),
+            Some(r"nicode\sub")
+        );
+    }
+
+    #[test]
+    fn extended_length_path_handles_forward_slash_unc_and_long_paths() {
+        assert_eq!(
+            to_extended_length_path(Path::new("//server/share/ünïcode")),
+            PathBuf::from(r"\\?\UNC\server\share\ünïcode")
+        );
+        assert_eq!(
+            to_extended_length_path(Path::new(r"\\server\share\dir")),
+            PathBuf::from(r"\\?\UNC\server\share\dir")
+        );
+        let long_forward_slash = PathBuf::from(format!("C:/{}", "a".repeat(260)));
+        let extended = to_extended_length_path(&long_forward_slash);
+        assert!(extended.to_string_lossy().starts_with(r"\\?\C:\aaaa"));
+        assert!(!extended.to_string_lossy().contains('/'));
+    }
+
+    #[test]
+    fn remote_virtual_path_rejects_option_like_hosts_and_users() {
+        assert!(
+            RemoteVirtualPath::new(RemoteProtocol::Sftp, None, "-oProxyCommand=calc", None, "/")
+                .is_none()
+        );
+        assert!(RemoteVirtualPath::parse_str("sftp://-oProxyCommand=calc/").is_none());
+        let with_bad_user = RemoteVirtualPath::new(
+            RemoteProtocol::Sftp,
+            Some("-x".to_string()),
+            "host",
+            None,
+            "/",
+        );
+        assert!(
+            with_bad_user
+                .as_ref()
+                .is_some_and(|v| v.username.is_none() && v.host == "host")
+        );
+    }
 
     #[test]
     fn display_path_strips_extended_prefixes() {

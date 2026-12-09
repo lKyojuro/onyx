@@ -45,7 +45,11 @@ impl KeyChord {
         }
     }
 
-    /// Parses a single key chord such as `"ctrl+shift+f"`, `"alt+p"`, `"f5"`, or `"g"`.
+    /// Parses a single key chord such as `"ctrl+shift+f"`, `"alt+p"`, `"f5"`, `"g"`, or `"ctrl++"`.
+    ///
+    /// A *trailing* `+` is the literal `+` key (`"+"` → `+`, `"ctrl++"` → `ctrl` + `+`,
+    /// `"shift++"` → `shift` + `+`). Empty tokens anywhere else stay invalid, so `"ctrl+"`,
+    /// `"+ctrl"` and `"++"` are rejected.
     #[must_use]
     pub fn parse(spec: &str) -> Option<Self> {
         let trimmed = spec.trim();
@@ -57,7 +61,19 @@ impl KeyChord {
         let mut shift = false;
         let mut key_part: Option<String> = None;
 
-        for raw in trimmed.split('+') {
+        let mut tokens: Vec<&str> = trimmed.split('+').collect();
+        // `"ctrl++"` splits into `["ctrl", "", ""]`: drop the trailing empty field, then the
+        // field that the literal `+` key itself produced. `"ctrl+"` only yields one trailing
+        // empty field and keeps no key, so it stays invalid.
+        if tokens.len() > 1 && tokens.last().is_some_and(|token| token.trim().is_empty()) {
+            tokens.pop();
+            if tokens.last().is_some_and(|token| token.trim().is_empty()) {
+                tokens.pop();
+                key_part = Some("+".to_string());
+            }
+        }
+
+        for raw in tokens {
             let token = raw.trim().to_ascii_lowercase();
             if token.is_empty() {
                 return None;
@@ -219,12 +235,20 @@ impl KeyBindingsConfig {
 
     /// Validates `spec` and stores a normalized binding override for `command_id`.
     ///
-    /// Returns `false` if `spec` is invalid.
+    /// Returns `false` if `spec` is invalid, or if the normalized sequence would shadow (or be
+    /// shadowed by) a binding owned by a *different* command: a sequence already bound to
+    /// another command id, or a chord that is the first half of another command's two-key
+    /// sequence (unreachable, because [`resolve`](Self::resolve) reports
+    /// [`KeyMatch::PrefixPending`] first). Re-setting a command to its own current or default
+    /// sequence is never a conflict and returns `true`.
     pub fn set_override(&mut self, command_id: impl Into<String>, spec: impl AsRef<str>) -> bool {
         let Some(seq) = KeySequence::parse(spec.as_ref()) else {
             return false;
         };
         let command_id = command_id.into();
+        if self.conflicting_owner(&command_id, &seq).is_some() {
+            return false;
+        }
         let normalized = seq.to_spec();
         if DEFAULT_KEYBINDINGS
             .iter()
@@ -278,6 +302,25 @@ impl KeyBindingsConfig {
         } else {
             KeyMatch::NoMatch
         }
+    }
+
+    /// Returns the id of a different command that `seq` would collide with, honouring overrides.
+    ///
+    /// Two bindings collide when they share the same full sequence, or when one of them is a
+    /// single chord that is also the first chord of the other's two-key sequence: both cases
+    /// make one of the two commands unreachable (either silently by `BTreeMap` order, or because
+    /// [`resolve`](Self::resolve) prefers [`KeyMatch::PrefixPending`]).
+    fn conflicting_owner(&self, command_id: &str, seq: &KeySequence) -> Option<String> {
+        let normalized = seq.to_spec();
+        self.all_effective_bindings()
+            .into_iter()
+            .find(|(id, existing)| {
+                id != command_id
+                    && (existing.to_spec() == normalized
+                        || (existing.first == seq.first
+                            && existing.second.is_none() != seq.second.is_none()))
+            })
+            .map(|(id, _)| id)
     }
 
     fn all_effective_bindings(&self) -> Vec<(String, KeySequence)> {
@@ -403,6 +446,85 @@ mod tests {
                 .effective_label("toggle-flatten")
                 .as_deref(),
             Some("Alt+F")
+        );
+    }
+
+    #[test]
+    fn parses_literal_plus_key_only_as_a_trailing_segment() {
+        let ctrl_plus = KeyChord::parse("ctrl++").unwrap();
+        assert_eq!(ctrl_plus, KeyChord::new(true, false, false, "+"));
+        assert_eq!(ctrl_plus.to_spec(), "ctrl++");
+        assert_eq!(ctrl_plus.display_label(), "Ctrl++");
+
+        assert_eq!(
+            KeyChord::parse("+").unwrap(),
+            KeyChord::new(false, false, false, "+")
+        );
+        assert_eq!(
+            KeyChord::parse("shift++").unwrap(),
+            KeyChord::new(false, false, true, "+")
+        );
+        assert_eq!(
+            KeyChord::parse("ctrl+shift++").unwrap().to_spec(),
+            "ctrl+shift++"
+        );
+        assert_eq!(KeyChord::parse(" ctrl + + ").unwrap(), ctrl_plus);
+
+        // Empty tokens anywhere else stay invalid.
+        assert!(KeyChord::parse("ctrl+").is_none());
+        assert!(KeyChord::parse("+ctrl").is_none());
+        assert!(KeyChord::parse("++").is_none());
+        assert!(KeyChord::parse("ctrl+++").is_none());
+        assert!(KeySequence::parse("ctrl+").is_none());
+        assert!(KeySequence::parse("ctrl++").is_some());
+
+        // The literal '+' round-trips through a two-key sequence as well.
+        let seq = KeySequence::parse("ctrl++ g").unwrap();
+        assert_eq!(seq.to_spec(), "ctrl++ g");
+        assert_eq!(seq.first.key, "+");
+        assert_eq!(seq.display_label(), "Ctrl++ G");
+    }
+
+    #[test]
+    fn set_override_rejects_sequences_owned_by_another_command() {
+        let mut kb = KeyBindingsConfig::default();
+
+        // Exact duplicate of another command's default binding.
+        assert!(!kb.set_override("go-home", "ctrl+shift+f")); // owned by toggle-flatten
+        assert!(kb.overrides.is_empty());
+        assert_eq!(kb.effective_label("go-home").as_deref(), Some("G H"));
+
+        // A single chord that is the first half of another command's two-key sequence.
+        assert!(!kb.set_override("preview", "g"));
+        // ... and another command's full two-key sequence.
+        assert!(!kb.set_override("preview", "g h"));
+
+        // A two-key sequence whose first chord is bound on its own would shadow that command.
+        assert!(!kb.set_override("dual", "alt+p t")); // `preview` owns `alt+p`
+
+        // Sibling prefixes and unused chords are still accepted.
+        assert!(kb.set_override("go-bottom", "g b"));
+        assert!(kb.set_override("preview", "alt+o"));
+        assert_eq!(kb.effective_label("go-bottom").as_deref(), Some("G B"));
+        assert_eq!(kb.effective_label("preview").as_deref(), Some("Alt+O"));
+
+        // Re-setting a command to its own default still succeeds and drops the override.
+        assert!(kb.set_override("go-bottom", "shift+g"));
+        assert!(!kb.overrides.contains_key("go-bottom"));
+        // Re-setting a command to its own current override keeps it.
+        assert!(kb.set_override("preview", "alt+o"));
+        assert_eq!(kb.effective_label("preview").as_deref(), Some("Alt+O"));
+
+        // Ownership is checked against overrides, not just defaults.
+        assert!(kb.set_override("dual", "alt+p t")); // alt+p was released above
+        assert!(!kb.set_override("redo", "alt+p t"));
+
+        kb.reset_all();
+        assert!(kb.set_override("toggle-flatten", "alt+f"));
+        assert!(kb.set_override("go-home", "ctrl+shift+f"));
+        assert_eq!(
+            kb.effective_label("go-home").as_deref(),
+            Some("Ctrl+Shift+F")
         );
     }
 }
