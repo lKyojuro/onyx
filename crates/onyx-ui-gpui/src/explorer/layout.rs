@@ -758,7 +758,9 @@ impl OnyxExplorer {
         let key = normalize_folder_key(&path);
         let removed = self.folder_views.remove(&key).is_some();
         self.apply_resolved_view_for(pane, &path);
-        self.apply_filter_and_sort();
+        // The rows of the resolved view are installed by the worker; the thumbnails it queues
+        // land with them.
+        self.request_view_refresh_now(cx);
         if self.pane_view_mode(pane) == ViewMode::Grid {
             self.queue_thumbnails(cx);
         } else {

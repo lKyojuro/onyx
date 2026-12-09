@@ -381,7 +381,9 @@ impl OnyxExplorer {
             return;
         }
         self.extension_filter = normalized;
-        self.apply_filter_and_sort_preserving_selection();
+        // The filtered rows are built on a worker; the selection is restored by path when they
+        // land, so a chip click no longer clones and sorts the folder on the UI thread.
+        self.request_view_refresh_now(cx);
         cx.notify();
     }
 

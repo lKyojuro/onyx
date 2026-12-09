@@ -647,10 +647,12 @@ impl OnyxExplorer {
                 self.tree_state.set_root(path.clone(), cached.clone());
             }
             self.all_entries = cached;
-            self.apply_filter_and_sort();
-            self.apply_pending_selection(cx);
-            self.queue_entry_icons(cx);
-            self.queue_thumbnails(cx);
+            // The cached rows are filtered and ordered on a worker now; the pending selection,
+            // the icons and the thumbnails come from the completion below.
+            self.request_view_refresh_now_with(
+                view_state::ViewRefreshFollow::installed_listing(),
+                cx,
+            );
         } else if use_cache {
             if !same_root {
                 self.tree_state.set_root(path.clone(), Vec::new());
@@ -762,8 +764,6 @@ impl OnyxExplorer {
                         } else {
                             explorer.tree_state.set_root(path, entries.clone());
                         }
-                        let captured_selection = is_same_dir_reload
-                            .then(|| explorer.capture_pane_selection_paths(PaneId::Primary));
                         explorer.all_entries = entries;
                         explorer.error_message = None;
                         if flatten_active {
@@ -774,20 +774,16 @@ impl OnyxExplorer {
                                 format!("Flattened: {total} items")
                             });
                         }
-                        explorer.apply_filter_and_sort();
+                        // The listing is filtered and ordered on a worker; the selection it
+                        // captured is restored by path, and the folder-size scan, the tags, the
+                        // icons, the thumbnails and the preview follow in the completion.
+                        explorer.request_view_refresh_now_with(
+                            view_state::ViewRefreshFollow::folder_listing(PaneId::Primary),
+                            cx,
+                        );
                         if kept_root && !use_cache && !flatten_active {
                             explorer.refresh_expanded_tree_subtrees(PaneId::Primary, cx);
                         }
-                        if let Some(captured) = captured_selection {
-                            explorer.restore_selection_preserving_lead(PaneId::Primary, captured);
-                            explorer.retain_inline_rename_if_present(PaneId::Primary);
-                        }
-                        explorer.apply_pending_selection(cx);
-                        explorer.queue_entry_icons(cx);
-                        explorer.queue_folder_sizes(cx);
-                        explorer.queue_thumbnails(cx);
-                        explorer.refresh_tags_for_visible_entries(cx);
-                        explorer.update_preview(cx);
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -1075,10 +1071,10 @@ impl OnyxExplorer {
                     .set_root(path.clone(), cached.clone());
             }
             self.secondary.all_entries = cached;
-            self.apply_filter_and_sort();
-            self.apply_secondary_pending_selection(cx);
-            self.queue_entry_icons(cx);
-            self.queue_thumbnails(cx);
+            self.request_view_refresh_now_with(
+                view_state::ViewRefreshFollow::installed_listing(),
+                cx,
+            );
         } else if use_cache {
             if !same_root {
                 self.secondary.tree_state.set_root(path.clone(), Vec::new());
@@ -1173,24 +1169,15 @@ impl OnyxExplorer {
                                 .tree_state
                                 .set_root(path, entries.clone());
                         }
-                        let captured_selection = is_same_dir_reload
-                            .then(|| explorer.capture_pane_selection_paths(PaneId::Secondary));
                         explorer.secondary.all_entries = entries;
                         explorer.secondary.error_message = None;
-                        explorer.apply_filter_and_sort();
+                        explorer.request_view_refresh_now_with(
+                            view_state::ViewRefreshFollow::folder_listing(PaneId::Secondary),
+                            cx,
+                        );
                         if kept_root && !use_cache {
                             explorer.refresh_expanded_tree_subtrees(PaneId::Secondary, cx);
                         }
-                        if let Some(captured) = captured_selection {
-                            explorer.restore_selection_preserving_lead(PaneId::Secondary, captured);
-                            explorer.retain_inline_rename_if_present(PaneId::Secondary);
-                        }
-                        explorer.apply_secondary_pending_selection(cx);
-                        explorer.queue_entry_icons(cx);
-                        explorer.queue_folder_sizes_for(PaneId::Secondary, cx);
-                        explorer.queue_thumbnails(cx);
-                        explorer.refresh_tags_for_visible_entries(cx);
-                        explorer.update_preview(cx);
                     }
                     Err(err) => {
                         let msg = err.to_string();

@@ -255,15 +255,12 @@ impl OnyxExplorer {
                 self.recycle_bin_has_items = !self.recycle_items.is_empty();
                 self.all_entries = self.recycle_items.iter().map(recycle_bin_row).collect();
                 self.error_message = None;
-                self.apply_filter_and_sort();
-                if self.entries.is_empty() {
-                    self.clear_pane_selection(PaneId::Primary);
-                } else {
-                    self.set_single_selection(PaneId::Primary, 0);
-                }
-                self.refresh_recycle_bin_icons(cx);
-                self.queue_entry_icons(cx);
-                self.update_preview(cx);
+                // The rows are built on a worker; the Shell's own row icons, the first-row
+                // selection and the preview follow once they are installed.
+                self.request_view_refresh_now_with(
+                    view_state::ViewRefreshFollow::recycle_bin(),
+                    cx,
+                );
             }
             Err(err) => {
                 self.recycle_items.clear();

@@ -529,6 +529,8 @@ pub struct OnyxExplorer {
     pub(crate) flatten_mode: bool,
     pub(crate) flatten_truncated: bool,
     pub(crate) extension_filter: Option<String>,
+    /// Generation and cancellation of this window's off-thread filter-and-sort refresh.
+    view_refresh_gate: view_state::ViewRefreshGate,
     pub(crate) indexed_search: bool,
     /// Which source feeds the primary pane's list.
     pub(crate) list_mode: ListMode,
@@ -997,6 +999,7 @@ impl OnyxExplorer {
             flatten_mode: false,
             flatten_truncated: false,
             extension_filter: None,
+            view_refresh_gate: view_state::ViewRefreshGate::default(),
             indexed_search: false,
             list_mode: ListMode::Browse,
             search_run: SearchRun::default(),
@@ -1206,9 +1209,12 @@ impl OnyxExplorer {
                 self.all_entries = entries;
                 self.error_message = None;
                 self.is_loading = false;
-                self.apply_filter_and_sort();
-                self.queue_entry_icons(cx);
-                self.queue_thumbnails(cx);
+                // The rows are filtered and ordered on a worker; their icons and thumbnails
+                // follow once it has installed them.
+                self.request_view_refresh_now_with(
+                    view_state::ViewRefreshFollow::installed_listing(),
+                    cx,
+                );
             }
             Ok(Err(err)) => {
                 self.is_loading = false;
@@ -1236,12 +1242,13 @@ impl OnyxExplorer {
                                 explorer.tree_state.set_root(initial_path, entries.clone());
                                 explorer.all_entries = entries;
                                 explorer.error_message = None;
-                                explorer.apply_filter_and_sort();
-                                explorer.apply_pending_selection(cx);
-                                explorer.queue_entry_icons(cx);
-                                explorer.queue_folder_sizes(cx);
-                                explorer.queue_thumbnails(cx);
-                                explorer.update_preview(cx);
+                                // The first listing of the window: the worker installs the rows
+                                // and the completion runs the pending selection, the folder-size
+                                // scan, the icons, the thumbnails and the preview.
+                                explorer.request_view_refresh_now_with(
+                                    view_state::ViewRefreshFollow::first_listing(),
+                                    cx,
+                                );
                             }
                             Err(err) => {
                                 explorer.all_entries.clear();

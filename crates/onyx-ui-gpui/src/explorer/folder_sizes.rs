@@ -164,7 +164,9 @@ impl OnyxExplorer {
         }
 
         if any_cached {
-            self.apply_filter_and_sort();
+            // Only the cached sizes changed: the rows are re-ordered and re-sized on a worker,
+            // and no icon, thumbnail or preview work is restarted for it.
+            self.request_view_refresh_now_with(view_state::ViewRefreshFollow::sizes_update(), cx);
             cx.notify();
         }
 
@@ -230,7 +232,10 @@ impl OnyxExplorer {
                         }
                         explorer.folder_sizes.put(&path, cached);
                     }
-                    explorer.apply_filter_and_sort();
+                    explorer.request_view_refresh_now_with(
+                        view_state::ViewRefreshFollow::sizes_update(),
+                        cx,
+                    );
                     cx.notify();
                 });
             })
@@ -403,7 +408,10 @@ impl OnyxExplorer {
                                 entry.size = output.root.total_bytes;
                             }
                         }
-                        explorer.apply_filter_and_sort();
+                        explorer.request_view_refresh_now_with(
+                            view_state::ViewRefreshFollow::sizes_update(),
+                            cx,
+                        );
                     }
                     cx.notify();
                 });

@@ -287,11 +287,12 @@ impl OnyxExplorer {
                         sort_entries(&mut entries, explorer.sort_spec);
                         let total = entries.len();
                         explorer.all_entries = entries;
-                        explorer.apply_filter_and_sort();
-                        explorer.queue_entry_icons(cx);
-                        explorer.queue_thumbnails(cx);
-                        explorer.refresh_tags_for_visible_entries(cx);
-                        explorer.update_preview(cx);
+                        // The tagged rows are ordered on a worker; their icons, thumbnails and
+                        // tags follow once they are installed.
+                        explorer.request_view_refresh_now_with(
+                            view_state::ViewRefreshFollow::tag_list(),
+                            cx,
+                        );
                         explorer.status_message =
                             Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
                     }

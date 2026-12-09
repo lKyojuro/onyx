@@ -1,30 +1,32 @@
 use super::*;
-use gpui_kit::EntityId;
 use onyx_core::sort::compare_entries;
 use rayon::prelude::ParallelSliceMut;
-use std::sync::OnceLock;
 
 // ---- Off-thread filter and sort ----
 //
-// `apply_filter_and_sort` is the synchronous path: it clones `all_entries` and sorts the clone
-// on the caller's thread. The filter box used to call it from `InputEvent::Change`, so on a
-// 100k-entry folder every typed character paid for a full clone plus a serial sort on the UI
-// thread. The keystroke path now goes through [`OnyxExplorer::request_view_refresh`]:
+// Both panes' browse lists are filtered, overlaid with the cached folder sizes and ordered on a
+// worker. No path below clones or sorts a folder on the UI thread; every caller goes through
+// [`OnyxExplorer::request_view_refresh`] (typing in the filter box, debounced) or
+// [`OnyxExplorer::request_view_refresh_now`] and
+// [`OnyxExplorer::request_view_refresh_now_with`] (every other change, immediate):
 //
 // 1. the request opens the next generation of this window's [`ViewRefreshGate`] and cancels the
 //    job it supersedes;
-// 2. it waits out [`VIEW_REFRESH_DEBOUNCE`] on the background executor, so a burst of
-//    keystrokes collapses into the one run that is still current when the window closes;
+// 2. the typing path waits out [`VIEW_REFRESH_DEBOUNCE`] on the background executor, so a burst
+//    of keystrokes collapses into the one run that is still current when the window closes;
 // 3. the inputs are captured once, on the UI thread - the only copy a refresh makes;
 // 4. filtering, the folder-size overlay and the sort run on the blocking pool, with the Rayon
 //    sort above [`PARALLEL_SORT_THRESHOLD`] entries;
-// 5. the result arrives through `Entity::update` and is dropped unless its generation and its
-//    inputs are still the ones the panes show.
+// 5. the result arrives through `Entity::update`, is dropped unless its generation and its
+//    inputs are still the ones the panes show, and otherwise installs the lists and then runs
+//    the reads the site used to run by hand, in [`OnyxExplorer::finish_view_refresh`].
 //
-// The synchronous path stays as it is: it is the placeholder the panes keep showing while a run
-// is on its way, and it is what the callers that must have the new list in hand before they go on
-// (reload, folder sizes, tags, group-by and view-mode changes) still use. The filter box and the
-// column-header sort go through the async path below.
+// The lists on screen stay put until a result lands, which is what keeps the window responsive
+// while a large folder is re-ordered.
+//
+// `apply_filter_and_sort` and `apply_filter_and_sort_preserving_selection` are the synchronous
+// reference left in place for callers outside this module; no site inside the crate rebuilds a
+// list synchronously any more, and the worker build is tested against the first of them.
 
 /// Debounce window between the last keystroke in the filter box and the run that rebuilds both
 /// panes.
@@ -40,6 +42,9 @@ pub(super) const VIEW_REFRESH_DEBOUNCE: Duration = Duration::from_millis(90);
 const PARALLEL_SORT_THRESHOLD: usize = 2_048;
 
 /// Generation and cancellation of one window's filter-and-sort job.
+///
+/// A field of [`OnyxExplorer`], so a window's refreshes are tracked by that window alone: nothing
+/// is shared between windows, and no lookup stands between a request and its gate.
 ///
 /// The newest request owns the gate. Only its generation may reach the panes, and opening the
 /// next generation cancels the job before it, so a superseded run stops at its next checkpoint
@@ -69,32 +74,17 @@ impl ViewRefreshGate {
     }
 }
 
-/// Refresh gates of every window, keyed by the explorer entity that owns them.
-///
-/// The gate belongs on the explorer, but its field list lives in `explorer/mod.rs`, which this
-/// change does not own, so the gate sits beside the entity instead of inside it. An entry is
-/// created by the window's first refresh and kept for the process lifetime: a gate that started
-/// over at generation 1 could accept a result an earlier job of the same window still owes the
-/// panes.
-static VIEW_REFRESH_GATES: OnceLock<Mutex<HashMap<EntityId, ViewRefreshGate>>> = OnceLock::new();
-
-/// Borrows the refresh gates, treating a poisoned lock as intact: the gate holds no state a
-/// panic could leave half-written.
-fn view_refresh_gates() -> std::sync::MutexGuard<'static, HashMap<EntityId, ViewRefreshGate>> {
-    VIEW_REFRESH_GATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// The view state a refresh was requested for.
 ///
 /// Compared against the live state when a result lands: the folder generation alone would miss
 /// a sort, a filter or a query that changed while the job ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewRefreshInputs {
-    /// Generation of the open folder, so a navigation during the run invalidates the result.
+    /// Generation of the primary pane's folder, so a navigation during the run invalidates the
+    /// result.
     dir_generation: GenerationId,
+    /// Generation of the secondary pane's folder, which a refresh of that pane bumps on its own.
+    secondary_generation: GenerationId,
     /// Filter text, trimmed, as both panes use it.
     needle: String,
     primary_sort: SortSpec,
@@ -117,6 +107,8 @@ struct ViewRefreshBuilt {
     /// Selected items of each pane as they were when the refresh started, so a re-order or a
     /// filter keeps the same files selected instead of the same row indices.
     selection: ViewRefreshSelection,
+    /// The reads the requesting site needs once these lists are installed.
+    follow: ViewRefreshFollow,
 }
 
 /// Selection of both panes, carried across a rebuild.
@@ -131,6 +123,226 @@ fn has_selected_paths(captured: &(Vec<PathBuf>, Option<PathBuf>)) -> bool {
     !captured.0.is_empty() || captured.1.is_some()
 }
 
+/// Row indices of `captured`'s paths that still exist in `entries`, and the row to lead from.
+///
+/// The rule a rebuild follows: the same files stay selected under their new row indices, the
+/// captured lead wins, and `fallback_path` is the row to fall back on when nothing survived.
+fn resolve_selection_paths(
+    entries: &[FileEntry],
+    captured: &(Vec<PathBuf>, Option<PathBuf>),
+    fallback_path: Option<&Path>,
+) -> (BTreeSet<usize>, Option<usize>) {
+    let (selected_paths, lead_path) = captured;
+    let mut indices = BTreeSet::new();
+    for path in selected_paths {
+        if let Some(pos) = entries.iter().position(|e| same_path(&e.path, path)) {
+            indices.insert(pos);
+        }
+    }
+    let mut lead_idx = lead_path
+        .as_deref()
+        .and_then(|lp| entries.iter().position(|e| same_path(&e.path, lp)));
+    if indices.is_empty()
+        && let Some(fb) = fallback_path
+        && let Some(pos) = entries.iter().position(|e| same_path(&e.path, fb))
+    {
+        indices.insert(pos);
+        lead_idx = Some(pos);
+    }
+    let next_lead = lead_idx.or_else(|| indices.iter().next().copied());
+    (indices, next_lead)
+}
+
+/// Which panes get a folder-size scan once a refresh has installed its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewRefreshScan {
+    /// Both panes, the way a folder listing of the primary pane asks for them.
+    BothPanes,
+    /// Only the secondary pane, whose listing was replaced on its own.
+    Secondary,
+}
+
+/// The reads a refresh runs once its lists are installed.
+///
+/// Every site used to run these by hand right after rebuilding synchronously; they run from
+/// [`OnyxExplorer::finish_view_refresh`] now, off the same list as [`ViewRefreshStep`] so their
+/// order is one contract instead of nine copies. A field is off unless the requesting site needs
+/// it: a folder-size overlay must not restart the icon and thumbnail work an earlier site
+/// already scheduled, and a sort change must not ask for a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewRefreshFollow {
+    /// Queue shell icons for the visible rows.
+    icons: bool,
+    /// Queue thumbnails for the grid rows.
+    thumbnails: bool,
+    /// Refresh the preview of the row that stays selected.
+    preview: bool,
+    /// Scan folder sizes of the installed rows.
+    folder_sizes: Option<ViewRefreshScan>,
+    /// Re-read the tags of the visible rows.
+    tags: bool,
+    /// Recycle Bin rows: their own icons, plus row zero selected when the list is not empty.
+    recycle_bin: bool,
+    /// Put the captured selection of this pane back with the lead order a reload keeps.
+    restore_lead: Option<PaneId>,
+}
+
+impl ViewRefreshFollow {
+    /// A refresh that reads nothing beyond the lists themselves.
+    const fn nothing() -> Self {
+        Self {
+            icons: false,
+            thumbnails: false,
+            preview: false,
+            folder_sizes: None,
+            tags: false,
+            recycle_bin: false,
+            restore_lead: None,
+        }
+    }
+
+    /// A change that keeps every row and only moves or hides it: typing, a sort, a group, a
+    /// filter chip.
+    pub(super) fn filter_change() -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            preview: true,
+            ..Self::nothing()
+        }
+    }
+
+    /// A listing that was installed from a directory cache or from the startup preflight.
+    ///
+    /// The rows are new, so they need their icons and thumbnails; the folder-size scan and the
+    /// tag read follow the enumeration that is still on its way, and the selection is the one
+    /// the site captured, restored by path.
+    pub(super) fn installed_listing() -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            ..Self::nothing()
+        }
+    }
+
+    /// A listing that came back from `pane`'s folder on disk.
+    pub(super) fn folder_listing(pane: PaneId) -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            preview: true,
+            folder_sizes: Some(match pane {
+                PaneId::Primary => ViewRefreshScan::BothPanes,
+                PaneId::Secondary => ViewRefreshScan::Secondary,
+            }),
+            tags: true,
+            restore_lead: Some(pane),
+            ..Self::nothing()
+        }
+    }
+
+    /// The startup preflight listing that had to be awaited.
+    pub(super) fn first_listing() -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            preview: true,
+            folder_sizes: Some(ViewRefreshScan::BothPanes),
+            ..Self::nothing()
+        }
+    }
+
+    /// Only the cached folder sizes changed; the rows, their icons and their thumbnails did not.
+    pub(super) fn sizes_update() -> Self {
+        Self::nothing()
+    }
+
+    /// The list of a tag: new rows, their tags and their thumbnails.
+    pub(super) fn tag_list() -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            preview: true,
+            tags: true,
+            ..Self::nothing()
+        }
+    }
+
+    /// The Recycle Bin's rows, whose icons the Shell owns and whose first row opens selected.
+    pub(super) fn recycle_bin() -> Self {
+        Self {
+            icons: true,
+            thumbnails: true,
+            preview: true,
+            recycle_bin: true,
+            ..Self::nothing()
+        }
+    }
+
+    /// The reads to run for `selection`, in the order they have to run in.
+    ///
+    /// The lists are always installed first: the selection is restored on the new rows, the
+    /// pending selection after it (it is the one the user asked for), and the icon, thumbnail and
+    /// preview work only once both have settled.
+    fn steps(&self, selection: &ViewRefreshSelection) -> Vec<ViewRefreshStep> {
+        let mut steps = vec![ViewRefreshStep::InstallLists];
+        if has_selected_paths(&selection.primary) || has_selected_paths(&selection.secondary) {
+            steps.push(ViewRefreshStep::RestoreSelection);
+        }
+        steps.push(ViewRefreshStep::PendingSelection(PaneId::Primary));
+        steps.push(ViewRefreshStep::PendingSelection(PaneId::Secondary));
+        steps.push(ViewRefreshStep::InlineRename(PaneId::Primary));
+        steps.push(ViewRefreshStep::InlineRename(PaneId::Secondary));
+        if let Some(scan) = self.folder_sizes {
+            steps.push(ViewRefreshStep::FolderSizes(scan));
+        }
+        if self.tags {
+            steps.push(ViewRefreshStep::Tags);
+        }
+        if self.recycle_bin {
+            steps.push(ViewRefreshStep::RecycleBinRows);
+        }
+        if self.icons {
+            steps.push(ViewRefreshStep::EntryIcons);
+        }
+        if self.thumbnails {
+            steps.push(ViewRefreshStep::Thumbnails);
+        }
+        if self.preview {
+            steps.push(ViewRefreshStep::Preview);
+        }
+        steps.push(ViewRefreshStep::Notify);
+        steps
+    }
+}
+
+/// One read of [`ViewRefreshFollow::steps`], so the completion is one loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewRefreshStep {
+    /// Install both panes' lists as the worker built them.
+    InstallLists,
+    /// Put the captured selections back, by path.
+    RestoreSelection,
+    /// Apply a selection the palette or the other pane asked for.
+    PendingSelection(PaneId),
+    /// Drop an inline rename whose file the new rows no longer hold.
+    InlineRename(PaneId),
+    /// Ask for the folder sizes of the installed rows.
+    FolderSizes(ViewRefreshScan),
+    /// Re-read the tags of the visible rows.
+    Tags,
+    /// Re-read the Recycle Bin's own row icons and select its first row.
+    RecycleBinRows,
+    /// Queue the shell icons of the visible rows.
+    EntryIcons,
+    /// Queue the thumbnails of the grid rows.
+    Thumbnails,
+    /// Refresh the preview of the selected row.
+    Preview,
+    /// Redraw.
+    Notify,
+}
+
 /// Everything one filter-and-sort run needs, owned so it can leave the UI thread.
 #[derive(Debug)]
 struct ViewRefreshJob {
@@ -141,6 +353,7 @@ struct ViewRefreshJob {
     primary_source: Vec<FileEntry>,
     secondary_source: Vec<FileEntry>,
     selection: ViewRefreshSelection,
+    follow: ViewRefreshFollow,
 }
 
 impl ViewRefreshJob {
@@ -178,6 +391,7 @@ impl ViewRefreshJob {
             primary,
             secondary,
             selection: self.selection,
+            follow: self.follow,
         })
     }
 }
@@ -297,6 +511,20 @@ where
     !cancel.is_cancelled()
 }
 
+/// Whether a worker's result is still the one the panes should show.
+///
+/// The generation decides whether a newer request superseded the run; the inputs decide whether
+/// the view moved on while it ran - a navigation, a sort, a filter or a flatten toggle that the
+/// generation alone would miss. Either way the panes keep what they have.
+fn view_refresh_is_current(
+    built: &ViewRefreshInputs,
+    live: &ViewRefreshInputs,
+    gate_accepts: bool,
+    search_took_over: bool,
+) -> bool {
+    !search_took_over && gate_accepts && built == live
+}
+
 impl OnyxExplorer {
     // ---- Sorting, View Mode, Favorites, Sidebar, Theme ----
 
@@ -333,6 +561,14 @@ impl OnyxExplorer {
         cx.notify();
     }
 
+    /// Rebuilds both panes' lists on the calling thread.
+    ///
+    /// Nothing in the crate calls this any more: every site that used to rebuild synchronously
+    /// goes through [`OnyxExplorer::request_view_refresh_now_with`] and its siblings, which build
+    /// the same lists on a worker. It stays as the reference the worker build is tested against,
+    /// and for a caller outside this module that has to have the new list in hand before it goes
+    /// on.
+    #[allow(dead_code)]
     pub(super) fn apply_filter_and_sort(&mut self) {
         // Search hits are ranked by the index and already filtered; the browse
         // lists must not overwrite them while a search is on screen.
@@ -362,28 +598,43 @@ impl OnyxExplorer {
 
     /// Rebuilds both panes' lists off the UI thread, debounced for typing.
     ///
-    /// This is the keystroke path: it replaces the synchronous call the filter box used to make,
-    /// so nothing it runs clones or sorts on the UI thread except the one input snapshot. The
-    /// list on screen stays put until the result lands, which is what keeps typing responsive
-    /// while a large folder is re-ordered.
+    /// This is the keystroke path: nothing it runs clones or sorts on the UI thread except the
+    /// one input snapshot. The list on screen stays put until the result lands, which is what
+    /// keeps typing responsive while a large folder is re-ordered.
     pub(super) fn request_view_refresh(&mut self, cx: &mut Context<Self>) {
-        self.dispatch_view_refresh(true, cx);
+        self.dispatch_view_refresh(true, ViewRefreshFollow::filter_change(), cx);
     }
 
     /// Rebuilds both panes' lists off the UI thread without waiting out the debounce window.
     ///
-    /// For changes that already ended an interaction, such as clearing the filter box or leaving
-    /// indexed search.
+    /// For changes that already ended an interaction, such as clearing the filter box, leaving
+    /// indexed search, a column-header sort or a group-by change.
     pub(super) fn request_view_refresh_now(&mut self, cx: &mut Context<Self>) {
-        self.dispatch_view_refresh(false, cx);
+        self.dispatch_view_refresh(false, ViewRefreshFollow::filter_change(), cx);
+    }
+
+    /// Rebuilds both panes' lists off the UI thread, then runs `follow`'s reads on the result.
+    ///
+    /// For a cold path that used to rebuild by hand and then read the list it had just built - a
+    /// folder listing, the tag list, the Recycle Bin, the folder-size overlay. The reads happen
+    /// once the worker's lists are installed, never before, which is the whole point of
+    /// [`OnyxExplorer::finish_view_refresh`].
+    pub(super) fn request_view_refresh_now_with(
+        &mut self,
+        follow: ViewRefreshFollow,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_view_refresh(false, follow, cx);
     }
 
     /// Opens the next refresh generation and runs its job on the blocking pool.
-    fn dispatch_view_refresh(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        let (generation, cancel) = view_refresh_gates()
-            .entry(cx.entity_id())
-            .or_default()
-            .begin();
+    fn dispatch_view_refresh(
+        &mut self,
+        debounce: bool,
+        follow: ViewRefreshFollow,
+        cx: &mut Context<Self>,
+    ) {
+        let (generation, cancel) = self.view_refresh_gate.begin();
         let runtime = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let window = cx.background_executor().timer(VIEW_REFRESH_DEBOUNCE);
@@ -392,8 +643,8 @@ impl OnyxExplorer {
                 return;
             }
             let Some(job) = this
-                .update(cx, |explorer, cx| {
-                    explorer.start_view_refresh_job(generation, cx)
+                .update(cx, |explorer, _cx| {
+                    explorer.start_view_refresh_job(generation, follow)
                 })
                 .ok()
                 .flatten()
@@ -420,11 +671,11 @@ impl OnyxExplorer {
     fn start_view_refresh_job(
         &mut self,
         generation: GenerationId,
-        cx: &Context<Self>,
+        follow: ViewRefreshFollow,
     ) -> Option<ViewRefreshJob> {
         // A search took the pane over while this request waited: browse rows must not land on
         // top of its hits.
-        if self.list_mode == ListMode::Search || !self.view_refresh_accepts(generation, cx) {
+        if self.list_mode == ListMode::Search || !self.view_refresh_accepts(generation) {
             return None;
         }
         let inputs = self.view_refresh_inputs();
@@ -443,6 +694,7 @@ impl OnyxExplorer {
             primary_source,
             secondary_source,
             selection,
+            follow,
         })
     }
 
@@ -450,6 +702,7 @@ impl OnyxExplorer {
     fn view_refresh_inputs(&self) -> ViewRefreshInputs {
         ViewRefreshInputs {
             dir_generation: self.generation,
+            secondary_generation: self.secondary.generation,
             needle: self.search_query.trim().to_string(),
             primary_sort: self.sort_spec,
             secondary_sort: self.secondary.sort_spec,
@@ -459,42 +712,112 @@ impl OnyxExplorer {
     }
 
     /// Whether `generation` is still this window's newest refresh request.
-    fn view_refresh_accepts(&self, generation: GenerationId, cx: &Context<Self>) -> bool {
-        view_refresh_gates()
-            .get(&cx.entity_id())
-            .is_some_and(|gate| gate.accepts(generation))
+    fn view_refresh_accepts(&self, generation: GenerationId) -> bool {
+        self.view_refresh_gate.accepts(generation)
     }
 
     /// Installs a worker-built pair of lists, unless the view moved on while it ran.
     ///
-    /// The result is dropped when a newer refresh was requested, when the folder, query, sort,
-    /// extension filter or flatten root changed, or when a search took the pane over. The panes
-    /// then keep what the newer request put there, which is what makes a slow run harmless.
+    /// The result is dropped when a newer refresh was requested, when either folder, the query,
+    /// a sort, the extension filter or the flatten root changed, or when a search took the pane
+    /// over. The panes then keep what the newer request put there, which is what makes a slow run
+    /// harmless.
     fn apply_view_refresh(&mut self, built: ViewRefreshBuilt, cx: &mut Context<Self>) {
-        if self.list_mode == ListMode::Search
-            || !self.view_refresh_accepts(built.generation, cx)
-            || built.inputs != self.view_refresh_inputs()
-        {
+        let gate_accepts = self.view_refresh_accepts(built.generation);
+        if !view_refresh_is_current(
+            &built.inputs,
+            &self.view_refresh_inputs(),
+            gate_accepts,
+            self.list_mode == ListMode::Search,
+        ) {
             return;
         }
-        self.apply_pane_view_lists(built.primary, built.secondary);
-        // Re-ordering or filtering leaves the same files under different row indices, so the
-        // selection is restored by path - the rule the synchronous sort path applies too. A
-        // pane that had nothing selected keeps whatever the user picked while the run was out.
-        let ViewRefreshSelection {
-            primary: primary_selection,
-            secondary: secondary_selection,
-        } = built.selection;
-        if has_selected_paths(&primary_selection) {
-            self.restore_pane_selection_paths(PaneId::Primary, primary_selection, None);
+        self.finish_view_refresh(built, cx);
+    }
+
+    /// Runs the reads of a refresh against the lists it just installed.
+    ///
+    /// One loop over [`ViewRefreshFollow::steps`], so the order is the same for every site: the
+    /// lists, then the selection restored on the new rows, then the pending selection, then the
+    /// icons, thumbnails and preview that show those rows.
+    fn finish_view_refresh(&mut self, built: ViewRefreshBuilt, cx: &mut Context<Self>) {
+        let ViewRefreshBuilt {
+            primary,
+            secondary,
+            selection,
+            follow,
+            ..
+        } = built;
+        let steps = follow.steps(&selection);
+        let mut lists = Some((primary, secondary));
+        let mut selection = Some(selection);
+        for step in steps {
+            match step {
+                ViewRefreshStep::InstallLists => {
+                    if let Some((primary, secondary)) = lists.take() {
+                        self.apply_pane_view_lists(primary, secondary);
+                    }
+                }
+                ViewRefreshStep::RestoreSelection => {
+                    if let Some(captured) = selection.take() {
+                        self.restore_view_refresh_selection(captured, follow.restore_lead);
+                    }
+                }
+                ViewRefreshStep::PendingSelection(pane) => match pane {
+                    PaneId::Primary => self.apply_pending_selection(cx),
+                    PaneId::Secondary => self.apply_secondary_pending_selection(cx),
+                },
+                ViewRefreshStep::InlineRename(pane) => self.retain_inline_rename_if_present(pane),
+                ViewRefreshStep::FolderSizes(scan) => match scan {
+                    ViewRefreshScan::BothPanes => self.queue_folder_sizes(cx),
+                    ViewRefreshScan::Secondary => {
+                        self.queue_folder_sizes_for(PaneId::Secondary, cx);
+                    }
+                },
+                ViewRefreshStep::Tags => self.refresh_tags_for_visible_entries(cx),
+                ViewRefreshStep::RecycleBinRows => self.finish_recycle_bin_rows(cx),
+                ViewRefreshStep::EntryIcons => self.queue_entry_icons(cx),
+                ViewRefreshStep::Thumbnails => self.queue_thumbnails(cx),
+                ViewRefreshStep::Preview => self.update_preview(cx),
+                ViewRefreshStep::Notify => cx.notify(),
+            }
         }
-        if has_selected_paths(&secondary_selection) {
-            self.restore_pane_selection_paths(PaneId::Secondary, secondary_selection, None);
+    }
+
+    /// Puts a refresh's captured selections back on the rows it installed.
+    ///
+    /// A re-order or a filter leaves the same files under different row indices, so the selection
+    /// is restored by path. A pane that had nothing selected keeps whatever the user picked while
+    /// the run was out, because a capture of nothing restores nothing.
+    fn restore_view_refresh_selection(
+        &mut self,
+        captured: ViewRefreshSelection,
+        restore_lead: Option<PaneId>,
+    ) {
+        let ViewRefreshSelection { primary, secondary } = captured;
+        for (pane, captured) in [(PaneId::Primary, primary), (PaneId::Secondary, secondary)] {
+            if !has_selected_paths(&captured) {
+                continue;
+            }
+            if restore_lead == Some(pane) {
+                self.restore_selection_preserving_lead(pane, captured);
+            } else {
+                self.restore_pane_selection_paths(pane, captured, None);
+            }
         }
-        self.queue_entry_icons(cx);
-        self.update_preview(cx);
-        self.queue_thumbnails(cx);
-        cx.notify();
+    }
+
+    /// Gives the Recycle Bin rows the Shell's own icons and selects the first one.
+    ///
+    /// A recycled item has no live path to read an icon from, and the bin opens on its newest
+    /// item the way Explorer does.
+    fn finish_recycle_bin_rows(&mut self, cx: &mut Context<Self>) {
+        self.refresh_recycle_bin_icons(cx);
+        if self.entries.is_empty() {
+            self.clear_pane_selection(PaneId::Primary);
+        } else {
+            self.set_single_selection(PaneId::Primary, 0);
+        }
     }
 
     /// Installs the filtered, ordered lists of both panes.
@@ -545,6 +868,11 @@ impl OnyxExplorer {
         }
     }
 
+    /// Rebuilds both panes' lists on the calling thread and puts the selection back by path.
+    ///
+    /// Kept for the same reason as [`OnyxExplorer::apply_filter_and_sort`]; the async path
+    /// captures and restores the selection on its own, so a converted caller does not need it.
+    #[allow(dead_code)]
     pub(super) fn apply_filter_and_sort_preserving_selection(&mut self) {
         let primary_sel = self.capture_pane_selection_paths(PaneId::Primary);
         let secondary_sel = self.capture_pane_selection_paths(PaneId::Secondary);
@@ -576,25 +904,10 @@ impl OnyxExplorer {
         captured: (Vec<PathBuf>, Option<PathBuf>),
         fallback_path: Option<&Path>,
     ) {
-        let (selected_paths, lead_path) = captured;
-        let entries = self.pane_entries(pane);
-        let mut indices = BTreeSet::new();
-        for path in &selected_paths {
-            if let Some(pos) = entries.iter().position(|e| same_path(&e.path, path)) {
-                indices.insert(pos);
-            }
-        }
-        let mut lead_idx = lead_path
-            .as_deref()
-            .and_then(|lp| entries.iter().position(|e| same_path(&e.path, lp)));
-        if indices.is_empty()
-            && let Some(fb) = fallback_path
-            && let Some(pos) = entries.iter().position(|e| same_path(&e.path, fb))
-        {
-            indices.insert(pos);
-            lead_idx = Some(pos);
-        }
-        let next_lead = lead_idx.or_else(|| indices.iter().next().copied());
+        let (indices, next_lead) = {
+            let entries = self.pane_entries(pane);
+            resolve_selection_paths(entries, &captured, fallback_path)
+        };
         if let Some(anchor) = next_lead {
             self.pane_selection_mut(pane)
                 .apply_marquee(indices, &BTreeSet::new(), false);
@@ -932,7 +1245,8 @@ impl OnyxExplorer {
         }
         self.record_folder_override_in(pane);
         self.persist_session();
-        self.apply_filter_and_sort_preserving_selection();
+        // Grouping is applied to both panes' rows once the worker's lists are installed.
+        self.request_view_refresh_now(cx);
         self.status_message = Some(match next {
             GroupByMode::None => "Grouping turned off.".to_string(),
             mode => format!("Grouped by {}.", Self::group_by_label(mode)),
@@ -973,7 +1287,9 @@ impl OnyxExplorer {
         }
         self.record_folder_override_in(pane);
         self.persist_session();
-        self.apply_filter_and_sort_preserving_selection();
+        // The rows of the new view mode are installed by the worker; the thumbnails follow from
+        // the completion, and the cancel below stops the ones the old mode had queued.
+        self.request_view_refresh_now(cx);
         if self.pane_view_mode(PaneId::Primary) == ViewMode::Grid
             || (self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid)
         {
@@ -1052,12 +1368,301 @@ mod tests {
     fn sample_inputs() -> ViewRefreshInputs {
         ViewRefreshInputs {
             dir_generation: GenerationId::new(7),
+            secondary_generation: GenerationId::new(3),
             needle: "read".to_string(),
             primary_sort: SortSpec::default(),
             secondary_sort: SortSpec::default(),
             extension_filter: None,
             flatten_root: None,
         }
+    }
+
+    /// The view state a test job is built for, with `spec` as the primary pane's sort and no
+    /// filter, so the listing reaches the worker whole.
+    fn inputs_with(spec: SortSpec) -> ViewRefreshInputs {
+        ViewRefreshInputs {
+            needle: String::new(),
+            primary_sort: spec,
+            ..sample_inputs()
+        }
+    }
+
+    /// One refresh job as the UI thread captures it: a source listing, the selection to carry
+    /// across, and the reads the site asked for.
+    fn test_job(
+        generation: GenerationId,
+        inputs: ViewRefreshInputs,
+        source: Vec<FileEntry>,
+        selection: ViewRefreshSelection,
+        follow: ViewRefreshFollow,
+    ) -> ViewRefreshJob {
+        ViewRefreshJob {
+            generation,
+            inputs,
+            folder_sizes: FolderSizeCache::new(16),
+            primary_source: source,
+            secondary_source: Vec::new(),
+            selection,
+            follow,
+        }
+    }
+
+    /// Where `step` sits in `steps`.
+    fn step_index(steps: &[ViewRefreshStep], step: ViewRefreshStep) -> usize {
+        steps
+            .iter()
+            .position(|candidate| *candidate == step)
+            .unwrap_or_else(|| panic!("{step:?} is missing from {steps:?}"))
+    }
+
+    #[test]
+    fn a_navigation_refresh_installs_its_lists_before_it_queues_icons() {
+        // A folder listing that replaced the rows under a selection, the way a reload does.
+        let selection = ViewRefreshSelection {
+            primary: (vec![PathBuf::from(r"C:\Root\file_00001.txt")], None),
+            secondary: (Vec::new(), None),
+        };
+        let steps = ViewRefreshFollow::folder_listing(PaneId::Primary).steps(&selection);
+
+        assert_eq!(
+            steps.first(),
+            Some(&ViewRefreshStep::InstallLists),
+            "the worker's lists are installed before anything reads them"
+        );
+        let install = step_index(&steps, ViewRefreshStep::InstallLists);
+        let restore = step_index(&steps, ViewRefreshStep::RestoreSelection);
+        let pending = step_index(&steps, ViewRefreshStep::PendingSelection(PaneId::Primary));
+        let icons = step_index(&steps, ViewRefreshStep::EntryIcons);
+        let thumbnails = step_index(&steps, ViewRefreshStep::Thumbnails);
+        assert!(
+            install < restore,
+            "the selection is restored on the rows that were just installed"
+        );
+        assert!(
+            restore < pending,
+            "a selection the palette asked for wins over the carried-over one"
+        );
+        assert!(
+            pending < icons,
+            "icons are queued for the rows, after the selection settled on them"
+        );
+        assert!(icons < thumbnails);
+        assert_eq!(steps.last(), Some(&ViewRefreshStep::Notify));
+
+        // Every read the navigation site used to run by hand is in the list.
+        assert!(steps.contains(&ViewRefreshStep::FolderSizes(ViewRefreshScan::BothPanes)));
+        assert!(steps.contains(&ViewRefreshStep::Tags));
+        assert!(steps.contains(&ViewRefreshStep::Preview));
+        assert!(steps.contains(&ViewRefreshStep::InlineRename(PaneId::Primary)));
+    }
+
+    #[test]
+    fn the_typing_path_installs_its_lists_before_it_queues_icons() {
+        let steps = ViewRefreshFollow::filter_change().steps(&ViewRefreshSelection::default());
+        assert_eq!(steps.first(), Some(&ViewRefreshStep::InstallLists));
+        assert!(
+            step_index(&steps, ViewRefreshStep::InstallLists)
+                < step_index(&steps, ViewRefreshStep::EntryIcons)
+        );
+        assert!(
+            step_index(&steps, ViewRefreshStep::InstallLists)
+                < step_index(&steps, ViewRefreshStep::Preview)
+        );
+    }
+
+    #[test]
+    fn a_size_update_restarts_no_icon_thumbnail_or_scan_work() {
+        let steps = ViewRefreshFollow::sizes_update().steps(&ViewRefreshSelection::default());
+        assert_eq!(
+            steps,
+            vec![
+                ViewRefreshStep::InstallLists,
+                ViewRefreshStep::PendingSelection(PaneId::Primary),
+                ViewRefreshStep::PendingSelection(PaneId::Secondary),
+                ViewRefreshStep::InlineRename(PaneId::Primary),
+                ViewRefreshStep::InlineRename(PaneId::Secondary),
+                ViewRefreshStep::Notify,
+            ],
+            "the overlay only moves the rows; it must not cancel and re-queue their icons"
+        );
+    }
+
+    #[test]
+    fn a_refresh_with_nothing_captured_leaves_the_users_selection_alone() {
+        let steps = ViewRefreshFollow::filter_change().steps(&ViewRefreshSelection::default());
+        assert!(
+            !steps.contains(&ViewRefreshStep::RestoreSelection),
+            "a pane that had nothing selected must keep what the user picked during the run"
+        );
+    }
+
+    #[test]
+    fn a_selection_survives_an_async_refresh() {
+        let entries = synthetic_entries(12);
+        // Select two files and lead from the third one, on the list as it is on screen.
+        let selected = vec![entries[3].path.clone(), entries[7].path.clone()];
+        let lead = entries[3].path.clone();
+        let selection = ViewRefreshSelection {
+            primary: (selected.clone(), Some(lead.clone())),
+            secondary: (Vec::new(), None),
+        };
+        // The refresh re-orders the same folder, so every row index moves.
+        let spec = SortSpec {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending,
+            folders_first: true,
+        };
+        let job = test_job(
+            GenerationId::new(4),
+            inputs_with(spec),
+            entries.clone(),
+            selection,
+            ViewRefreshFollow::folder_listing(PaneId::Primary),
+        );
+        let built = job
+            .run(&CancellationToken::new())
+            .expect("a fresh job runs");
+
+        assert_eq!(
+            built.primary.len(),
+            entries.len(),
+            "every row is still there, only in another order"
+        );
+        let moved: Vec<&Path> = built
+            .primary
+            .iter()
+            .zip(entries.iter())
+            .filter(|(new, old)| new.path != old.path)
+            .map(|(new, _)| new.path.as_path())
+            .collect();
+        assert!(
+            !moved.is_empty(),
+            "the test needs the new order to differ from the old one"
+        );
+
+        // The completion resolves the captured paths against the installed rows.
+        let (indices, lead_index) =
+            resolve_selection_paths(&built.primary, &built.selection.primary, None);
+        let restored: BTreeSet<PathBuf> = indices
+            .iter()
+            .map(|&index| built.primary[index].path.clone())
+            .collect();
+        assert_eq!(
+            restored,
+            selected.iter().cloned().collect::<BTreeSet<PathBuf>>(),
+            "the same files stay selected, not the same rows"
+        );
+        assert_eq!(
+            lead_index.map(|index| built.primary[index].path.clone()),
+            Some(lead),
+            "the lead path is restored too"
+        );
+        assert_ne!(
+            indices,
+            BTreeSet::from([3usize, 7usize]),
+            "the selection moved with its files instead of staying on the old rows"
+        );
+    }
+
+    #[test]
+    fn a_stale_generation_cannot_overwrite_a_newer_result() {
+        let entries = synthetic_entries(40);
+        let spec = SortSpec {
+            column: SortColumn::Size,
+            direction: SortDirection::Descending,
+            folders_first: true,
+        };
+        let inputs = inputs_with(spec);
+        let selection = ViewRefreshSelection::default();
+        let follow = ViewRefreshFollow::filter_change();
+
+        let mut gate = ViewRefreshGate::default();
+        let (older, _older_cancel) = gate.begin();
+        let (newer, _newer_cancel) = gate.begin();
+        let older_built = test_job(
+            older,
+            inputs.clone(),
+            entries.clone(),
+            ViewRefreshSelection::default(),
+            follow,
+        )
+        .run(&CancellationToken::new())
+        .expect("the older run finishes");
+        let newer_built = test_job(newer, inputs.clone(), entries.clone(), selection, follow)
+            .run(&CancellationToken::new())
+            .expect("the newer run finishes");
+
+        // The newer result lands first and is installed.
+        assert!(
+            view_refresh_is_current(
+                &newer_built.inputs,
+                &inputs,
+                gate.accepts(newer_built.generation),
+                false,
+            ),
+            "the newest generation is the one the panes show"
+        );
+        // The slow, older result arrives afterwards with identical inputs and is refused.
+        assert!(
+            !view_refresh_is_current(
+                &older_built.inputs,
+                &inputs,
+                gate.accepts(older_built.generation),
+                false,
+            ),
+            "an older generation must not overwrite a newer one, even with the same inputs"
+        );
+    }
+
+    #[test]
+    fn a_result_is_refused_when_the_view_moved_on_or_a_search_took_over() {
+        let live = sample_inputs();
+        assert!(view_refresh_is_current(&live, &live, true, false));
+
+        let mut navigated = live.clone();
+        navigated.dir_generation = navigated.dir_generation.next();
+        assert!(!view_refresh_is_current(&live, &navigated, true, false));
+
+        let mut other_pane_folder = live.clone();
+        other_pane_folder.secondary_generation = other_pane_folder.secondary_generation.next();
+        assert!(
+            !view_refresh_is_current(&live, &other_pane_folder, true, false),
+            "a navigation of the other pane invalidates a run built for its old listing"
+        );
+
+        assert!(
+            !view_refresh_is_current(&live, &live, false, false),
+            "a superseded generation is refused even when the inputs never changed"
+        );
+        assert!(
+            !view_refresh_is_current(&live, &live, true, true),
+            "browse rows must not land on top of a search that took the pane over"
+        );
+    }
+
+    #[test]
+    fn a_gate_is_per_explorer_instance() {
+        // Two windows, each with its own gate field: neither supersedes the other's run.
+        let mut first_window = ViewRefreshGate::default();
+        let mut second_window = ViewRefreshGate::default();
+        let (first_generation, first_cancel) = first_window.begin();
+        let (second_generation, second_cancel) = second_window.begin();
+        assert_eq!(
+            (first_generation, second_generation),
+            (GenerationId::new(1), GenerationId::new(1)),
+            "each window counts its own requests"
+        );
+
+        // The second window asks again; the first one's run must stay current.
+        let (second_again, _second_again_cancel) = second_window.begin();
+        assert!(
+            first_window.accepts(first_generation),
+            "a request in one window must not supersede the run of another"
+        );
+        assert!(!first_cancel.is_cancelled());
+        assert!(!second_window.accepts(second_generation));
+        assert!(second_window.accepts(second_again));
+        assert!(second_cancel.is_cancelled());
     }
 
     #[test]

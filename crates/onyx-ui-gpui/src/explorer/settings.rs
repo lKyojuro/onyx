@@ -947,7 +947,9 @@ impl OnyxExplorer {
         if !self.pane_has_folder_override(PaneId::Secondary) {
             self.apply_resolved_view_for(PaneId::Secondary, &sec_path);
         }
-        self.apply_filter_and_sort_preserving_selection();
+        // The rows of the new default view are installed by the worker; the selection is
+        // restored by path and the thumbnails follow from the completion.
+        self.request_view_refresh_now(cx);
         if self.pane_view_mode(PaneId::Primary) == ViewMode::Grid
             || (self.dual_pane && self.pane_view_mode(PaneId::Secondary) == ViewMode::Grid)
         {
