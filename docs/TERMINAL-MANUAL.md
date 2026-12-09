@@ -15,10 +15,11 @@ Prerequisites:
 For every step, tick the box when the *Expected* behaviour is what you saw, and write the step
 letter plus what happened when it is not. Keep the notes with this file.
 
-Every step below is expected to **pass**: paste, selection, copy, the panel's own right-click menu
-and German `AltGr` input are implemented. What is still missing cannot be reached through a step at
-all — see [Known gaps](#known-gaps) for that list before filing a bug. The phases the gaps refer to
-are tracked in [TERMINAL-PLAN.md](TERMINAL-PLAN.md).
+Every step below is expected to **pass**: paste, selection, copy, the panel's own right-click menu,
+German `AltGr` input, two-column wide glyphs, reflow on resize, the theme palette and the zoom /
+font settings are implemented. What is still missing cannot be reached through a step at all — see
+[Known gaps](#known-gaps) for that list before filing a bug. The phases the gaps refer to are
+tracked in [TERMINAL-PLAN.md](TERMINAL-PLAN.md).
 
 ## 1. Opening the panel
 
@@ -305,6 +306,68 @@ the keyboard. Settings (`Ctrl+,`) → Browsing → "Terminal follows the folder"
       *Failure:* the dock resets to bottom, the size resets to the 240 px / 380 px defaults, the
       panel opens when it was closed, or it opens with a stale "(process exited)" footer.
 
+## 11. Grid, reflow and zoom
+
+- [ ] **AC — Wide characters keep their columns.** In the folder the shell runs in, create a few
+      names that are wide: in PowerShell
+      `New-Item '😀 emoji.txt', '日本語.txt', 'ümlaut.txt', 'plain.txt'`, then run `dir`
+      (`Get-ChildItem` prints more columns, which is a better test). Also make a name long enough
+      to reach the right edge, for example `New-Item ('あ' * 40 + '.txt')`, and `dir` again.
+      *Expected:* the name column stays aligned — every row's file name starts at the same cell
+      whatever is in the row before it — and a wide glyph that would land on the last column moves
+      whole to the next line instead of being split or clipped. Selecting across an emoji (step T)
+      takes the whole glyph, never half of it.
+      *Failure:* a name shifted one column, one column too many after each emoji, a half glyph or a
+      stray blank at the right edge, or a selection that copies half a character.
+
+- [ ] **AD — Narrowing reflows instead of truncating.** Produce output that wraps at the panel
+      width (for example `Get-ChildItem C:\Windows\System32` in PowerShell, or any long line), then
+      drag the splitter to make the panel narrower and wider again.
+      *Expected:* the lines are rewrapped at the new width — no text is cut off at the right edge
+      and nothing is duplicated — and widening the panel restores the original line breaks, because
+      only a wrap at the margin is undone and a real line break is kept. Trailing spaces may be
+      trimmed (documented), a tab stays a jump, and while a full-screen program is running the
+      visible buffer is only re-gridded until it repaints itself.
+      *Failure:* columns cut off at the right edge, the same text drawn twice, history lines lost
+      that were there before the resize, or a prompt that sits at the wrong column afterwards.
+
+- [ ] **AE — Zoom with the keyboard.** With the panel focused, press `Ctrl+=` (also `Ctrl++` and
+      the numeric keypad `+`), then `Ctrl+-`, then `Ctrl+0`. Watch the file pane behind the panel
+      while you do it.
+      *Expected:* each step changes the grid's text size by one pixel and the status bar reports
+      "Terminal font size: N px."; the range stops at 8 px and 28 px; `Ctrl+0` returns to 12.5 px
+      and says so if it was already there. The panel's column count follows the new size — the
+      shell reprints its prompt at the new width — and the file pane's rows, text and icon size do
+      **not** change. Outside the panel the same chords keep their old meaning (in Grid view
+      `Ctrl+=` steps the *file grid's* icon size), which is the comparison to make after clicking
+      into the file list.
+      *Failure:* no size change, the shell still printing at the old column count, the panel's text
+      clipped in its rows, the file grid changing too, or the value not surviving a restart.
+
+- [ ] **AF — The Settings rows.** Settings (`Ctrl+,`) → System: the "Terminal font" row offers the
+      two monospace faces as chips (Cascadia Mono / Consolas) and "Terminal text size" offers `−`,
+      the current value in px, `+` and `Reset`. Switch the face, then step the size, then quit and
+      restart.
+      *Expected:* switching the face re-measures the cell, so the column count changes and the grid
+      stays aligned with the new advance; the size buttons do exactly what `Ctrl+-`/`Ctrl+=` do and
+      `Reset` is only enabled away from 12.5 px; both values are still there after a restart.
+      *Failure:* a face change that keeps the old cells (text clipped or drifting), a size that
+      jumps by more than one pixel, `Reset` enabled at the default, or a value lost on restart.
+
+- [ ] **AG — Cursor shape and blink (partly optional).** With the panel focused, make the shell emit
+      a cursor-shape request: in PowerShell run
+      `Write-Host -NoNewline "$([char]27)[5 q"` (bar), then `...[3 q` (underline), then `...[2 q`
+      (block). Optionally open a program that does this on its own (`vim`/`nvim` may switch to a bar
+      in insert mode) — that part is optional, because it depends on the program's own terminfo.
+      *Expected:* the cursor takes the requested shape in the cell the shell writes in: a 2 px bar on
+      the cell's left edge, a 2 px underline along its bottom, or a translucent block filling it.
+      `5` and `6` both paint a bar, `3` and `4` both an underline, everything else a block (the
+      blink bit is not modelled). The cursor blinks only while the panel holds the keyboard, the
+      shell is alive and reduced motion is off; it disappears when you press `Escape` back into the
+      file list, while you are scrolled back, and once the shell exited.
+      *Failure:* the shape never changes, the bar or underline painted outside the cell or at a
+      fixed pixel offset after a zoom, or a cursor still blinking in the unfocused panel.
+
 ## Known gaps
 
 These are implementation gaps and deliberate design choices, not regressions. Do not file them as
@@ -314,10 +377,10 @@ bugs; record them so the status stays honest. The phases refer to
 | Area | Gap | Reference |
 |---|---|---|
 | Mouse reporting | `?1000`/`?1006` are ignored, so no click-to-position and no wheel inside `vim`, `less` or `htop`; the wheel always scrolls Onyx's scrollback instead. | phase 5 (mouse reporting) |
+| IME | No composition path in the panel: Japanese/Chinese input is not composed before it reaches the shell (`AltGr`/dead keys are fine, they arrive as finished characters). | phase 2 (IME composition) |
 | Selection | A selection is dropped as soon as the viewport scrolls: the corners are *visible* rows, and keeping them would copy text nobody marked. Anchoring to absolute scrollback lines needs a `Screen` mapping the core crate does not expose yet. | documented limitation |
-| Wide characters | Emoji and CJK glyphs take one cell, so columns drift against monospaced text. | phase 3 (wide characters) |
-| Reflow | Resizing truncates or pads each line instead of rewrapping it. | phase 3 (reflow) |
-| Colour | ANSI 0–15 come from a fixed xterm palette, not from the Onyx theme. | phase 3 (theme palette) |
+| Combining marks | A combining mark (`e` + U+0301), a zero-width character or an emoji ZWJ sequence each get cells of their own instead of fusing, so they only *look* right in a monospace face; columns stay exact either way. | phase 3 follow-up (grapheme clustering) |
+| Run internals | A run's box is column-exact, but the glyphs inside it are laid out by the font's own advances, so a face whose advance differs from the measured `M` can drift within a long run. Short runs and column boundaries stay exact. | documented limitation |
 | Scrollback search | No find-in-scrollback: `Ctrl+F` reaches the shell as a control byte, no find bar opens. | phase 5 (scrollback search) |
 | Links | Paths and URLs are plain text — no `OSC 8` hyperlinks, no click-to-open. | phase 5 (clickable paths) |
 | Tabs | One session per panel, no tab strip and no terminal splits. | phase 5 (tabs, splits) |
