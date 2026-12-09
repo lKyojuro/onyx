@@ -475,12 +475,12 @@ impl OnyxExplorer {
                 }
                 if !is_modifier_key_name(key) {
                     let chord = KeyChord::new(mods.control, mods.alt, mods.shift, key);
-                    let spec = chord.to_spec();
-                    if self.config.keybindings.set_override(cmd_id, &spec) {
+                    let (applied, message) =
+                        apply_hotkey_override(&mut self.config.keybindings, cmd_id, &chord);
+                    if applied {
                         self.persist_config();
-                        self.status_message =
-                            Some(format!("Shortcut set to {}", chord.display_label()));
                     }
+                    self.status_message = Some(message);
                     self.capturing_hotkey_for = None;
                     cx.stop_propagation();
                     cx.notify();
@@ -968,5 +968,53 @@ impl OnyxExplorer {
                 }
             }
         }
+    }
+}
+
+fn apply_hotkey_override(
+    keybindings: &mut onyx_config::KeyBindingsConfig,
+    cmd_id: String,
+    chord: &KeyChord,
+) -> (bool, String) {
+    let spec = chord.to_spec();
+    if keybindings.set_override(cmd_id, &spec) {
+        (true, format!("Shortcut set to {}", chord.display_label()))
+    } else {
+        (
+            false,
+            format!(
+                "Shortcut {} is already assigned to another command or conflicts with a two-key prefix.",
+                chord.display_label()
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_override_reports_status_on_acceptance_and_collision() {
+        let mut kb = onyx_config::KeyBindingsConfig::default();
+
+        // Free chord succeeds with confirmation message.
+        let free = KeyChord::new(true, true, false, "h");
+        let (ok, msg) = apply_hotkey_override(&mut kb, "go-home".to_string(), &free);
+        assert!(ok);
+        assert!(msg.contains(&free.display_label()));
+
+        // Chord already bound to another command ("toggle-flatten" -> Ctrl+Shift+F) is rejected with explanation.
+        let colliding = KeyChord::new(true, false, true, "f");
+        let (ok, msg) = apply_hotkey_override(&mut kb, "go-home".to_string(), &colliding);
+        assert!(!ok);
+        assert!(msg.contains("already assigned"));
+        assert!(msg.contains(&colliding.display_label()));
+
+        // Chord matching first key of a 2-key sequence ("g") is also rejected with explanation.
+        let prefix_chord = KeyChord::new(false, false, false, "g");
+        let (ok, msg) = apply_hotkey_override(&mut kb, "preview".to_string(), &prefix_chord);
+        assert!(!ok);
+        assert!(msg.contains("already assigned"));
     }
 }

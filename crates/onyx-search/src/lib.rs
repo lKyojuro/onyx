@@ -598,13 +598,29 @@ mod tests {
         fs::write(&created, "hello indexer").unwrap();
         // Also write inside excluded dir -> must never be indexed
         fs::write(excluded.join("live_created_ignored.txt"), "ignored").unwrap();
+        // Write a non-ignored sentinel *after* the ignored file so waiting for the sentinel
+        // proves the indexer has already processed events up to this point.
+        fs::write(root.join("sentinel_after_ignored.txt"), "sentinel").unwrap();
 
         assert!(
             wait_for_hit("live_created.txt", 1),
             "IncrementalIndexer did not index newly created file"
         );
         assert!(
-            wait_for_hit("live_created_ignored", 0),
+            wait_for_hit("sentinel_after_ignored.txt", 1),
+            "IncrementalIndexer did not index sentinel file"
+        );
+        let ignored_hits = shared
+            .query(
+                Some(&root),
+                &SearchQuery {
+                    text: "live_created_ignored".to_string(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            ignored_hits.is_empty(),
             "Excluded directory file must not be indexed"
         );
 

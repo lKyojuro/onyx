@@ -448,6 +448,10 @@ pub fn get_file_reference_number(path: &Path) -> Option<u64> {
     Some((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
 }
 
+fn should_advance_mft_cursor(prev_frn: u64, next_frn: u64) -> bool {
+    next_frn > prev_frn
+}
+
 /// Enumerates NTFS MFT entries on the volume hosting `volume_root` via `FSCTL_ENUM_USN_DATA`.
 ///
 /// Stops at `ERROR_HANDLE_EOF` or once `max_records` entries have been collected. Non-elevated
@@ -536,10 +540,11 @@ pub fn enumerate_mft_volume_entries(
             break;
         }
         let batch = parse_usn_v2_buffer(&io_buf[..len])?;
-        enum_data.StartFileReferenceNumber = batch.next_usn as u64;
-        if batch.records.is_empty() {
-            break;
-        }
+        let batch_empty = batch.records.is_empty();
+        let prev_frn = enum_data.StartFileReferenceNumber;
+        let next_frn = batch.next_usn as u64;
+        let advanced = should_advance_mft_cursor(prev_frn, next_frn);
+        enum_data.StartFileReferenceNumber = next_frn;
         for rec in batch.records {
             if entries.len() >= limit {
                 break;
@@ -550,6 +555,9 @@ pub fn enumerate_mft_volume_entries(
                 file_attributes: rec.file_attributes,
                 file_name: rec.file_name,
             });
+        }
+        if batch_empty || !advanced {
+            break;
         }
     }
 
@@ -1112,5 +1120,66 @@ mod tests {
                 | Err(UsnReadError::JournalNotActive)
                 | Err(UsnReadError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn should_advance_mft_cursor_rejects_non_advancing_and_regressing_cursors() {
+        assert!(should_advance_mft_cursor(0, 1));
+        assert!(should_advance_mft_cursor(42, 100));
+        assert!(should_advance_mft_cursor(0, u64::MAX));
+
+        // Non-advancing cursors (including 0 -> 0) must stop enumeration.
+        assert!(!should_advance_mft_cursor(0, 0));
+        assert!(!should_advance_mft_cursor(100, 100));
+        assert!(!should_advance_mft_cursor(u64::MAX, u64::MAX));
+
+        // Regressing cursors (including reset to 0) must stop enumeration.
+        assert!(!should_advance_mft_cursor(100, 99));
+        assert!(!should_advance_mft_cursor(100, 0));
+
+        // Simulated multi-batch MFT enumeration terminates when cursor stalls.
+        let mut batch1 = Vec::new();
+        batch1.extend_from_slice(&50u64.to_le_bytes());
+        batch1.extend_from_slice(&encode_usn_v2_record(
+            10,
+            5,
+            100,
+            0,
+            USN_REASON_FILE_CREATE,
+            0x20,
+            "first.txt",
+        ));
+
+        let mut batch2 = Vec::new();
+        batch2.extend_from_slice(&50u64.to_le_bytes());
+        batch2.extend_from_slice(&encode_usn_v2_record(
+            20,
+            5,
+            200,
+            0,
+            USN_REASON_FILE_CREATE,
+            0x20,
+            "second.txt",
+        ));
+
+        let batches = [batch1, batch2];
+        let mut cursor = 0u64;
+        let mut collected = Vec::new();
+        let mut iterations = 0usize;
+        for raw in &batches {
+            iterations += 1;
+            let parsed = parse_usn_v2_buffer(raw).unwrap();
+            let batch_empty = parsed.records.is_empty();
+            let next_frn = parsed.next_usn as u64;
+            let advanced = should_advance_mft_cursor(cursor, next_frn);
+            cursor = next_frn;
+            collected.extend(parsed.records);
+            if batch_empty || !advanced {
+                break;
+            }
+        }
+        assert_eq!(iterations, 2);
+        assert_eq!(cursor, 50);
+        assert_eq!(collected.len(), 2);
     }
 }

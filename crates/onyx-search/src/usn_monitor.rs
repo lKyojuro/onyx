@@ -1,6 +1,6 @@
 //! NTFS USN Change Journal coordination for [`crate::IncrementalIndexer`].
 
-use crate::index::SearchIndex;
+use crate::index::{SearchIndex, UsnCheckpoint};
 use crate::types::{canonical_db_path, path_starts_with_dir};
 use crate::updater::{PathAction, is_path_excluded};
 use onyx_windows::{UsnReadError, UsnRecord, UsnVolumeReader, extract_volume_letter};
@@ -122,6 +122,7 @@ struct VolumeUsnState {
 #[derive(Default)]
 pub(crate) struct UsnVolumePool {
     volumes: HashMap<char, VolumeUsnState>,
+    pending_reconcile_volumes: HashSet<char>,
 }
 
 impl UsnVolumePool {
@@ -176,15 +177,8 @@ impl UsnVolumePool {
         };
 
         let vol_key = format!("{letter}:");
-        let checkpoint = index.get_usn_checkpoint(&vol_key).ok().flatten();
-
-        let start_usn = match checkpoint {
-            Some(cp) if cp.journal_id == reader.journal_id() => cp.last_usn,
-            _ => {
-                persist_checkpoint(index, &vol_key, reader.journal_id(), current_next_usn);
-                current_next_usn
-            }
-        };
+        let start_usn =
+            self.resolve_attach_checkpoint(letter, reader.journal_id(), current_next_usn, index);
 
         tracing::info!(
             volume = %vol_key,
@@ -201,6 +195,44 @@ impl UsnVolumePool {
         );
     }
 
+    pub(crate) fn resolve_attach_checkpoint(
+        &mut self,
+        letter: char,
+        current_journal_id: u64,
+        current_next_usn: i64,
+        index: &Arc<SearchIndex>,
+    ) -> i64 {
+        let vol_key = format!("{letter}:");
+        let checkpoint = index.get_usn_checkpoint(&vol_key).ok().flatten();
+        let (start_usn, should_persist, needs_reconcile) =
+            plan_checkpoint_resume(checkpoint.as_ref(), current_journal_id, current_next_usn);
+
+        if should_persist {
+            persist_checkpoint(index, &vol_key, current_journal_id, start_usn);
+        }
+        if needs_reconcile {
+            tracing::warn!(
+                volume = %vol_key,
+                old_journal_id = checkpoint.as_ref().map(|c| c.journal_id),
+                new_journal_id = current_journal_id,
+                "NTFS USN journal_id changed; queuing volume reconciliation"
+            );
+            self.pending_reconcile_volumes.insert(letter);
+        }
+        start_usn
+    }
+
+    pub(crate) fn collect_pending_reconcile_roots(
+        &mut self,
+        watched_roots: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        if self.pending_reconcile_volumes.is_empty() {
+            return Vec::new();
+        }
+        let letters: HashSet<char> = self.pending_reconcile_volumes.drain().collect();
+        collect_roots_for_volumes(&letters, watched_roots)
+    }
+
     pub(crate) fn poll_all(
         &mut self,
         index: &Arc<SearchIndex>,
@@ -209,7 +241,7 @@ impl UsnVolumePool {
         cancel: &CancellationToken,
     ) -> PollOutcome {
         let mut resolved = Vec::new();
-        let mut reconcile_roots = Vec::new();
+        let mut reconcile_letters: HashSet<char> = self.pending_reconcile_volumes.drain().collect();
         let mut detach_letters = Vec::new();
         let mut reset_letters = Vec::new();
         let mut checkpoint_updates: Vec<(String, u64, i64)> = Vec::new();
@@ -264,7 +296,6 @@ impl UsnVolumePool {
         }
 
         if !reset_letters.is_empty() {
-            let mut seen_roots = HashSet::new();
             for letter in reset_letters {
                 self.volumes.remove(&letter);
                 let vol_key = format!("{letter}:");
@@ -275,17 +306,12 @@ impl UsnVolumePool {
                     .find(|root| extract_volume_letter(root) == Some(letter))
                 {
                     self.try_attach_volume(letter, sample_root, index);
-                    for root in watched_roots {
-                        if extract_volume_letter(root) == Some(letter)
-                            && seen_roots.insert(root.clone())
-                        {
-                            reconcile_roots.push(root.clone());
-                        }
-                    }
+                    reconcile_letters.insert(letter);
                 }
             }
         }
 
+        let reconcile_roots = collect_roots_for_volumes(&reconcile_letters, watched_roots);
         let path_actions = plan_usn_actions(&resolved, watched_roots, excluded_dirs);
         PollOutcome {
             path_actions,
@@ -293,6 +319,35 @@ impl UsnVolumePool {
             checkpoint_updates,
         }
     }
+}
+
+fn plan_checkpoint_resume(
+    checkpoint: Option<&UsnCheckpoint>,
+    current_journal_id: u64,
+    current_next_usn: i64,
+) -> (i64, bool, bool) {
+    match checkpoint {
+        Some(cp) if cp.journal_id == current_journal_id => (cp.last_usn, false, false),
+        Some(_) => (current_next_usn, true, true),
+        None => (current_next_usn, true, false),
+    }
+}
+
+fn collect_roots_for_volumes(letters: &HashSet<char>, watched_roots: &[PathBuf]) -> Vec<PathBuf> {
+    if letters.is_empty() || watched_roots.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_roots = HashSet::new();
+    let mut reconcile_roots = Vec::new();
+    for root in watched_roots {
+        if let Some(letter) = extract_volume_letter(root)
+            && letters.contains(&letter)
+            && seen_roots.insert(root.clone())
+        {
+            reconcile_roots.push(root.clone());
+        }
+    }
+    reconcile_roots
 }
 
 /// Persists resolved USN cursors. Callers must apply the matching path actions first, so a
@@ -436,5 +491,36 @@ mod tests {
         assert!(!pool.has_active_volumes());
         assert!(!pool.is_volume_active(Path::new(r"C:\Users")));
         assert!(!pool.is_volume_active(Path::new(r"\\server\share")));
+    }
+
+    #[test]
+    fn journal_id_change_updates_checkpoint_and_queues_volume_reconcile() {
+        let index = Arc::new(SearchIndex::open_in_memory().unwrap());
+        let mut pool = UsnVolumePool::default();
+        let watched = vec![
+            PathBuf::from(r"C:\Alpha"),
+            PathBuf::from(r"C:\Alpha"),
+            PathBuf::from(r"D:\Beta"),
+        ];
+
+        // Initial attach with no prior checkpoint persists cursor without queuing reconcile.
+        assert_eq!(pool.resolve_attach_checkpoint('C', 100, 500, &index), 500);
+        assert!(pool.collect_pending_reconcile_roots(&watched).is_empty());
+
+        // Matching journal_id resumes from persisted cursor without queuing reconcile.
+        assert_eq!(pool.resolve_attach_checkpoint('C', 100, 900, &index), 500);
+        assert!(pool.collect_pending_reconcile_roots(&watched).is_empty());
+
+        // Changed journal_id resets cursor to current_next_usn and queues volume roots for reconcile.
+        assert_eq!(pool.resolve_attach_checkpoint('C', 200, 120, &index), 120);
+        let cp = index.get_usn_checkpoint("C:").unwrap().unwrap();
+        assert_eq!(cp.journal_id, 200);
+        assert_eq!(cp.last_usn, 120);
+
+        let outcome = pool.poll_all(&index, &watched, &[], &CancellationToken::new());
+        assert_eq!(outcome.reconcile_roots, vec![PathBuf::from(r"C:\Alpha")]);
+        // Subsequent poll does not repeat the already-drained reconcile.
+        let second = pool.poll_all(&index, &watched, &[], &CancellationToken::new());
+        assert!(second.reconcile_roots.is_empty());
     }
 }

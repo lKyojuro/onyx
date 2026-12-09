@@ -961,12 +961,116 @@ fn sftp_upload_commands(
     ))
 }
 
+enum SftpCleanupTarget {
+    Remote {
+        vpath: RemoteVirtualPath,
+        creds: RemoteCredentials,
+    },
+    #[cfg(test)]
+    Custom(Box<dyn FnOnce(&str) + Send>),
+}
+
+/// Ensures a remote SFTP upload staging file (`<parent>/.onyx-upload-...part`) is cleaned up
+/// via best-effort `rm` if `put` or `rename` fails, is cancelled, or its future is dropped.
+struct SftpStagingGuard {
+    cleanup_script: String,
+    target: Option<SftpCleanupTarget>,
+}
+
+impl SftpStagingGuard {
+    fn new(vpath: RemoteVirtualPath, creds: RemoteCredentials, cleanup_script: String) -> Self {
+        Self {
+            cleanup_script,
+            target: Some(SftpCleanupTarget::Remote { vpath, creds }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cleanup<F>(cleanup_script: String, f: F) -> Self
+    where
+        F: FnOnce(&str) + Send + 'static,
+    {
+        Self {
+            cleanup_script,
+            target: Some(SftpCleanupTarget::Custom(Box::new(f))),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.target = None;
+    }
+
+    async fn cleanup_async(&mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        match target {
+            SftpCleanupTarget::Remote { vpath, creds } => {
+                let script = self.cleanup_script.clone();
+                run_sftp_staging_cleanup_async(vpath, creds, script).await;
+            }
+            #[cfg(test)]
+            SftpCleanupTarget::Custom(f) => {
+                f(&self.cleanup_script);
+            }
+        }
+    }
+}
+
+impl Drop for SftpStagingGuard {
+    fn drop(&mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        let script = std::mem::take(&mut self.cleanup_script);
+        match target {
+            SftpCleanupTarget::Remote { vpath, creds } => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        run_sftp_staging_cleanup_async(vpath, creds, script).await;
+                    });
+                } else {
+                    std::thread::spawn(move || {
+                        let cancel = CancellationToken::new();
+                        let _ = run_sftp_batch_blocking(&vpath, &creds, &script, &cancel);
+                    });
+                }
+            }
+            #[cfg(test)]
+            SftpCleanupTarget::Custom(f) => {
+                f(&script);
+            }
+        }
+    }
+}
+
+async fn run_sftp_staging_cleanup_async(
+    vpath: RemoteVirtualPath,
+    creds: RemoteCredentials,
+    cleanup_script: String,
+) {
+    let cleanup_cancel = CancellationToken::new();
+    let worker_cancel = cleanup_cancel.clone();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        run_sftp_batch_blocking(&vpath, &creds, &cleanup_script, &worker_cancel)
+    });
+    if tokio::time::timeout(Duration::from_secs(5), cleanup)
+        .await
+        .is_err()
+    {
+        cleanup_cancel.cancel();
+    }
+}
+
 async fn sftp_upload_file(
     local_src: &Path,
     dest_vpath: &RemoteVirtualPath,
     creds: &RemoteCredentials,
     cancel: CancellationToken,
 ) -> OnyxResult<u64> {
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
     let len = tokio::fs::metadata(local_src).await?.len();
     let id = NEXT_SFTP_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
     let time = SystemTime::now()
@@ -976,31 +1080,24 @@ async fn sftp_upload_file(
     let staging_name = format!(".onyx-upload-{}-{time}-{id}.part", std::process::id());
     let (script, clean_up) =
         sftp_upload_commands(local_src, &dest_vpath.remote_path, &staging_name)?;
+    let mut staging_guard = SftpStagingGuard::new(dest_vpath.clone(), creds.clone(), clean_up);
     let vpath_owned = dest_vpath.clone();
     let creds_owned = creds.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let join_res = tokio::task::spawn_blocking(move || {
         run_sftp_batch_blocking(&vpath_owned, &creds_owned, &script, &cancel)
     })
-    .await
-    .map_err(|err| OnyxError::OperationFailed {
-        message: format!("SFTP upload join failed: {err}"),
-    })?;
-    if let Err(err) = result {
-        let cleanup_cancel = CancellationToken::new();
-        let worker_cancel = cleanup_cancel.clone();
-        let vpath = dest_vpath.clone();
-        let creds = creds.clone();
-        let cleanup = tokio::task::spawn_blocking(move || {
-            run_sftp_batch_blocking(&vpath, &creds, &clean_up, &worker_cancel)
-        });
-        if tokio::time::timeout(Duration::from_secs(3), cleanup)
-            .await
-            .is_err()
-        {
-            cleanup_cancel.cancel();
-        }
+    .await;
+    let outcome = match join_res {
+        Ok(res) => res,
+        Err(err) => Err(OnyxError::OperationFailed {
+            message: format!("SFTP upload join failed: {err}"),
+        }),
+    };
+    if let Err(err) = outcome {
+        staging_guard.cleanup_async().await;
         return Err(err);
     }
+    staging_guard.disarm();
     Ok(len)
 }
 
@@ -1842,5 +1939,51 @@ mod tests {
             completed.exists(),
             "a temp file renamed into place is left alone"
         );
+    }
+
+    #[tokio::test]
+    async fn sftp_staging_guard_runs_rm_cleanup_on_failure_cancel_or_drop_unless_disarmed() {
+        let (_, cleanup_cmd) = sftp_upload_commands(
+            Path::new("local.txt"),
+            "/remote/target.txt",
+            ".onyx-upload-test.part",
+        )
+        .unwrap();
+
+        // 1. Dropped without disarming (e.g. outer future cancelled mid-transfer): runs cleanup once.
+        let cleaned = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let recorded = std::sync::Arc::clone(&cleaned);
+            let _guard = SftpStagingGuard::with_cleanup(cleanup_cmd.clone(), move |script| {
+                recorded.lock().unwrap().push(script.to_string());
+            });
+        }
+        assert_eq!(cleaned.lock().unwrap().as_slice(), &[cleanup_cmd.as_str()]);
+
+        // 2. Explicit async cleanup on failure/cancel runs once, and subsequent Drop is a no-op.
+        let cleaned_async = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let recorded = std::sync::Arc::clone(&cleaned_async);
+            let mut guard = SftpStagingGuard::with_cleanup(cleanup_cmd.clone(), move |script| {
+                recorded.lock().unwrap().push(script.to_string());
+            });
+            guard.cleanup_async().await;
+            drop(guard);
+        }
+        assert_eq!(
+            cleaned_async.lock().unwrap().as_slice(),
+            &[cleanup_cmd.as_str()]
+        );
+
+        // 3. Disarmed after successful put + rename: never runs cleanup.
+        let disarmed_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let recorded = std::sync::Arc::clone(&disarmed_calls);
+            let mut guard = SftpStagingGuard::with_cleanup(cleanup_cmd, move |script| {
+                recorded.lock().unwrap().push(script.to_string());
+            });
+            guard.disarm();
+        }
+        assert!(disarmed_calls.lock().unwrap().is_empty());
     }
 }

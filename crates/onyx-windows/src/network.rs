@@ -26,6 +26,46 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::{PCWSTR, PWSTR};
 
 const INITIAL_ENUM_BUFFER_WORDS: usize = 2048;
+const MAX_ENUM_BUF_BYTES: usize = 1024 * 1024;
+const MAX_ENUM_ITERATIONS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoreDataAction {
+    Resize(usize),
+    ReturnPartial,
+    Fail,
+}
+
+fn next_enum_buffer_words(current_words: usize, reported_bytes: usize) -> Option<usize> {
+    let word_bytes = std::mem::size_of::<usize>();
+    let max_words = MAX_ENUM_BUF_BYTES / word_bytes;
+    if current_words >= max_words {
+        return None;
+    }
+    let current_bytes = current_words.saturating_mul(word_bytes);
+    let desired_bytes = reported_bytes
+        .max(current_bytes.saturating_mul(2))
+        .min(MAX_ENUM_BUF_BYTES);
+    let needed_words = desired_bytes
+        .div_ceil(word_bytes)
+        .max(current_words.saturating_add(1))
+        .min(max_words);
+    (needed_words > current_words).then_some(needed_words)
+}
+
+fn plan_more_data_action(
+    current_words: usize,
+    reported_bytes: usize,
+    has_partial_results: bool,
+) -> MoreDataAction {
+    if let Some(needed_words) = next_enum_buffer_words(current_words, reported_bytes) {
+        MoreDataAction::Resize(needed_words)
+    } else if has_partial_results {
+        MoreDataAction::ReturnPartial
+    } else {
+        MoreDataAction::Fail
+    }
+}
 
 /// Classification of a Windows network connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,7 +576,7 @@ fn enumerate_wnet_scope(
     let mut buffer = vec![0usize; INITIAL_ENUM_BUFFER_WORDS];
     let mut results = Vec::new();
 
-    loop {
+    for _ in 0..MAX_ENUM_ITERATIONS {
         let mut count = u32::MAX;
         let mut byte_size =
             u32::try_from(std::mem::size_of_val(buffer.as_slice())).unwrap_or(u32::MAX);
@@ -556,11 +596,19 @@ fn enumerate_wnet_scope(
             break;
         }
         if enum_err == ERROR_MORE_DATA {
-            let current_bytes = std::mem::size_of_val(buffer.as_slice());
-            let required_bytes = (byte_size as usize).max(current_bytes.saturating_mul(2));
-            let needed_words = required_bytes.div_ceil(std::mem::size_of::<usize>());
-            buffer.resize(needed_words.max(buffer.len() + 1), 0);
-            continue;
+            match plan_more_data_action(buffer.len(), byte_size as usize, !results.is_empty()) {
+                MoreDataAction::Resize(needed_words) => {
+                    buffer.resize(needed_words, 0);
+                    continue;
+                }
+                MoreDataAction::ReturnPartial => break,
+                MoreDataAction::Fail => {
+                    return Err(format_wnet_error(
+                        enum_err.0,
+                        "Failed to enumerate network connections",
+                    ));
+                }
+            }
         }
         if enum_err != NO_ERROR {
             return Err(format_wnet_error(
@@ -1082,5 +1130,59 @@ mod tests {
         assert_eq!(unc.kind(), NetworkShareKind::UncConnection);
         assert_eq!(unc.root_path(), PathBuf::from(r"\\nas\public"));
         assert_eq!(unc.display_label(), r"\\nas\public");
+    }
+
+    #[test]
+    fn enum_buffer_growth_and_cap_terminate_cleanly() {
+        let word_bytes = std::mem::size_of::<usize>();
+        let max_words = MAX_ENUM_BUF_BYTES / word_bytes;
+
+        // Doubles when reported_bytes is zero or smaller than current size.
+        assert_eq!(
+            next_enum_buffer_words(INITIAL_ENUM_BUFFER_WORDS, 0),
+            Some(INITIAL_ENUM_BUFFER_WORDS * 2)
+        );
+
+        // Honors larger reported_bytes up to the maximum cap.
+        let requested_bytes = 128 * 1024;
+        assert_eq!(
+            next_enum_buffer_words(INITIAL_ENUM_BUFFER_WORDS, requested_bytes),
+            Some(requested_bytes.div_ceil(word_bytes))
+        );
+
+        // Clamps oversized reported_bytes to MAX_ENUM_BUF_BYTES, then returns None at the cap.
+        assert_eq!(
+            next_enum_buffer_words(INITIAL_ENUM_BUFFER_WORDS, MAX_ENUM_BUF_BYTES * 4),
+            Some(max_words)
+        );
+        assert_eq!(
+            next_enum_buffer_words(max_words, MAX_ENUM_BUF_BYTES * 4),
+            None
+        );
+
+        // Repeated doubling reaches the cap well within MAX_ENUM_ITERATIONS.
+        let mut words = INITIAL_ENUM_BUFFER_WORDS;
+        let mut steps = 0usize;
+        while let Some(next_words) = next_enum_buffer_words(words, 0) {
+            assert!(next_words > words);
+            words = next_words;
+            steps += 1;
+            assert!(steps <= MAX_ENUM_ITERATIONS);
+        }
+        assert_eq!(words, max_words);
+
+        // At the cap, partial results are preserved instead of failing.
+        assert_eq!(
+            plan_more_data_action(INITIAL_ENUM_BUFFER_WORDS, 0, true),
+            MoreDataAction::Resize(INITIAL_ENUM_BUFFER_WORDS * 2)
+        );
+        assert_eq!(
+            plan_more_data_action(max_words, 0, true),
+            MoreDataAction::ReturnPartial
+        );
+        assert_eq!(
+            plan_more_data_action(max_words, 0, false),
+            MoreDataAction::Fail
+        );
     }
 }

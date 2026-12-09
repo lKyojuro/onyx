@@ -557,6 +557,11 @@ fn run_indexer_loop(
             let active = usn_pool.sync_volumes(&roots_vec, &index);
             sync_notify_watcher(&watcher, &notify_watched, &roots_vec, &usn_pool);
             set_usn_active_and_notify(&usn_active, &backend_callback, active);
+            for root in usn_pool.collect_pending_reconcile_roots(&roots_vec) {
+                if !pending_reconciles.contains(&root) {
+                    pending_reconciles.push_back(root);
+                }
+            }
             need_usn_sync = false;
         }
 

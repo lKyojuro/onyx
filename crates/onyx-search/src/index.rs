@@ -45,19 +45,33 @@ impl fmt::Debug for SearchIndex {
 
 impl SearchIndex {
     /// Opens or creates an on-disk SQLite search index at `db_path` using WAL mode.
+    /// If the existing database is corrupt or fails schema/integrity checks, it is
+    /// quarantined (renamed with a `.corrupt-<timestamp>` suffix) and recreated cleanly.
     pub fn open(db_path: &Path) -> OnyxResult<Self> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(db_path).map_err(db_err)?;
-        configure_connection(&conn, true)?;
-        init_schema(&mut conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            excluded_dirs: Mutex::new(Vec::new()),
-        })
+        match open_and_initialize_file(db_path) {
+            Ok(conn) => Ok(Self {
+                conn: Mutex::new(conn),
+                excluded_dirs: Mutex::new(Vec::new()),
+            }),
+            Err(initial_err) => {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %initial_err,
+                    "SearchIndex SQLite DB failed integrity check or open; recovering by recreating"
+                );
+                quarantine_corrupt_db(db_path);
+                let conn = open_and_initialize_file(db_path)?;
+                Ok(Self {
+                    conn: Mutex::new(conn),
+                    excluded_dirs: Mutex::new(Vec::new()),
+                })
+            }
+        }
     }
 
     /// Opens an isolated in-memory SQLite search index (ideal for tests and ephemeral caches).
@@ -614,21 +628,32 @@ impl SearchIndex {
         Ok(results)
     }
 
-    /// Returns whether the index contains at least one entry under `root`.
+    /// Returns whether the index contains at least one entry at or under `root`.
     pub fn has_entries_under(&self, root: &Path) -> OnyxResult<bool> {
-        let Some((lower, upper)) = dir_descendant_bounds(root) else {
+        let exact_key = normalize_db_path_key(root);
+        if exact_key.is_empty() {
             return Ok(false);
-        };
+        }
+        let bounds = dir_descendant_bounds(root);
 
         let conn = self.lock_conn()?;
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM indexed_files WHERE path_key > ?1 AND path_key < ?2 LIMIT 1",
-                params![lower, upper],
+        let found: Option<i64> = if let Some((lower, upper)) = bounds {
+            conn.query_row(
+                "SELECT 1 FROM indexed_files WHERE path_key = ?1 OR (path_key > ?2 AND path_key < ?3) LIMIT 1",
+                params![exact_key, lower, upper],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(db_err)?;
+            .map_err(db_err)?
+        } else {
+            conn.query_row(
+                "SELECT 1 FROM indexed_files WHERE path_key = ?1 LIMIT 1",
+                params![exact_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?
+        };
         Ok(found.is_some())
     }
 
@@ -815,6 +840,42 @@ pub(crate) fn is_definitely_missing_io_error(err: &std::io::Error) -> bool {
 /// Upper bound for the FTS5 search index SQLite page cache, in KiB
 /// (negative `cache_size` semantics). Caps idle RAM while staying fast for FTS5 queries.
 const MAX_PAGE_CACHE_KIB: i64 = -2048;
+
+fn open_and_initialize_file(db_path: &Path) -> OnyxResult<Connection> {
+    let mut conn = Connection::open(db_path).map_err(db_err)?;
+    configure_connection(&conn, true)?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+        .map_err(db_err)?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(OnyxError::Database {
+            message: format!("SQLite quick_check failed: {check}"),
+        });
+    }
+    init_schema(&mut conn)?;
+    Ok(conn)
+}
+
+fn quarantine_corrupt_db(path: &Path) {
+    let ts = current_unix_secs();
+    let suffix_tag = format!(".corrupt-{ts}");
+    for ext in ["", "-wal", "-shm"] {
+        let candidate = append_suffix(path, ext);
+        if candidate.exists() {
+            let corrupt_backup = append_suffix(&candidate, &suffix_tag);
+            let _ = std::fs::remove_file(&corrupt_backup);
+            if std::fs::rename(&candidate, &corrupt_backup).is_err() {
+                let _ = std::fs::remove_file(&candidate);
+            }
+        }
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> OnyxResult<()> {
     conn.busy_timeout(Duration::from_millis(5000))
@@ -1562,5 +1623,74 @@ mod tests {
                 assert!(!idx_names.contains(&"desktop.ini"));
             }
         }
+    }
+
+    #[test]
+    fn corrupt_search_db_is_quarantined_and_recreated() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db_path = temp.path().join("search.db");
+        let wal_path = append_suffix(&db_path, "-wal");
+        let shm_path = append_suffix(&db_path, "-shm");
+        std::fs::write(&db_path, b"not a valid sqlite database file!").unwrap();
+        std::fs::write(&wal_path, b"corrupt wal").unwrap();
+        std::fs::write(&shm_path, b"corrupt shm").unwrap();
+
+        let index = SearchIndex::open(&db_path).unwrap();
+        let entry = FileEntry {
+            path: temp.path().join("recovered.txt"),
+            name: "recovered.txt".to_string(),
+            extension: Some("txt".to_string()),
+            kind: FileKind::File,
+            size: 42,
+            modified: Some(1_700_000_000),
+            created: None,
+            attributes: FileAttributes::default(),
+            is_symlink: false,
+            symlink_target: None,
+            type_label: "Text Document".to_string(),
+        };
+        index.upsert_entry(&entry).unwrap();
+
+        let hits = index
+            .query(
+                Some(temp.path()),
+                &SearchQuery {
+                    text: "recovered".to_string(),
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let quarantined: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(
+            quarantined.iter().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("search.db.corrupt-")),
+            "expected quarantined search.db.corrupt-* backup, got: {quarantined:?}"
+        );
+    }
+
+    #[test]
+    fn has_entries_under_matches_root_directory_entry_without_descendants() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let empty_dir = temp.path().join("empty_folder");
+        std::fs::create_dir(&empty_dir).unwrap();
+
+        let index = SearchIndex::open_in_memory().unwrap();
+        assert!(!index.has_entries_under(&empty_dir).unwrap());
+
+        index.upsert_path(&empty_dir).unwrap();
+        assert!(
+            index.has_entries_under(&empty_dir).unwrap(),
+            "directory containing only its own root row must be treated as indexed"
+        );
+        let sibling_prefix = temp.path().join("empty");
+        assert!(!index.has_entries_under(&sibling_prefix).unwrap());
     }
 }

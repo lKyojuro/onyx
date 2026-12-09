@@ -21,16 +21,24 @@ CREATE TABLE IF NOT EXISTS folder_sizes (
     file_count INTEGER NOT NULL,
     truncated INTEGER NOT NULL,
     mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 ";
 
+/// Returns the directory's modification time as `(unix_secs, subsec_nanos)` (UTC), if available.
+#[must_use]
+pub fn dir_mtime_parts(path: &Path) -> Option<(i64, u32)> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    let secs = i64::try_from(duration.as_secs()).ok()?;
+    Some((secs, duration.subsec_nanos()))
+}
+
 /// Returns the directory's modification time as Unix seconds (UTC), if available.
 #[must_use]
 pub fn dir_mtime_secs(path: &Path) -> Option<i64> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
-    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(duration.as_secs()).ok()
+    dir_mtime_parts(path).map(|(secs, _)| secs)
 }
 
 fn normalize_folder_key(path: &Path) -> String {
@@ -102,8 +110,40 @@ impl FolderSizeStore {
         })
     }
 
+    /// Returns the directory's modification time as `(unix_secs, subsec_nanos)` (UTC), if available.
+    #[must_use]
+    pub fn dir_mtime(path: &Path) -> Option<(i64, u32)> {
+        dir_mtime_parts(path)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn load_cached_row(&self, path: &Path) -> OnyxResult<Option<(CachedFolderSize, i64, i64)>> {
+        let key = normalize_folder_key(path);
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT total_bytes, file_count, truncated, mtime_secs, mtime_nanos
+             FROM folder_sizes
+             WHERE path = ?1",
+            params![key],
+            |row| {
+                let total_bytes: i64 = row.get(0)?;
+                let file_count: i64 = row.get(1)?;
+                let truncated: i64 = row.get(2)?;
+                let mtime_secs: i64 = row.get(3)?;
+                let mtime_nanos: i64 = row.get(4)?;
+                let cached = CachedFolderSize::new(
+                    u64::try_from(total_bytes).unwrap_or(0),
+                    u64::try_from(file_count).unwrap_or(0),
+                    truncated != 0,
+                );
+                Ok((cached, mtime_secs, mtime_nanos))
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)
     }
 
     /// Looks up a cached folder size for `path`, returning `Some` only if `mtime_secs` matches.
@@ -112,53 +152,54 @@ impl FolderSizeStore {
         path: &Path,
         current_mtime_secs: i64,
     ) -> OnyxResult<Option<CachedFolderSize>> {
-        let key = normalize_folder_key(path);
-        let conn = self.lock();
-        let row = conn
-            .query_row(
-                "SELECT total_bytes, file_count, truncated, mtime_secs
-                 FROM folder_sizes
-                 WHERE path = ?1",
-                params![key],
-                |row| {
-                    let total_bytes: i64 = row.get(0)?;
-                    let file_count: i64 = row.get(1)?;
-                    let truncated: i64 = row.get(2)?;
-                    let mtime_secs: i64 = row.get(3)?;
-                    Ok((total_bytes, file_count, truncated, mtime_secs))
-                },
-            )
-            .optional()
-            .map_err(map_sqlite_err)?;
+        Ok(self
+            .load_cached_row(path)?
+            .and_then(|(cached, mtime_secs, _)| {
+                (mtime_secs == current_mtime_secs).then_some(cached)
+            }))
+    }
 
-        Ok(
-            row.and_then(|(total_bytes, file_count, truncated, mtime_secs)| {
-                if mtime_secs == current_mtime_secs {
-                    Some(CachedFolderSize::new(
-                        u64::try_from(total_bytes).unwrap_or(0),
-                        u64::try_from(file_count).unwrap_or(0),
-                        truncated != 0,
-                    ))
-                } else {
-                    None
-                }
-            }),
-        )
+    /// Looks up a cached folder size for `path`, returning `Some` only if both `mtime_secs`
+    /// and `mtime_nanos` match.
+    pub fn get_if_fresh_with_nanos(
+        &self,
+        path: &Path,
+        current_mtime_secs: i64,
+        current_mtime_nanos: u32,
+    ) -> OnyxResult<Option<CachedFolderSize>> {
+        let target_nanos = i64::from(current_mtime_nanos);
+        Ok(self
+            .load_cached_row(path)?
+            .and_then(|(cached, mtime_secs, mtime_nanos)| {
+                (mtime_secs == current_mtime_secs && mtime_nanos == target_nanos).then_some(cached)
+            }))
     }
 
     /// Inserts or updates a cached folder size along with the directory's `mtime_secs`.
     pub fn upsert(&self, path: &Path, size: CachedFolderSize, mtime_secs: i64) -> OnyxResult<()> {
+        self.upsert_with_nanos(path, size, mtime_secs, 0)
+    }
+
+    /// Inserts or updates a cached folder size along with the directory's `(mtime_secs, mtime_nanos)`.
+    pub fn upsert_with_nanos(
+        &self,
+        path: &Path,
+        size: CachedFolderSize,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+    ) -> OnyxResult<()> {
         let key = normalize_folder_key(path);
         let updated_at = unix_now_secs();
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO folder_sizes (path, total_bytes, file_count, truncated, mtime_secs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO folder_sizes (path, total_bytes, file_count, truncated, mtime_secs, mtime_nanos, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
                 total_bytes = excluded.total_bytes,
                 file_count = excluded.file_count,
                 truncated = excluded.truncated,
                 mtime_secs = excluded.mtime_secs,
+                mtime_nanos = excluded.mtime_nanos,
                 updated_at = excluded.updated_at",
             params![
                 key,
@@ -166,6 +207,7 @@ impl FolderSizeStore {
                 i64::try_from(size.file_count).unwrap_or(i64::MAX),
                 i64::from(size.truncated),
                 mtime_secs,
+                i64::from(mtime_nanos),
                 updated_at,
             ],
         )
@@ -178,7 +220,32 @@ impl FolderSizeStore {
     /// Returns the number of entries written. If `entries` is empty, returns `Ok(0)`
     /// without locking the database.
     pub fn upsert_batch(&self, entries: &[(PathBuf, CachedFolderSize, i64)]) -> OnyxResult<usize> {
-        if entries.is_empty() {
+        self.upsert_batch_rows(
+            entries
+                .iter()
+                .map(|(p, s, secs)| (p.as_path(), *s, *secs, 0u32)),
+        )
+    }
+
+    /// Inserts or updates a batch of cached folder sizes with nanosecond `mtime` precision
+    /// in a single transaction.
+    pub fn upsert_batch_with_nanos(
+        &self,
+        entries: &[(PathBuf, CachedFolderSize, i64, u32)],
+    ) -> OnyxResult<usize> {
+        self.upsert_batch_rows(
+            entries
+                .iter()
+                .map(|(p, s, secs, nanos)| (p.as_path(), *s, *secs, *nanos)),
+        )
+    }
+
+    fn upsert_batch_rows<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a Path, CachedFolderSize, i64, u32)>,
+    ) -> OnyxResult<usize> {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
             return Ok(0);
         }
 
@@ -189,18 +256,19 @@ impl FolderSizeStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO folder_sizes (path, total_bytes, file_count, truncated, mtime_secs, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    "INSERT INTO folder_sizes (path, total_bytes, file_count, truncated, mtime_secs, mtime_nanos, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(path) DO UPDATE SET
                         total_bytes = excluded.total_bytes,
                         file_count = excluded.file_count,
                         truncated = excluded.truncated,
                         mtime_secs = excluded.mtime_secs,
+                        mtime_nanos = excluded.mtime_nanos,
                         updated_at = excluded.updated_at",
                 )
                 .map_err(map_sqlite_err)?;
 
-            for (path, size, mtime_secs) in entries {
+            for (path, size, mtime_secs, mtime_nanos) in iter {
                 let key = normalize_folder_key(path);
                 stmt.execute(params![
                     key,
@@ -208,6 +276,7 @@ impl FolderSizeStore {
                     i64::try_from(size.file_count).unwrap_or(i64::MAX),
                     i64::from(size.truncated),
                     mtime_secs,
+                    i64::from(mtime_nanos),
                     updated_at,
                 ])
                 .map_err(map_sqlite_err)?;
@@ -283,6 +352,35 @@ fn configure_and_migrate(conn: &Connection) -> OnyxResult<()> {
     ))
     .map_err(map_sqlite_err)?;
     conn.execute_batch(SCHEMA_SQL).map_err(map_sqlite_err)?;
+    ensure_mtime_nanos_column(conn)?;
+    Ok(())
+}
+
+fn ensure_mtime_nanos_column(conn: &Connection) -> OnyxResult<()> {
+    let has_col: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(folder_sizes);")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(map_sqlite_err)?;
+        let mut found = false;
+        for name in rows {
+            if name
+                .map_err(map_sqlite_err)?
+                .eq_ignore_ascii_case("mtime_nanos")
+            {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_col {
+        conn.execute_batch(
+            "ALTER TABLE folder_sizes ADD COLUMN mtime_nanos INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(map_sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -443,5 +541,95 @@ mod tests {
         assert_eq!(store.get_if_fresh(&p2, 2_000).unwrap(), None);
         // New mtime is fresh with updated size
         assert_eq!(store.get_if_fresh(&p2, 2_500).unwrap(), Some(s2_updated));
+    }
+
+    #[test]
+    fn folder_size_store_subsecond_mtime_invalidates_same_second() {
+        let store = FolderSizeStore::open_in_memory().unwrap();
+        let path = PathBuf::from(r"D:\Workspace\SubSecond");
+        let initial = CachedFolderSize::new(1024, 3, false);
+
+        store
+            .upsert_with_nanos(&path, initial, 1_700_000_500, 123_456_789)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(&path, 1_700_000_500, 123_456_789)
+                .unwrap(),
+            Some(initial)
+        );
+        // Modification within the exact same second (only sub-second nanoseconds changed) invalidates cache.
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(&path, 1_700_000_500, 123_456_790)
+                .unwrap(),
+            None
+        );
+
+        let updated = CachedFolderSize::new(2048, 4, false);
+        assert_eq!(
+            store
+                .upsert_batch_with_nanos(&[(path.clone(), updated, 1_700_000_500, 999_000_000)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(&path, 1_700_000_500, 123_456_789)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(&path, 1_700_000_500, 999_000_000)
+                .unwrap(),
+            Some(updated)
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let (secs, nanos) = FolderSizeStore::dir_mtime(tmp.path()).unwrap();
+        assert_eq!(dir_mtime_secs(tmp.path()), Some(secs));
+        let _ = nanos;
+    }
+
+    #[test]
+    fn folder_size_store_migrates_legacy_schema_without_mtime_nanos() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_folder_sizes.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE folder_sizes (
+                    path TEXT PRIMARY KEY,
+                    total_bytes INTEGER NOT NULL,
+                    file_count INTEGER NOT NULL,
+                    truncated INTEGER NOT NULL,
+                    mtime_secs INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO folder_sizes (path, total_bytes, file_count, truncated, mtime_secs, updated_at)
+                VALUES ('d:\\legacy', 4096, 8, 0, 1700000100, 1700000200);",
+            )
+            .unwrap();
+        }
+
+        let store = FolderSizeStore::open(&db_path).unwrap();
+        let legacy_path = Path::new(r"D:\Legacy");
+        assert_eq!(
+            store.get_if_fresh(legacy_path, 1_700_000_100).unwrap(),
+            Some(CachedFolderSize::new(4096, 8, false))
+        );
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(legacy_path, 1_700_000_100, 0)
+                .unwrap(),
+            Some(CachedFolderSize::new(4096, 8, false))
+        );
+        assert_eq!(
+            store
+                .get_if_fresh_with_nanos(legacy_path, 1_700_000_100, 1)
+                .unwrap(),
+            None
+        );
     }
 }

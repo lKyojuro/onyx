@@ -2087,6 +2087,10 @@ impl OnyxExplorer {
             FileOperation::CopyItems { .. } | FileOperation::MoveItems { .. }
         );
         let is_move_op = matches!(operation, FileOperation::MoveItems { .. });
+        let is_local_rename = matches!(
+            operation,
+            FileOperation::Rename { .. } | FileOperation::BatchRename(_)
+        );
         let is_undo = matches!(operation, FileOperation::Undo);
         let is_redo = matches!(operation, FileOperation::Redo);
         let is_recycle_delete = matches!(operation, FileOperation::Recycle(_));
@@ -2197,6 +2201,12 @@ impl OnyxExplorer {
                             let succeeded_count = match &result {
                                 Ok(Some(report)) => report.succeeded.len(),
                                 _ => 0,
+                            };
+                            let rename_pairs = if is_local_rename && let Ok(Some(report)) = &result
+                            {
+                                extract_rename_pairs(report)
+                            } else {
+                                Vec::new()
                             };
                             explorer.active_operation = None;
                             explorer.can_undo = can_undo;
@@ -2323,6 +2333,9 @@ impl OnyxExplorer {
                                 }
                                 explorer.refresh_affected_paths(&affected, cx);
                             }
+                            if !rename_pairs.is_empty() {
+                                explorer.migrate_tags_for_renames(rename_pairs, cx);
+                            }
                             while let Some(next_op) = explorer.queued_operations.pop_front() {
                                 if let Some(message) = next_op.refusal_message() {
                                     explorer.status_message = Some(message.to_string());
@@ -2371,6 +2384,71 @@ impl OnyxExplorer {
                 self.load_secondary_directory(secondary, false, false, cx);
             }
         }
+    }
+
+    pub(super) fn migrate_tags_for_renames(
+        &mut self,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        for (old_path, new_path) in &pairs {
+            if let Some(tags) = self.entry_tags.remove(&rename_tag_key(old_path)) {
+                self.entry_tags.insert(rename_tag_key(new_path), tags);
+            }
+        }
+        let existing_store = self.metadata_store.clone();
+        let meta_db_path = self
+            .config_store
+            .dir()
+            .join("cache")
+            .join("metadata.sqlite");
+        let runtime = Arc::clone(&self.runtime);
+        let (tx, rx) = oneshot::channel::<Option<Arc<MetadataStore>>>();
+        runtime.spawn_blocking(move || {
+            let store = match existing_store {
+                Some(s) => s,
+                None => match MetadataStore::open(&meta_db_path) {
+                    Ok(s) => Arc::new(s),
+                    Err(err) => {
+                        eprintln!(
+                            "failed to open MetadataStore '{}' for tag rename migration: {err}",
+                            meta_db_path.display()
+                        );
+                        let _ = tx.send(None);
+                        return;
+                    }
+                },
+            };
+            for (old_path, new_path) in &pairs {
+                if let Err(err) = store.rename_tagged_path(old_path, new_path) {
+                    eprintln!(
+                        "failed to migrate tags from '{}' to '{}': {err}",
+                        old_path.display(),
+                        new_path.display()
+                    );
+                }
+            }
+            let _ = tx.send(Some(store));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(store)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |explorer, cx| {
+                if explorer.metadata_store.is_none() {
+                    explorer.metadata_store = Some(store);
+                }
+                if let Some(active) = explorer.active_tag_filter() {
+                    explorer.reload_tag_view(active, cx);
+                } else {
+                    explorer.refresh_tags_for_visible_entries(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
@@ -2487,6 +2565,29 @@ impl OnyxExplorer {
     }
 }
 
+fn rename_tag_key(path: &Path) -> String {
+    let display = normalize_display_path(path);
+    #[cfg(windows)]
+    {
+        display.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        display
+    }
+}
+
+fn extract_rename_pairs(report: &OperationReport) -> Vec<(PathBuf, PathBuf)> {
+    match &report.undo_action {
+        Some(UndoAction::ReverseRename { from, to }) => vec![(to.clone(), from.clone())],
+        Some(UndoAction::ReverseMoves(moves)) => moves
+            .iter()
+            .map(|(new_path, old_path)| (old_path.clone(), new_path.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2527,5 +2628,61 @@ mod tests {
 
         assert!(FileOperation::EmptyRecycleBin.refusal_message().is_none());
         assert!(FileOperation::Undo.refusal_message().is_none());
+    }
+
+    #[test]
+    fn extract_rename_pairs_maps_single_and_batch_rename_undo_actions() {
+        let single_report = OperationReport {
+            succeeded: vec![PathBuf::from(r"C:\Work\new.txt")],
+            undo_action: Some(UndoAction::ReverseRename {
+                from: PathBuf::from(r"C:\Work\new.txt"),
+                to: PathBuf::from(r"C:\Work\old.txt"),
+            }),
+            ..OperationReport::default()
+        };
+        assert_eq!(
+            extract_rename_pairs(&single_report),
+            vec![(
+                PathBuf::from(r"C:\Work\old.txt"),
+                PathBuf::from(r"C:\Work\new.txt")
+            )]
+        );
+
+        let batch_report = OperationReport {
+            succeeded: vec![
+                PathBuf::from(r"C:\Work\img_01.jpg"),
+                PathBuf::from(r"C:\Work\img_02.jpg"),
+            ],
+            undo_action: Some(UndoAction::ReverseMoves(vec![
+                (
+                    PathBuf::from(r"C:\Work\img_01.jpg"),
+                    PathBuf::from(r"C:\Work\a.jpg"),
+                ),
+                (
+                    PathBuf::from(r"C:\Work\img_02.jpg"),
+                    PathBuf::from(r"C:\Work\b.jpg"),
+                ),
+            ])),
+            ..OperationReport::default()
+        };
+        assert_eq!(
+            extract_rename_pairs(&batch_report),
+            vec![
+                (
+                    PathBuf::from(r"C:\Work\a.jpg"),
+                    PathBuf::from(r"C:\Work\img_01.jpg")
+                ),
+                (
+                    PathBuf::from(r"C:\Work\b.jpg"),
+                    PathBuf::from(r"C:\Work\img_02.jpg")
+                ),
+            ]
+        );
+
+        let non_rename_report = OperationReport {
+            undo_action: Some(UndoAction::RemoveCreatedDir(PathBuf::from(r"C:\Work\New"))),
+            ..OperationReport::default()
+        };
+        assert!(extract_rename_pairs(&non_rename_report).is_empty());
     }
 }
