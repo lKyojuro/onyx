@@ -1686,17 +1686,17 @@ pub(crate) fn terminal_session_is_idle(last_output_at: Instant, now: Instant) ->
 /// says nothing about whether a command is running: a `npm run dev` that has not printed for a
 /// minute is silent and busy at the same time.
 ///
-/// - [`PromptState::Ready`] - the shell sits at a prompt, so a typed line runs as a command.
-///   The quiet window from [`terminal_session_is_idle`] is not needed.
-/// - [`PromptState::Unknown`] - no hook, no marker: the historical quiet-window heuristic,
-///   unchanged.
+/// - [`PromptState::Unknown`] - no hook, no marker: the historical quiet-window heuristic.
+/// - [`PromptState::Ready`] - the shell reported a prompt, but the hook emits `OSC 133;A` and
+///   never `133;C`, so a *running* command still reads as `Ready`. A marker alone therefore
+///   does not authorise the write: the screen must be quiet as well, exactly as without a
+///   hook. Anything else would type a `cd` into the stdin of a running build.
 /// - [`PromptState::Running`] - a command line was accepted and is executing; anything written
 ///   would land on its stdin, so the `cd` waits however quiet the output is.
 #[must_use]
 fn terminal_cd_is_safe(prompt: PromptState, idle: bool) -> bool {
     match prompt {
-        PromptState::Ready => true,
-        PromptState::Unknown => idle,
+        PromptState::Ready | PromptState::Unknown => idle,
         PromptState::Running => false,
     }
 }
@@ -1966,10 +1966,10 @@ mod tests {
     }
 
     #[test]
-    fn a_cd_needs_a_prompt_when_the_shell_marks_one() {
-        // At a prompt the `cd` may go immediately: the quiet window is only a stand-in for
-        // not knowing where the shell is.
-        assert!(terminal_cd_is_safe(PromptState::Ready, false));
+    fn a_cd_needs_quiet_output_whatever_the_shell_reports() {
+        // `Ready` does not authorise the write on its own: the prompt hook never emits
+        // `133;C`, so a running command still looks ready. The screen must be quiet too.
+        assert!(!terminal_cd_is_safe(PromptState::Ready, false));
         assert!(terminal_cd_is_safe(PromptState::Ready, true));
         // No marker (cmd.exe): the historical heuristic decides, unchanged.
         assert!(!terminal_cd_is_safe(PromptState::Unknown, false));

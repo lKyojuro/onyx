@@ -16,8 +16,9 @@ For every step, tick the box when the *Expected* behaviour is what you saw, and 
 letter plus what happened when it is not. Keep the notes with this file.
 
 Every step below is expected to **pass**: paste, selection, copy, the panel's own right-click menu,
-German `AltGr` input, two-column wide glyphs, reflow on resize, the theme palette and the zoom /
-font settings are implemented. What is still missing cannot be reached through a step at all — see
+German `AltGr` input, two-column wide glyphs, reflow on resize, the theme palette, the zoom / font
+settings, PowerShell shell integration and mouse reporting inside full-screen programs are
+implemented. What is still missing cannot be reached through a step at all — see
 [Known gaps](#known-gaps) for that list before filing a bug. The phases the gaps refer to are
 tracked in [TERMINAL-PLAN.md](TERMINAL-PLAN.md).
 
@@ -162,22 +163,37 @@ the keyboard. Settings (`Ctrl+,`) → Browsing → "Terminal follows the folder"
 
 - [ ] **P — Follow on, busy shell.** Run a long, chatty command (for example `cargo build`, or
       `Get-ChildItem C:\ -Recurse` in PowerShell), and navigate folders while it prints.
-      *Expected:* no `cd` appears until the output stops; the folder then follows. Nothing is ever
-      typed into a stream of output.
-      *Failure:* the `cd` lands in the middle of the output, or the shell gets a mangled command.
+      *Expected in PowerShell:* the `cd` is typed **immediately**, even mid-command — the shell's
+      prompt marker says "at a prompt", and no pre-exec marker exists yet, so a running command
+      looks ready. Record what the running command did with the injected line; this is the known
+      gap listed under [Known gaps](#known-gaps).
+      *Expected in `cmd.exe`:* no `cd` appears until the output has been quiet for about 700 ms;
+      the folder then follows. Nothing is ever typed into a stream of output there.
+      *Failure:* with `cmd.exe`, a `cd` inside the output stream; with PowerShell, a `cd` that
+      garbles the command's own output badly enough to lose it, rather than just feeding one
+      harmless line to its stdin.
 
 - [ ] **Q — Follow off.** Turn "Terminal follows the folder" off and navigate again.
       *Expected:* nothing is typed, the shell stays where it was, and the header badge keeps showing
       that folder. A folder queued before the switch is dropped.
       *Failure:* a queued `cd` still lands after the switch, or the shell moves anyway.
 
-- [ ] **R — Shell moved itself.** Type `cd ..` into the shell by hand, then navigate the explorer
-      *back* into the folder the shell just left.
-      *Expected:* the UI believes the shell is already there and writes nothing, so the prompt stays
-      one level up. This is the documented limitation of the heuristic; press the restart button
-      ("Restart shell here (clears scrollback)") and confirm the new shell starts in the active
-      folder with a cleared screen.
-      *Failure:* the restart keeps the old scrollback or starts in the wrong folder.
+- [ ] **R — The shell moves itself.** In the panel type `cd ..` (or `Set-Location C:\Windows`) and
+      press Enter, then navigate the explorer *into* the folder the shell just moved to. Repeat the
+      whole step once with Settings → System → Default terminal set to "Command Prompt" (restart the
+      shell from the header afterwards).
+      *Expected in PowerShell:* the header badge follows the shell's own report — a fraction of a
+      second after the prompt comes back it shows the folder you `cd`-ed to, not the one Onyx last
+      sent. Navigating into that same folder writes nothing (the shell is already there); navigating
+      anywhere else types the `Set-Location` line as in step N.
+      *Expected in `cmd.exe`:* the shell reports nothing, so the badge keeps showing the folder Onyx
+      last sent, the UI believes the shell never moved and writes no `cd` when you browse back into
+      the folder the shell left, and following keeps working through the typed `cd` for every
+      *other* folder. "Restart shell here" is the way to re-establish a known folder; it must start
+      in the active folder with a cleared screen.
+      *Failure:* the badge stays on the old folder in PowerShell, a redundant `cd` is typed for a
+      folder the shell already sits in, the badge names a folder that no longer exists, or the
+      restart keeps the old scrollback / starts in the wrong folder.
 
 ## 7. Clipboard, selection and the panel menu
 
@@ -368,6 +384,41 @@ the keyboard. Settings (`Ctrl+,`) → Browsing → "Terminal follows the folder"
       *Failure:* the shape never changes, the bar or underline painted outside the cell or at a
       fixed pixel offset after a zoom, or a cursor still blinking in the unfocused panel.
 
+## 12. Mouse reporting
+
+- [ ] **AH — A full-screen program gets the pointer.** In the panel start `vim` (or `nvim`), run
+      `:set mouse=a`, then click somewhere in the text, drag across a few lines and scroll the
+      wheel. `htop` (if installed) works without setup and is the quicker check.
+      *Expected:* the program reacts, not the panel — a click moves vim's cursor to that cell, a
+      drag starts a visual selection, and a wheel notch scrolls the buffer by a line. Onyx paints no
+      selection tint and does not move its own scrollback while the program has the pointer. The
+      report format follows what the program asked for: `vim` with `mouse=a` enables button-event
+      tracking (`?1002`, and `?1003` on some builds) plus SGR coordinates (`?1006`), so releases and
+      motion are reported too.
+      *Failure:* the click only focuses the panel, the program looks frozen, the panel's tint appears
+      while the program should own the pointer, one click producing several reports, or motion that
+      stops being reported after a release (the drag ended inside the program).
+
+- [ ] **AI — Shift keeps the pointer and the wheel local.** With the same program running, hold
+      `Shift` and drag across its text, then `Shift`+wheel, then release `Shift` and click again.
+      *Expected:* `Shift`+drag selects text the way step T does — Onyx's tint, copied with
+      `Ctrl+Shift+C` — and `Shift`+wheel scrolls Onyx's scrollback (down towards the newest line, up
+      into history) instead of the program's buffer. The program's own view does not move. A plain
+      click afterwards reaches the program again, and a gesture that started with `Shift` stays local
+      for its whole drag, even if `Shift` is released halfway.
+      *Failure:* the program reacts to a `Shift` gesture and the panel does not, releasing `Shift`
+      mid-drag splits the drag between both, or the wheel keeps scrolling the buffer with `Shift`
+      held.
+
+- [ ] **AJ — A program that never asked gets nothing.** Quit `vim` (or press `Ctrl+C`), so the plain
+      shell prompt is back, then click, drag and wheel over the grid.
+      *Expected:* the panel behaves exactly as in steps T and H — click anchors, drag tints, wheel
+      scrolls the scrollback — because the shell never enabled a mouse mode. `vim` without
+      `:set mouse=a` behaves the same way once it is running.
+      *Failure:* the panel sending reports into a program that never asked (text appears as escape
+      garbage on the command line), or a selection that stops working after a full-screen program
+      quit (a mode bit that was never cleared).
+
 ## Known gaps
 
 These are implementation gaps and deliberate design choices, not regressions. Do not file them as
@@ -376,7 +427,7 @@ bugs; record them so the status stays honest. The phases refer to
 
 | Area | Gap | Reference |
 |---|---|---|
-| Mouse reporting | `?1000`/`?1006` are ignored, so no click-to-position and no wheel inside `vim`, `less` or `htop`; the wheel always scrolls Onyx's scrollback instead. | phase 5 (mouse reporting) |
+| Prompt marker | The PowerShell hook emits `133;A` only — there is no pre-exec marker, so a running command still looks like a prompt and the follow-`cd` can be typed into it (step P). | phase 4 follow-up (pre-exec `133;C`) |
 | IME | No composition path in the panel: Japanese/Chinese input is not composed before it reaches the shell (`AltGr`/dead keys are fine, they arrive as finished characters). | phase 2 (IME composition) |
 | Selection | A selection is dropped as soon as the viewport scrolls: the corners are *visible* rows, and keeping them would copy text nobody marked. Anchoring to absolute scrollback lines needs a `Screen` mapping the core crate does not expose yet. | documented limitation |
 | Combining marks | A combining mark (`e` + U+0301), a zero-width character or an emoji ZWJ sequence each get cells of their own instead of fusing, so they only *look* right in a monospace face; columns stay exact either way. | phase 3 follow-up (grapheme clustering) |
@@ -384,5 +435,5 @@ bugs; record them so the status stays honest. The phases refer to
 | Scrollback search | No find-in-scrollback: `Ctrl+F` reaches the shell as a control byte, no find bar opens. | phase 5 (scrollback search) |
 | Links | Paths and URLs are plain text — no `OSC 8` hyperlinks, no click-to-open. | phase 5 (clickable paths) |
 | Tabs | One session per panel, no tab strip and no terminal splits. | phase 5 (tabs, splits) |
-| Folder badge | The header shows the folder Onyx last sent the shell to, not where the shell actually is (no `OSC 7`/`OSC 133`). | phase 4 (shell integration) |
+| Folder badge | A `cmd.exe` session reports nothing, so its badge shows the folder Onyx last sent the shell to; a PowerShell session shows its own report from the moment it prints its first prompt. | phase 4 (no hook for `cmd.exe`) |
 | Context menu | The right-click menu is the panel's own (`terminal_menu_items`), not `components/context_menu.rs`: same look and rows, but no file-pane entries, tags or "open with" actions. | documented limitation |

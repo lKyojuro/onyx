@@ -124,6 +124,28 @@ The small-file batch is dominated by per-file creation cost, which is why the pa
 - **Batched folder size cache (`onyx-cache/src/folder_size_store.rs`):** `FolderSizeStore::upsert_batch` writes the whole subtree rollup in one transaction, so a scan costs one write instead of one per folder; `notify`-driven invalidation marks only the affected folder and its ancestors dirty.
 - **Shell thumbnails (`onyx-windows/src/thumbnails.rs`, `onyx-preview/src/thumbnails.rs`):** `IShellItemImageFactory::GetImage` produces native thumbnails for videos, PDFs, Office documents, SVG and RAW images, with `SIIGBF_INCACHEONLY` so cloud placeholders are never hydrated behind the user's back.
 
+## Terminal Core Benchmarks (Criterion)
+
+The UI-free terminal core is measured end to end through its public API, with no shell, no pseudo console and no threads: every byte comes from a builder in the bench file, one `Screen` and one `Parser` are reused across iterations like the panel does, and throughput is declared per case (`Bytes` for parsed/encoded input, `Elements` for cells, resizes and keystrokes) so a case reads in MiB/s, frames/s or keys/s rather than raw nanoseconds.
+
+```text
+cargo bench -p onyx-terminal --bench terminal_benchmarks
+```
+
+| Benchmark id | Workload | Median | Notes |
+|---|---|---:|---|
+| `parser_throughput/mixed_colour_redraw_1MiB` | 1 MiB of prompt, compiler output, progress bar and a screenful of `ls --color` output (coloured, with redraws) | **`20.4 MiB/s`** | The realistic case: SGR runs, cursor addressing and erases mixed with text |
+| `parser_throughput/plain_ascii_1MiB` | 1 MiB of plain prose | **`26.1 MiB/s`** | Baseline for the state machine, no escapes at all |
+| `parser_escape_heavy/sgr_cursor_erase_1MiB` | A style change every two characters plus cursor addressing and erases | **`15.9 MiB/s`** | Worst case: almost every byte is sequence state, not printable |
+| `reflow_resize/cycle_120_80_120_cols` | 120 -> 80 -> 120 columns on a 2,000-line history of soft-wrapped rows | **`0.99 ms`** per width change | `Throughput::Elements(2)` for the two resizes per iteration |
+| `render_row_grouping/core_style_runs_frame_200x50` | One 200x50 screen into styled runs (10,000 cells) | **`102 µs`** per frame (`~10.2 ns/cell`) | Per-frame cost of the row cache the panel rebuilds when the generation moved |
+| `input_encoding/encode_key_plain_char` (`…_ctrl_arrow`, `…_altgr_char`, `…_typed_line_48_keys`) | One keystroke: plain character, Ctrl+arrow, AltGr character, and a 48-key typed line | **`79 ns`** per keystroke | All four cases are in the same range; the 48-key line is the same cost times 48 |
+| `input_paste/encode_paste_bracketed_1MiB`, `encode_paste_plain_1MiB` | 1 MiB of prose, with and without the `CSI 200~`/`201~` markers | **`115–124 MiB/s`** | Line-break normalisation plus the marker wrap |
+
+**Measurement caveat:** the medians above were taken on the development host while it was busy with six parallel builds, so the machine was noisy and contended. Treat anything within roughly **±20 %** of these numbers as noise, and compare two runs taken under the same conditions rather than against this table. `cargo bench` builds the crate with the `bench` profile inherited from `[profile.release]`, so absolute values do not carry over to another machine, another Rust version or a debug build.
+
+Reading the numbers: the parser is the throughput ceiling (`~16–26 MiB/s` depending on how escape-dense the stream is, which is far above what a shell produces in practice), a width change on a full 2,000-line history costs about a millisecond — a splitter drag is nowhere near that rate — and one frame of run grouping is `~102 µs` for a 200x50 grid while keystroke and paste encoding are in the tens of nanoseconds and the tens of MiB per second respectively, i.e. not on any interactive path.
+
 ## Legacy Baseline — Slint UI (`v0.2` era, Windows 11 x64)
 
 Kept for history. These numbers predate the GPUI cutover (see [ADR 0004](decisions/0004-gpui-main-ui.md)) and describe the Slint `onyx-ui` build, not `onyx.exe` today.
