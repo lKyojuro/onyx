@@ -4,7 +4,7 @@ use crate::index::{SearchIndex, is_definitely_missing_io_error};
 use crate::types::{
     canonical_db_path, file_entry_from_metadata, is_safe_traversable_dir, path_starts_with_dir,
 };
-use crate::usn_monitor::{IndexBackendMode, UsnVolumePool};
+use crate::usn_monitor::{IndexBackendMode, UsnVolumePool, persist_checkpoints};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use onyx_core::{OnyxError, OnyxResult, to_extended_length_path};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,7 +48,7 @@ enum IndexerCommand {
 /// debounces create/modify/rename/remove events, and applies incremental `upsert_path` /
 /// `remove_path` updates to a shared [`SearchIndex`].
 pub struct IncrementalIndexer {
-    index: Arc<Mutex<SearchIndex>>,
+    index: Arc<SearchIndex>,
     excluded_dirs: Vec<PathBuf>,
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
@@ -71,27 +71,25 @@ impl fmt::Debug for IncrementalIndexer {
 
 impl IncrementalIndexer {
     /// Starts a background incremental indexer for `index` with [`DEFAULT_INDEXER_DEBOUNCE`].
-    pub fn start(index: Arc<Mutex<SearchIndex>>, excluded_dirs: Vec<PathBuf>) -> OnyxResult<Self> {
+    pub fn start(index: Arc<SearchIndex>, excluded_dirs: Vec<PathBuf>) -> OnyxResult<Self> {
         Self::start_with_debounce(index, excluded_dirs, DEFAULT_INDEXER_DEBOUNCE)
     }
 
     /// Starts a background incremental indexer with a custom debounce interval.
     pub fn start_with_debounce(
-        index: Arc<Mutex<SearchIndex>>,
+        index: Arc<SearchIndex>,
         mut excluded_dirs: Vec<PathBuf>,
         debounce: Duration,
     ) -> OnyxResult<Self> {
         // Synchronize excluded directories between the shared SearchIndex and the background worker.
-        if let Ok(mut guard) = index.lock() {
-            for existing in guard.excluded_dirs() {
-                if !excluded_dirs.contains(existing) {
-                    excluded_dirs.push(existing.clone());
-                }
+        for existing in index.excluded_dirs() {
+            if !excluded_dirs.contains(&existing) {
+                excluded_dirs.push(existing);
             }
-            for dir in &excluded_dirs {
-                if !guard.excluded_dirs().contains(dir) {
-                    guard.add_excluded_dir(dir.clone());
-                }
+        }
+        for dir in &excluded_dirs {
+            if !index.excluded_dirs().contains(dir) {
+                index.add_excluded_dir(dir.clone());
             }
         }
 
@@ -298,7 +296,7 @@ impl IncrementalIndexer {
 
     /// Returns a reference to the shared [`SearchIndex`].
     #[must_use]
-    pub fn index(&self) -> &Arc<Mutex<SearchIndex>> {
+    pub fn index(&self) -> &Arc<SearchIndex> {
         &self.index
     }
 
@@ -441,7 +439,7 @@ fn sync_notify_watcher(
 #[allow(clippy::too_many_arguments)]
 fn run_indexer_loop(
     cmd_rx: std_mpsc::Receiver<IndexerCommand>,
-    index: Arc<Mutex<SearchIndex>>,
+    index: Arc<SearchIndex>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     notify_watched: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
@@ -453,6 +451,9 @@ fn run_indexer_loop(
 ) {
     let mut pending_paths = HashMap::<PathBuf, PathAction>::new();
     let mut pending_reconciles = VecDeque::<PathBuf>::new();
+    // USN cursors are committed only after the indexed path actions above are applied, so a
+    // crash or shutdown can replay records but never skip them.
+    let mut pending_checkpoints: Vec<(String, u64, i64)> = Vec::new();
     let mut usn_pool = UsnVolumePool::default();
     let mut need_usn_sync = false;
 
@@ -539,6 +540,11 @@ fn run_indexer_loop(
         }
 
         if should_shutdown || cancel.is_cancelled() {
+            // Flush queued work so the durable USN cursor never outruns the index.
+            if !cancel.is_cancelled() && !pending_paths.is_empty() {
+                let batch: Vec<(PathBuf, PathAction)> = pending_paths.drain().collect();
+                apply_debounced_paths(&index, &watched_roots, &excluded_dirs, &batch, &cancel);
+            }
             break;
         }
 
@@ -577,6 +583,15 @@ fn run_indexer_loop(
                     pending_reconciles.push_back(root);
                 }
             }
+            for update in outcome.checkpoint_updates {
+                match pending_checkpoints
+                    .iter_mut()
+                    .find(|existing| existing.0 == update.0)
+                {
+                    Some(existing) => *existing = update,
+                    None => pending_checkpoints.push(update),
+                }
+            }
         }
 
         if !pending_paths.is_empty() {
@@ -590,13 +605,18 @@ fn run_indexer_loop(
             }
             apply_reconcile(&index, &root, &cancel);
         }
+
+        if !pending_checkpoints.is_empty() && !cancel.is_cancelled() {
+            persist_checkpoints(&index, &pending_checkpoints);
+            pending_checkpoints.clear();
+        }
     }
 
     set_usn_active_and_notify(&usn_active, &backend_callback, false);
 }
 
 pub(crate) fn apply_debounced_paths(
-    index: &Arc<Mutex<SearchIndex>>,
+    index: &Arc<SearchIndex>,
     watched_roots: &Arc<Mutex<HashSet<PathBuf>>>,
     excluded_dirs: &[PathBuf],
     paths: &[(PathBuf, PathAction)],
@@ -636,21 +656,15 @@ pub(crate) fn apply_debounced_paths(
                     // For files and directory Modify events, only upsert this entry's own metadata
                     // (never walk subtrees recursively on directory Modify events).
                     let entry = file_entry_from_metadata(path, &meta);
-                    if let Some(guard) = lock_index_graceful(index)
-                        && let Err(err) = guard.upsert_entry(&entry)
-                    {
+                    if let Err(err) = index.upsert_entry(&entry) {
                         tracing::debug!(path = %path.display(), error = %err, "IncrementalIndexer upsert_entry failed");
                     }
-                } else if let Some(guard) = lock_index_graceful(index)
-                    && let Err(err) = guard.upsert_path_with_cancel(path, cancel)
-                {
+                } else if let Err(err) = index.upsert_path_with_cancel(path, cancel) {
                     tracing::debug!(path = %path.display(), error = %err, "IncrementalIndexer dir upsert_path_with_cancel failed");
                 }
             }
             Err(err) if is_definitely_missing_io_error(&err) => {
-                if let Some(guard) = lock_index_graceful(index)
-                    && let Err(db_err) = guard.remove_path(path)
-                {
+                if let Err(db_err) = index.remove_path(path) {
                     tracing::debug!(path = %path.display(), error = %db_err, "IncrementalIndexer remove_path failed");
                 }
             }
@@ -665,11 +679,7 @@ pub(crate) fn apply_debounced_paths(
     }
 }
 
-pub(crate) fn apply_reconcile(
-    index: &Arc<Mutex<SearchIndex>>,
-    root: &Path,
-    cancel: &CancellationToken,
-) {
+pub(crate) fn apply_reconcile(index: &Arc<SearchIndex>, root: &Path, cancel: &CancellationToken) {
     if cancel.is_cancelled() {
         return;
     }
@@ -677,16 +687,12 @@ pub(crate) fn apply_reconcile(
     let root_ext = to_extended_length_path(root);
     match std::fs::symlink_metadata(&root_ext) {
         Ok(_) => {
-            if let Some(guard) = lock_index_graceful(index)
-                && let Err(err) = guard.reconcile_directory_with_cancel(root, cancel)
-            {
+            if let Err(err) = index.reconcile_directory_with_cancel(root, cancel) {
                 tracing::debug!(root = %root.display(), error = %err, "IncrementalIndexer reconcile_directory failed");
             }
         }
         Err(err) if is_definitely_missing_io_error(&err) => {
-            if let Some(guard) = lock_index_graceful(index)
-                && let Err(db_err) = guard.remove_path(root)
-            {
+            if let Err(db_err) = index.remove_path(root) {
                 tracing::debug!(root = %root.display(), error = %db_err, "IncrementalIndexer remove missing root failed");
             }
         }
@@ -729,16 +735,6 @@ pub(crate) fn is_path_excluded(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
         }
     }
     false
-}
-
-fn lock_index_graceful(index: &Arc<Mutex<SearchIndex>>) -> Option<MutexGuard<'_, SearchIndex>> {
-    match index.lock() {
-        Ok(guard) => Some(guard),
-        Err(poisoned) => {
-            tracing::warn!("SearchIndex mutex was poisoned; recovering inner guard");
-            Some(poisoned.into_inner())
-        }
-    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -84,7 +84,7 @@ use onyx_core::{
     OnyxResult, RemoteVirtualPath, SortColumn, SortDirection, SortSpec, TabManager, TabState,
     ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode, expand_env_vars, format_bytes,
     fuzzy_match, group_entries, natural_cmp, normalize_display_path, parent_row_index,
-    sort_entries, split_autocomplete_prefix,
+    sort_entries, split_autocomplete_prefix, strip_prefix_ignore_ascii_case,
 };
 use onyx_fs::{
     DEFAULT_FLATTEN_MAX_DEPTH, DEFAULT_FLATTEN_MAX_ENTRIES, DEFAULT_MAX_FOLDER_SIZE_ENTRIES,
@@ -540,7 +540,7 @@ pub struct OnyxExplorer {
     /// otherwise a live walk of the current folder tree.
     pub(crate) search_engine: UnifiedSearchEngine,
     /// Shared handle of the open on-disk index, handed over by the worker.
-    pub(crate) search_index: Option<Arc<Mutex<SearchIndex>>>,
+    pub(crate) search_index: Option<Arc<SearchIndex>>,
     /// Index worker, started by the deferred post-Frame-1 startup or on demand.
     pub(crate) index: Option<IndexController>,
     pub(crate) index_status: IndexStatus,
@@ -2000,7 +2000,7 @@ impl OnyxExplorer {
     }
 
     #[must_use]
-    fn pane_max_entry_bytes(&self, pane: PaneId) -> u64 {
+    pub(crate) fn pane_max_entry_bytes(&self, pane: PaneId) -> u64 {
         self.pane_entries(pane)
             .iter()
             .filter_map(|entry| {
@@ -2514,7 +2514,7 @@ fn start_directory_watcher_worker(
         while let Some(event) = event_rx.recv().await {
             let ok = this
                 .update(cx, |explorer, cx| {
-                    explorer.handle_watch_event(pane, &event.path, cx);
+                    explorer.handle_watch_event(pane, &event.path, event.needs_rescan, cx);
                 })
                 .is_ok();
             if !ok {
@@ -2975,13 +2975,8 @@ fn build_view_entries(
                     .or_else(|| {
                         let root_norm = flatten_root_norm.as_deref()?;
                         let p_norm = normalize_display_path(&entry.path);
-                        (p_norm.len() > root_norm.len()
-                            && p_norm[..root_norm.len()].eq_ignore_ascii_case(root_norm))
-                        .then(|| {
-                            p_norm[root_norm.len()..]
-                                .trim_start_matches(['\\', '/'])
-                                .to_string()
-                        })
+                        strip_prefix_ignore_ascii_case(&p_norm, root_norm)
+                            .map(|rest| rest.trim_start_matches(['\\', '/']).to_string())
                     });
                 let rel = rel_opt?;
                 let rel_slash = rel.replace('\\', "/");

@@ -412,7 +412,7 @@ async fn e2e_dual_mode_search_pipeline() {
     assert!(matches!(live_cancel_err, OnyxError::Cancelled));
 
     // 2. SearchIndex in-memory indexing with excluded `node_modules/`
-    let mut index = SearchIndex::open_in_memory().unwrap();
+    let index = SearchIndex::open_in_memory().unwrap();
     index.add_excluded_dir(PathBuf::from("node_modules"));
     let count = index
         .index_directory(root, &CancellationToken::new())
@@ -483,7 +483,7 @@ async fn e2e_dual_mode_search_pipeline() {
     let unindexed_temp = TempDir::new().unwrap();
     fs::write(unindexed_temp.path().join("fallback_item.rs"), "fn f() {}").unwrap();
 
-    let unified = UnifiedSearchEngine::with_index(Arc::new(Mutex::new(index)));
+    let unified = UnifiedSearchEngine::with_index(Arc::new(index));
 
     let indexed_res = unified
         .search(

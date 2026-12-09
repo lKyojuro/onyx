@@ -447,6 +447,7 @@ impl OnyxExplorer {
         &mut self,
         pane: PaneId,
         changed_path: &Path,
+        needs_rescan: bool,
         cx: &mut Context<Self>,
     ) {
         self.invalidate_path_caches(changed_path);
@@ -460,7 +461,9 @@ impl OnyxExplorer {
                     return;
                 }
                 let current = self.current_path().to_path_buf();
-                if (same_path(changed_path, &current) || changed_path.starts_with(&current))
+                if (needs_rescan
+                    || same_path(changed_path, &current)
+                    || changed_path.starts_with(&current))
                     && !self.is_loading
                 {
                     self.load_directory(current, false, false, cx);
@@ -481,7 +484,9 @@ impl OnyxExplorer {
                     return;
                 }
                 let current = self.secondary.path.clone();
-                if (same_path(changed_path, &current) || changed_path.starts_with(&current))
+                if (needs_rescan
+                    || same_path(changed_path, &current)
+                    || changed_path.starts_with(&current))
                     && !self.secondary.is_loading
                 {
                     self.load_secondary_directory(current, false, false, cx);

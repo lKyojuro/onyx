@@ -18,8 +18,8 @@ use onyx_search::{
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -373,7 +373,7 @@ pub enum IndexCommand {
 pub enum IndexEvent {
     /// The index is open and the debounced watcher is running.
     Ready {
-        index: Arc<Mutex<SearchIndex>>,
+        index: Arc<SearchIndex>,
         backend: IndexBackendMode,
     },
     /// Active watcher backend changed (e.g., upgraded to NTFS USN Journal or fell back).
@@ -513,7 +513,7 @@ impl IndexSession {
             return true;
         }
         let shared = match SearchIndex::open(path) {
-            Ok(index) => Arc::new(Mutex::new(index.with_excluded_dirs(exclusions.clone()))),
+            Ok(index) => Arc::new(index.with_excluded_dirs(exclusions.clone())),
             Err(error) => {
                 let _ = events.send(IndexEvent::Failed {
                     message: format!("could not open search index: {error}"),
@@ -805,10 +805,8 @@ mod tests {
         let tree = build_sample_tree();
         let db_dir = TempDir::new().unwrap();
         let db_path = index_path(db_dir.path());
-        let index = Arc::new(Mutex::new(SearchIndex::open(&db_path).unwrap()));
+        let index = Arc::new(SearchIndex::open(&db_path).unwrap());
         index
-            .lock()
-            .unwrap()
             .index_directory(tree.path(), &CancellationToken::new())
             .unwrap();
 
@@ -965,7 +963,7 @@ mod tests {
         }
 
         // A fresh process would open the same file; the hits must survive.
-        let reopened = Arc::new(Mutex::new(SearchIndex::open(&db_path).unwrap()));
+        let reopened = Arc::new(SearchIndex::open(&db_path).unwrap());
         let engine = UnifiedSearchEngine::with_index(Arc::clone(&reopened));
         let hits = engine
             .search(
@@ -1006,11 +1004,7 @@ mod tests {
 
         // The index opened by the worker is usable from the UI side.
         let cancel = CancellationToken::new();
-        index
-            .lock()
-            .unwrap()
-            .index_directory(tree.path(), &cancel)
-            .unwrap();
+        index.index_directory(tree.path(), &cancel).unwrap();
         let engine = UnifiedSearchEngine::with_index(Arc::clone(&index));
         let hits = engine
             .search(

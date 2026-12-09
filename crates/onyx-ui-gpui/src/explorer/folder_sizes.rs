@@ -3,7 +3,15 @@ use super::*;
 impl OnyxExplorer {
     #[must_use]
     pub fn entry_size_info_for(&self, pane: PaneId, entry: &FileEntry) -> (String, f32) {
-        let max_bytes = self.pane_max_entry_bytes(pane);
+        self.entry_size_info_with_max(entry, self.pane_max_entry_bytes(pane))
+    }
+
+    /// Size label and bar ratio for `entry`, scaled against a caller-provided pane maximum.
+    ///
+    /// Row rendering hoists [`Self::pane_max_entry_bytes`] out of the per-row loop: computing it
+    /// per row made a repaint O(visible rows x entries) with a hash lookup per entry.
+    #[must_use]
+    pub fn entry_size_info_with_max(&self, entry: &FileEntry, max_bytes: u64) -> (String, f32) {
         if entry.is_dir() {
             match self.folder_sizes.get(&entry.path) {
                 Some(cached) => {
@@ -454,10 +462,8 @@ impl OnyxExplorer {
             if let Some(store) = metadata_store {
                 store.shrink_memory();
             }
-            if let Some(index) = search_index
-                && let Ok(guard) = index.lock()
-            {
-                guard.shrink_memory();
+            if let Some(index) = search_index {
+                index.shrink_memory();
             }
             // Only flush the OS working set on explicit aggressive trims; keeping
             // DX11/GPUI/font pages resident makes warm tray restores instant.
