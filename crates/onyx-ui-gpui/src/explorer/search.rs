@@ -350,16 +350,13 @@ impl OnyxExplorer {
                 if cancel.is_cancelled() {
                     return Err(OnyxError::Cancelled);
                 }
-                let guard = shared.lock().map_err(|_| OnyxError::Search {
-                    message: "search index mutex was poisoned".to_string(),
-                })?;
                 let mut total = 0usize;
                 for root in &build_roots {
                     if cancel.is_cancelled() {
                         return Err(OnyxError::Cancelled);
                     }
-                    total += guard.index_directory(root, &cancel)?;
-                    guard.reconcile_directory_with_cancel(root, &cancel)?;
+                    total += shared.index_directory(root, &cancel)?;
+                    shared.reconcile_directory_with_cancel(root, &cancel)?;
                 }
                 Ok(total)
             })

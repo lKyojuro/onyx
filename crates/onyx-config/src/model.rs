@@ -899,7 +899,11 @@ impl Default for SessionState {
 
 impl SessionState {
     /// Clamps and sanitizes persisted layout fields to safe bounds.
+    ///
+    /// The active tab index is clamped to the last existing tab (`0` when there are none) so a
+    /// stale `session.json` cannot make the UI index past the end of the tab list.
     pub fn sanitize(&mut self) {
+        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         self.preview_width = clamp_preview_width(self.preview_width);
         self.pane_split_ratio = clamp_pane_split_ratio(self.pane_split_ratio);
@@ -1284,5 +1288,33 @@ mod tests {
         assert_eq!(session.folder_views.len(), MAX_FOLDER_VIEW_OVERRIDES);
         assert!(session.reset_folder_view(Path::new(r"C:\Folder_005")));
         assert!(!session.reset_folder_view(Path::new(r"C:\Folder_005")));
+    }
+
+    #[test]
+    fn session_sanitize_clamps_active_tab_to_tab_count() {
+        let mut session = SessionState {
+            tabs: vec![PathBuf::from(r"C:\Users"), PathBuf::from(r"D:\Onyx")],
+            active_tab: 9,
+            ..SessionState::default()
+        };
+        session.sanitize();
+        assert_eq!(session.active_tab, 1);
+
+        // A valid index is preserved by an idempotent second pass.
+        session.sanitize();
+        assert_eq!(session.active_tab, 1);
+
+        session.active_tab = 0;
+        session.sanitize();
+        assert_eq!(session.active_tab, 0);
+
+        // No tabs at all collapses to the only representable index.
+        let mut empty = SessionState {
+            tabs: Vec::new(),
+            active_tab: 3,
+            ..SessionState::default()
+        };
+        empty.sanitize();
+        assert_eq!(empty.active_tab, 0);
     }
 }

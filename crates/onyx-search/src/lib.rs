@@ -151,7 +151,7 @@ mod tests {
         fs::create_dir(&excluded).unwrap();
         fs::write(excluded.join("notes.txt"), "").unwrap();
         fs::write(dir.path().join("notes.txt"), "").unwrap();
-        let mut index = SearchIndex::open_in_memory().unwrap();
+        let index = SearchIndex::open_in_memory().unwrap();
         index
             .index_directory(dir.path(), &CancellationToken::new())
             .unwrap();
@@ -173,7 +173,7 @@ mod tests {
         let db_dir = TempDir::new().unwrap();
         let db_path = db_dir.path().join("search.db");
 
-        let mut index = SearchIndex::open(&db_path).unwrap();
+        let index = SearchIndex::open(&db_path).unwrap();
         index.add_excluded_dir(temp.path().join("node_modules"));
 
         let indexed = index
@@ -319,7 +319,7 @@ mod tests {
         index
             .index_directory(indexed_dir.path(), &CancellationToken::new())
             .unwrap();
-        let shared_index = Arc::new(Mutex::new(index));
+        let shared_index = Arc::new(index);
         let engine = UnifiedSearchEngine::with_index(shared_index);
 
         // Indexed root with use_index=true -> SqliteIndex
@@ -501,7 +501,7 @@ mod tests {
         fs::write(&f1, "pub fn lib() {}").unwrap();
         fs::write(&f2, "pub fn helper() {}").unwrap();
 
-        let mut index = SearchIndex::open_in_memory().unwrap();
+        let index = SearchIndex::open_in_memory().unwrap();
 
         // upsert_path on a directory indexes both the directory and its descendants
         index.upsert_path(&sub).unwrap();
@@ -559,7 +559,7 @@ mod tests {
         index
             .index_directory(&root, &CancellationToken::new())
             .unwrap();
-        let shared = Arc::new(Mutex::new(index));
+        let shared = Arc::new(index);
 
         let indexer = IncrementalIndexer::start_with_debounce(
             Arc::clone(&shared),
@@ -573,7 +573,8 @@ mod tests {
         let wait_for_hit = |query_text: &str, expected_count: usize| -> bool {
             let deadline = Instant::now() + Duration::from_secs(4);
             while Instant::now() < deadline {
-                if let Ok(guard) = shared.lock() {
+                let guard = shared.as_ref();
+                {
                     let res = guard
                         .query(
                             Some(&root),
@@ -624,7 +625,7 @@ mod tests {
         let reader_root = root.clone();
         let reader_handle = std::thread::spawn(move || {
             for _ in 0..40 {
-                let guard = reader_shared.lock().unwrap();
+                let guard = reader_shared.as_ref();
                 let _ = guard
                     .query(
                         Some(&reader_root),
@@ -634,7 +635,6 @@ mod tests {
                         },
                     )
                     .unwrap();
-                drop(guard);
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
@@ -721,7 +721,7 @@ mod tests {
         let deep_file = sub.join("deep_child.rs");
         fs::write(&deep_file, "pub fn x() {}").unwrap();
 
-        let shared = Arc::new(Mutex::new(SearchIndex::open_in_memory().unwrap()));
+        let shared = Arc::new(SearchIndex::open_in_memory().unwrap());
         let watched_roots = Arc::new(Mutex::new({
             let mut set = HashSet::new();
             set.insert(root.clone());
@@ -738,7 +738,7 @@ mod tests {
             &cancel,
         );
         {
-            let guard = shared.lock().unwrap();
+            let guard = shared.as_ref();
             let child_hits = guard
                 .query(
                     Some(&root),
@@ -763,7 +763,7 @@ mod tests {
             &cancel,
         );
         {
-            let guard = shared.lock().unwrap();
+            let guard = shared.as_ref();
             let child_hits = guard
                 .query(
                     Some(&root),

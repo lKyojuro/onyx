@@ -30,13 +30,15 @@ pub struct UsnCheckpoint {
 /// Phase B SQLite WAL + FTS5 persistent search index.
 pub struct SearchIndex {
     conn: Mutex<Connection>,
-    excluded_dirs: Vec<PathBuf>,
+    /// Interior mutability so the index can be shared as a plain `Arc<SearchIndex>`:
+    /// holds no lock across disk walks, only for the duration of a single statement.
+    excluded_dirs: Mutex<Vec<PathBuf>>,
 }
 
 impl fmt::Debug for SearchIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SearchIndex")
-            .field("excluded_dirs", &self.excluded_dirs)
+            .field("excluded_dirs", &self.excluded_dirs())
             .finish_non_exhaustive()
     }
 }
@@ -54,7 +56,7 @@ impl SearchIndex {
         init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            excluded_dirs: Vec::new(),
+            excluded_dirs: Mutex::new(Vec::new()),
         })
     }
 
@@ -65,30 +67,39 @@ impl SearchIndex {
         init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            excluded_dirs: Vec::new(),
+            excluded_dirs: Mutex::new(Vec::new()),
         })
     }
 
     /// Returns the currently configured excluded directories.
     #[must_use]
-    pub fn excluded_dirs(&self) -> &[PathBuf] {
-        &self.excluded_dirs
+    pub fn excluded_dirs(&self) -> Vec<PathBuf> {
+        self.excluded_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the list of excluded directories.
-    pub fn set_excluded_dirs(&mut self, dirs: Vec<PathBuf>) {
-        self.excluded_dirs = dirs;
+    pub fn set_excluded_dirs(&self, dirs: Vec<PathBuf>) {
+        *self
+            .excluded_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dirs;
     }
 
     /// Appends a single excluded directory path or folder name.
-    pub fn add_excluded_dir(&mut self, dir: PathBuf) {
-        self.excluded_dirs.push(dir);
+    pub fn add_excluded_dir(&self, dir: PathBuf) {
+        self.excluded_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dir);
     }
 
     /// Builder-style configuration for excluded directories.
     #[must_use]
-    pub fn with_excluded_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.excluded_dirs = dirs;
+    pub fn with_excluded_dirs(self, dirs: Vec<PathBuf>) -> Self {
+        self.set_excluded_dirs(dirs);
         self
     }
 
@@ -618,12 +629,13 @@ impl SearchIndex {
     /// Returns whether `path` is inside or matches any configured excluded directory.
     #[must_use]
     pub fn is_excluded(&self, path: &Path) -> bool {
-        if self.excluded_dirs.is_empty() {
+        let excluded_dirs = self.excluded_dirs();
+        if excluded_dirs.is_empty() {
             return false;
         }
         let candidate = canonical_db_path(path);
 
-        for excluded in &self.excluded_dirs {
+        for excluded in &excluded_dirs {
             if excluded.is_absolute() {
                 let excluded_str = canonical_db_path(excluded);
                 if path_starts_with_dir(&candidate, &excluded_str) {

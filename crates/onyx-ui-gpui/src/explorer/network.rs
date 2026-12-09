@@ -430,10 +430,8 @@ impl OnyxExplorer {
         }
         let root_norm = normalize_display_path(root);
         let parent_norm = normalize_display_path(parent);
-        if parent_norm.len() > root_norm.len()
-            && parent_norm[..root_norm.len()].eq_ignore_ascii_case(&root_norm)
-        {
-            let trimmed = parent_norm[root_norm.len()..].trim_start_matches(['\\', '/']);
+        if let Some(rest) = strip_prefix_ignore_ascii_case(&parent_norm, &root_norm) {
+            let trimmed = rest.trim_start_matches(['\\', '/']);
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }

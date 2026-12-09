@@ -4,7 +4,7 @@ use crate::types::{SearchQuery, SearchResult};
 use onyx_core::{OnyxError, OnyxResult};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 /// for the requested root, gracefully falling back to [`LiveSearchEngine`].
 #[derive(Clone, Default)]
 pub struct UnifiedSearchEngine {
-    index: Option<Arc<Mutex<SearchIndex>>>,
+    index: Option<Arc<SearchIndex>>,
     live: LiveSearchEngine,
 }
 
@@ -28,7 +28,7 @@ impl fmt::Debug for UnifiedSearchEngine {
 impl UnifiedSearchEngine {
     /// Creates a unified engine with an optional shared SQLite search index.
     #[must_use]
-    pub fn new(index: Option<Arc<Mutex<SearchIndex>>>) -> Self {
+    pub fn new(index: Option<Arc<SearchIndex>>) -> Self {
         Self {
             index,
             live: LiveSearchEngine::default(),
@@ -43,7 +43,7 @@ impl UnifiedSearchEngine {
 
     /// Creates a unified engine backed by a shared SQLite index with live-walk fallback.
     #[must_use]
-    pub fn with_index(index: Arc<Mutex<SearchIndex>>) -> Self {
+    pub fn with_index(index: Arc<SearchIndex>) -> Self {
         Self::new(Some(index))
     }
 
@@ -56,7 +56,7 @@ impl UnifiedSearchEngine {
 
     /// Returns the attached SQLite search index, if any.
     #[must_use]
-    pub fn index(&self) -> Option<&Arc<Mutex<SearchIndex>>> {
+    pub fn index(&self) -> Option<&Arc<SearchIndex>> {
         self.index.as_ref()
     }
 
@@ -90,16 +90,13 @@ impl UnifiedSearchEngine {
                     if cancel_clone.is_cancelled() {
                         return Err(OnyxError::Cancelled);
                     }
-                    let Ok(index) = index_arc.lock() else {
-                        return Ok(None);
-                    };
-                    if !index.has_entries_under(&root_clone)? {
+                    if !index_arc.has_entries_under(&root_clone)? {
                         return Ok(None);
                     }
                     if cancel_clone.is_cancelled() {
                         return Err(OnyxError::Cancelled);
                     }
-                    let results = index.query(Some(&root_clone), &query_clone)?;
+                    let results = index_arc.query(Some(&root_clone), &query_clone)?;
                     Ok(Some(results))
                 })
                 .await
@@ -146,13 +143,10 @@ impl UnifiedSearchEngine {
                     if cancel_clone.is_cancelled() {
                         return Err(OnyxError::Cancelled);
                     }
-                    let Ok(index) = index_arc.lock() else {
-                        return Ok(None);
-                    };
-                    if !index.has_entries_under(&root_clone)? {
+                    if !index_arc.has_entries_under(&root_clone)? {
                         return Ok(None);
                     }
-                    let results = index.query(Some(&root_clone), &query_clone)?;
+                    let results = index_arc.query(Some(&root_clone), &query_clone)?;
                     Ok(Some(results))
                 })
                 .await

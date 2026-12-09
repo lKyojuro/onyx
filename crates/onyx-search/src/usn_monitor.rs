@@ -6,7 +6,7 @@ use crate::updater::{PathAction, is_path_excluded};
 use onyx_windows::{UsnReadError, UsnRecord, UsnVolumeReader, extract_volume_letter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const USN_POLL_BATCH_LIMIT: usize = 4096;
@@ -109,6 +109,9 @@ pub(crate) fn plan_usn_actions(
 pub(crate) struct PollOutcome {
     pub path_actions: Vec<(PathBuf, PathAction)>,
     pub reconcile_roots: Vec<PathBuf>,
+    /// `(volume, journal_id, last_usn)` cursors that may be committed only after the
+    /// corresponding [`PollOutcome::path_actions`] have been applied to the index.
+    pub checkpoint_updates: Vec<(String, u64, i64)>,
 }
 
 struct VolumeUsnState {
@@ -138,7 +141,7 @@ impl UsnVolumePool {
     pub(crate) fn sync_volumes(
         &mut self,
         watched_roots: &[PathBuf],
-        index: &Arc<Mutex<SearchIndex>>,
+        index: &Arc<SearchIndex>,
     ) -> bool {
         let mut needed: HashMap<char, PathBuf> = HashMap::new();
         for root in watched_roots {
@@ -159,7 +162,7 @@ impl UsnVolumePool {
         self.has_active_volumes()
     }
 
-    fn try_attach_volume(&mut self, letter: char, root: &Path, index: &Arc<Mutex<SearchIndex>>) {
+    fn try_attach_volume(&mut self, letter: char, root: &Path, index: &Arc<SearchIndex>) {
         let (reader, current_next_usn) = match UsnVolumeReader::open(root) {
             Ok(opened) => opened,
             Err(err) => {
@@ -173,14 +176,7 @@ impl UsnVolumePool {
         };
 
         let vol_key = format!("{letter}:");
-        let checkpoint = match index.lock() {
-            Ok(guard) => guard.get_usn_checkpoint(&vol_key).ok().flatten(),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .get_usn_checkpoint(&vol_key)
-                .ok()
-                .flatten(),
-        };
+        let checkpoint = index.get_usn_checkpoint(&vol_key).ok().flatten();
 
         let start_usn = match checkpoint {
             Some(cp) if cp.journal_id == reader.journal_id() => cp.last_usn,
@@ -207,7 +203,7 @@ impl UsnVolumePool {
 
     pub(crate) fn poll_all(
         &mut self,
-        index: &Arc<Mutex<SearchIndex>>,
+        index: &Arc<SearchIndex>,
         watched_roots: &[PathBuf],
         excluded_dirs: &[PathBuf],
         cancel: &CancellationToken,
@@ -263,10 +259,6 @@ impl UsnVolumePool {
             }
         }
 
-        for (vol_key, journal_id, last_usn) in checkpoint_updates {
-            persist_checkpoint(index, &vol_key, journal_id, last_usn);
-        }
-
         for letter in detach_letters {
             self.volumes.remove(&letter);
         }
@@ -298,32 +290,28 @@ impl UsnVolumePool {
         PollOutcome {
             path_actions,
             reconcile_roots,
+            checkpoint_updates,
         }
     }
 }
 
-fn persist_checkpoint(
-    index: &Arc<Mutex<SearchIndex>>,
-    vol_key: &str,
-    journal_id: u64,
-    last_usn: i64,
-) {
-    let result = match index.lock() {
-        Ok(guard) => guard.set_usn_checkpoint(vol_key, journal_id, last_usn),
-        Err(poisoned) => poisoned
-            .into_inner()
-            .set_usn_checkpoint(vol_key, journal_id, last_usn),
-    };
+/// Persists resolved USN cursors. Callers must apply the matching path actions first, so a
+/// crash can only cause records to be replayed, never skipped.
+pub(crate) fn persist_checkpoints(index: &Arc<SearchIndex>, updates: &[(String, u64, i64)]) {
+    for (vol_key, journal_id, last_usn) in updates {
+        persist_checkpoint(index, vol_key, *journal_id, *last_usn);
+    }
+}
+
+fn persist_checkpoint(index: &Arc<SearchIndex>, vol_key: &str, journal_id: u64, last_usn: i64) {
+    let result = index.set_usn_checkpoint(vol_key, journal_id, last_usn);
     if let Err(err) = result {
         tracing::debug!(volume = %vol_key, error = %err, "Failed to persist USN checkpoint");
     }
 }
 
-fn delete_checkpoint(index: &Arc<Mutex<SearchIndex>>, vol_key: &str) {
-    let result = match index.lock() {
-        Ok(guard) => guard.delete_usn_checkpoint(vol_key),
-        Err(poisoned) => poisoned.into_inner().delete_usn_checkpoint(vol_key),
-    };
+fn delete_checkpoint(index: &Arc<SearchIndex>, vol_key: &str) {
+    let result = index.delete_usn_checkpoint(vol_key);
     if let Err(err) = result {
         tracing::debug!(volume = %vol_key, error = %err, "Failed to clear USN checkpoint");
     }
@@ -427,7 +415,7 @@ mod tests {
     #[test]
     fn incremental_indexer_reports_valid_backend_mode_on_temp_dir() {
         let dir = tempfile::TempDir::new().unwrap();
-        let index = Arc::new(Mutex::new(SearchIndex::open_in_memory().unwrap()));
+        let index = Arc::new(SearchIndex::open_in_memory().unwrap());
         let indexer = crate::IncrementalIndexer::start(Arc::clone(&index), Vec::new()).unwrap();
         assert_eq!(indexer.backend_mode(), IndexBackendMode::StandardWatcher);
 
