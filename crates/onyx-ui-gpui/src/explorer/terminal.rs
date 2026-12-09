@@ -56,7 +56,8 @@ use super::*;
 use crate::components::terminal_panel::{
     self, TERMINAL_CURSOR_BLINK_INTERVAL, TerminalCellMetrics, TerminalCellPos, TerminalKeyAction,
     TerminalMenuAction, TerminalMenuState, TerminalRun, TerminalSelection, classify_terminal_key,
-    group_row_runs, terminal_snap_to_glyph,
+    classify_terminal_selection_key, group_row_runs, is_terminal_release_focus_key,
+    terminal_snap_to_glyph,
 };
 use onyx_config::{
     DEFAULT_TERMINAL_FONT_SIZE, TerminalFontFamily, clamp_terminal_font_size,
@@ -693,10 +694,15 @@ impl OnyxExplorer {
     ///
     /// The panel's own listener runs during the bubble phase of the focused node, before the
     /// explorer root's handler, so Ctrl+C, Ctrl+W, Ctrl+A and Tab reach the shell instead of
-    /// Onyx's shortcuts - unless one of the panel's few own chords applies (see
-    /// [`classify_terminal_key`]). Escape clears a selection first and only then hands the
-    /// keyboard back to the file pane, so a stray Escape does not lose a selection the user is
-    /// about to copy.
+    /// Onyx's shortcuts - unless one of the panel's few own chords applies.
+    ///
+    /// Which chord means what is decided by the panel's two tables and nowhere else:
+    /// [`is_terminal_release_focus_key`] owns `Ctrl+Shift+Escape` (hand the keyboard back),
+    /// [`classify_terminal_selection_key`] owns the chords that depend on the selection (with a
+    /// selection `Escape` drops it and `Ctrl+C` copies it), and [`classify_terminal_key`] owns
+    /// everything else. A bare `Escape` without a selection therefore reaches the shell, which is
+    /// what lets `vim` leave insert mode and `less` close its help; the handler only executes the
+    /// action a table produced ([`terminal_key_route`]).
     ///
     /// `KeyDownEvent::prefer_character_input` is passed through as
     /// [`KeyMods::character_input`]: Windows reports Right Alt (AltGr) as Ctrl+Alt, and only that
@@ -716,13 +722,23 @@ impl OnyxExplorer {
         }
         let modifiers = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        let action = classify_terminal_key(
+        let route = terminal_key_route(
             key,
             modifiers.control,
             modifiers.alt,
             modifiers.shift,
             ev.prefer_character_input,
+            self.terminal_selection.is_some(),
         );
+        let action = match route {
+            TerminalKeyRoute::ReleaseFocus => {
+                // The dock stays open; the file pane takes the keyboard back.
+                self.release_terminal_focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            TerminalKeyRoute::Action(action) => action,
+        };
         match action {
             TerminalKeyAction::Copy => self.copy_terminal_selection(cx),
             TerminalKeyAction::Paste => self.paste_terminal_clipboard(cx),
@@ -733,15 +749,9 @@ impl OnyxExplorer {
             TerminalKeyAction::ZoomIn => self.zoom_terminal_font(1, cx),
             TerminalKeyAction::ZoomOut => self.zoom_terminal_font(-1, cx),
             TerminalKeyAction::ZoomReset => self.reset_terminal_font_size(cx),
-            TerminalKeyAction::ClearSelection => {
-                if self.terminal_selection.is_some() {
-                    self.clear_terminal_selection(cx);
-                } else {
-                    // Escape gives the keyboard back to the file pane instead of closing the
-                    // dock; the panel keeps running behind Ctrl+` and the close button.
-                    self.release_terminal_focus(window, cx);
-                }
-            }
+            // `Escape` over a selection, from the table that reads the selection: drop it and
+            // keep the keyboard where it is, so the next `Escape` is the shell's.
+            TerminalKeyAction::ClearSelection => self.clear_terminal_selection(cx),
             TerminalKeyAction::SendToShell => {
                 let mods = KeyMods {
                     ctrl: modifiers.control,
@@ -1820,6 +1830,52 @@ fn terminal_cursor_blinks(focused: bool, shell_alive: bool, reduce_motion: bool)
     focused && shell_alive && !reduce_motion
 }
 
+/// What one keystroke in the focused panel means.
+///
+/// [`terminal_key_route`] produces this, so which table decides a chord is a value the code can
+/// be read (and tested) against instead of a branch order spread over two files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalKeyRoute {
+    /// Hand the keyboard back to the file pane; `Ctrl+Shift+Escape`.
+    ReleaseFocus,
+    /// Run the panel's own action, or send the keystroke to the shell.
+    Action(TerminalKeyAction),
+}
+
+/// The route of one keystroke, from the panel's three tables and nowhere else.
+///
+/// The order is the whole decision, and it is the same order the panel's own listener walks:
+///
+/// 1. `Ctrl+Shift+Escape` ([`is_terminal_release_focus_key`]) hands the keyboard back. It has to
+///    be asked first: `classify_terminal_key` sends every unclaimed `Escape` to the shell, so a
+///    later check would let the chord write `ESC` instead of releasing the focus.
+/// 2. A chord whose meaning depends on the selection ([`classify_terminal_selection_key`]): with
+///    a selection `Escape` drops it and `Ctrl+C` copies it. It needs the selection state, which
+///    is why it cannot live in the other table.
+/// 3. Everything else ([`classify_terminal_key`]), including the chords that fall through the
+///    selection table - a bare `Escape` and a plain `Ctrl+C` without a selection both reach the
+///    shell, as `vim`, `less` and readline need.
+///
+/// `character_input` is the platform's `prefer_character_input`, so an `AltGr` chord is text and
+/// never a shortcut.
+#[must_use]
+fn terminal_key_route(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    character_input: bool,
+    has_selection: bool,
+) -> TerminalKeyRoute {
+    if is_terminal_release_focus_key(key, ctrl, alt, shift, character_input) {
+        return TerminalKeyRoute::ReleaseFocus;
+    }
+    let action =
+        classify_terminal_selection_key(key, ctrl, alt, shift, character_input, has_selection)
+            .unwrap_or_else(|| classify_terminal_key(key, ctrl, alt, shift, character_input));
+    TerminalKeyRoute::Action(action)
+}
+
 /// Applies one `OSC 7` report to the panel's folder bookkeeping, without touching the filesystem.
 ///
 /// `reported` is adopted as it stands; see
@@ -2214,6 +2270,96 @@ mod tests {
         // A running command never gets a `cd`, however quiet it has been.
         assert!(!terminal_cd_is_safe(PromptState::Running, false));
         assert!(!terminal_cd_is_safe(PromptState::Running, true));
+    }
+
+    /// The whole key routing table, from the three tables the panel exposes.
+    #[test]
+    fn escape_drops_a_selection_reaches_the_shell_otherwise_and_ctrl_shift_escape_lets_go() {
+        // `Ctrl+Shift+Escape` hands the keyboard back, and it does so before any table that
+        // would otherwise send an `Escape` to the shell.
+        assert_eq!(
+            terminal_key_route("escape", true, false, true, false, false),
+            TerminalKeyRoute::ReleaseFocus
+        );
+        assert_eq!(
+            terminal_key_route("escape", true, false, true, false, true),
+            TerminalKeyRoute::ReleaseFocus
+        );
+        // With a selection a bare `Escape` drops it - and only the bare key: `Shift+Escape` and
+        // `Ctrl+Escape` are the shell's.
+        assert_eq!(
+            terminal_key_route("escape", false, false, false, false, true),
+            TerminalKeyRoute::Action(TerminalKeyAction::ClearSelection)
+        );
+        for (ctrl, shift) in [(false, true), (true, false)] {
+            assert_eq!(
+                terminal_key_route("escape", ctrl, false, shift, false, true),
+                TerminalKeyRoute::Action(TerminalKeyAction::SendToShell),
+                "Ctrl {ctrl}, Shift {shift}"
+            );
+        }
+        // Without a selection a bare `Escape` is the shell's: that is what lets `vim` leave
+        // insert mode and `less` close its help.
+        assert_eq!(
+            terminal_key_route("escape", false, false, false, false, false),
+            TerminalKeyRoute::Action(TerminalKeyAction::SendToShell)
+        );
+        // `Ctrl+C` copies only while something is selected; otherwise it is `SIGINT`. The
+        // dedicated `Ctrl+Shift+C` copies either way, from the selection-independent table.
+        assert_eq!(
+            terminal_key_route("c", true, false, false, false, true),
+            TerminalKeyRoute::Action(TerminalKeyAction::Copy)
+        );
+        assert_eq!(
+            terminal_key_route("c", true, false, false, false, false),
+            TerminalKeyRoute::Action(TerminalKeyAction::SendToShell)
+        );
+        assert_eq!(
+            terminal_key_route("c", true, false, true, false, false),
+            TerminalKeyRoute::Action(TerminalKeyAction::Copy)
+        );
+        // The rest of the panel's table is unchanged, with and without a selection.
+        for has_selection in [false, true] {
+            assert_eq!(
+                terminal_key_route("v", true, false, false, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::Paste)
+            );
+            assert_eq!(
+                terminal_key_route("insert", false, false, true, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::Paste)
+            );
+            assert_eq!(
+                terminal_key_route("a", true, false, true, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::SelectAll)
+            );
+            assert_eq!(
+                terminal_key_route("=", true, false, false, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::ZoomIn)
+            );
+            assert_eq!(
+                terminal_key_route("-", true, false, false, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::ZoomOut)
+            );
+            assert_eq!(
+                terminal_key_route("0", true, false, false, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::ZoomReset)
+            );
+            // Plain `Ctrl+A` stays readline's line start, and `AltGr` chords stay text.
+            assert_eq!(
+                terminal_key_route("a", true, false, false, false, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::SendToShell)
+            );
+            assert_eq!(
+                terminal_key_route("v", true, true, false, true, has_selection),
+                TerminalKeyRoute::Action(TerminalKeyAction::SendToShell)
+            );
+        }
+        // A character the layout produced (AltGr) is never a shortcut - not even the release
+        // chord, and not even with a selection.
+        assert_eq!(
+            terminal_key_route("escape", true, false, true, true, true),
+            TerminalKeyRoute::Action(TerminalKeyAction::SendToShell)
+        );
     }
 
     #[test]

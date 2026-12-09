@@ -4,7 +4,7 @@
 //! Binary/Document metadata with hex headers, Loading/Error states, and key-value details.
 
 use crate::components::a11y;
-use crate::components::markdown;
+use crate::components::markdown::{self, SourceIdentity};
 use crate::components::syntax::{SyntaxKind, token_color, tokenize_line};
 use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
@@ -23,6 +23,7 @@ use onyx_core::{FileEntry, format_bytes, format_timestamp, normalize_display_pat
 use onyx_preview::PreviewContent;
 use onyx_windows::format_media_time;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_HIGHLIGHTED_LINES: usize = 400;
@@ -31,11 +32,80 @@ const CODE_CACHE_CAPACITY: usize = 8;
 struct CachedCodePreview {
     path: Option<PathBuf>,
     language: String,
+    modified_secs: Option<i64>,
     text_hash: u64,
     text_len: usize,
     text: Arc<str>,
     total_lines: usize,
     lines: Arc<Vec<Vec<(SyntaxKind, SharedString)>>>,
+}
+
+/// Counts the full text comparisons made by the content fallback of
+/// [`cached_code_preview`].
+///
+/// A [`SourceIdentity`] hit must never touch it; the tests assert exactly that,
+/// which is how "a cache hit no longer compares the whole preview text" is
+/// proven.
+static CONTENT_COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns how many full text comparisons the code preview cache has made.
+#[cfg(test)]
+fn content_comparisons() -> usize {
+    CONTENT_COMPARISONS.load(Ordering::Relaxed)
+}
+
+impl CachedCodePreview {
+    /// Returns `true` when `origin` still describes this entry's source: same
+    /// path, same byte length, same modification second.
+    ///
+    /// Decided without hashing or comparing the text, which is what makes a
+    /// per-frame render cheap. The resolution is therefore that of the
+    /// modification time: a rewrite that keeps both the byte length and the
+    /// modification second looks unchanged here.
+    fn matches_identity(&self, language: &str, text: &str, origin: SourceIdentity<'_>) -> bool {
+        let (Some(modified_secs), Some(cached_modified_secs)) =
+            (origin.modified_secs, self.modified_secs)
+        else {
+            return false;
+        };
+        self.text_len == text.len()
+            && self.language == language
+            && self.path.as_deref() == origin.path
+            && cached_modified_secs == modified_secs
+    }
+
+    /// Returns `true` when this entry holds exactly `text`; the previous hash
+    /// plus byte-length plus full-text comparison.
+    fn matches_content(
+        &self,
+        language: &str,
+        text: &str,
+        hash: u64,
+        origin: SourceIdentity<'_>,
+    ) -> bool {
+        CONTENT_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+        self.text_hash == hash
+            && self.text_len == text.len()
+            && self.language == language
+            && self.path.as_deref() == origin.path
+            && self.text.as_ref() == text
+    }
+}
+
+/// Returns the cached entry accepted by `predicate`, moved to the most recently
+/// used slot of the bounded cache.
+fn take_cached(
+    cache_lock: &Mutex<Vec<Arc<CachedCodePreview>>>,
+    predicate: impl Fn(&CachedCodePreview) -> bool,
+) -> Option<Arc<CachedCodePreview>> {
+    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = cache.iter().position(|entry| predicate(entry))?;
+    if idx + 1 < cache.len() {
+        let entry = cache.remove(idx);
+        cache.push(Arc::clone(&entry));
+        return Some(entry);
+    }
+    Some(Arc::clone(&cache[idx]))
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -47,29 +117,41 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn cached_code_preview(path: Option<&Path>, language: &str, text: &str) -> Arc<CachedCodePreview> {
+/// Returns the highlighted code preview for `text`, reusing a bounded cache.
+///
+/// The lookup is keyed on the cheap [`SourceIdentity`] of the file first (path,
+/// byte length, modification second), so a per-frame render of an unchanged file
+/// neither hashes nor compares the previewed text. When the identity does not
+/// match - no modification time, a different file, or a file that was written
+/// again - the previous hash plus length plus full-text comparison still applies,
+/// so equal content is never tokenised twice.
+///
+/// The identity is only as fine as the modification seconds the pane holds, so a
+/// rewrite that keeps both the byte length and that second is treated as
+/// unchanged. Every other change, including an equal-length rewrite, misses the
+/// identity and is validated by the comparison.
+fn cached_code_preview(
+    language: &str,
+    text: &str,
+    origin: SourceIdentity<'_>,
+) -> Arc<CachedCodePreview> {
     static CACHE: OnceLock<Mutex<Vec<Arc<CachedCodePreview>>>> = OnceLock::new();
     let cache_lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
 
-    let text_hash = fnv1a_64(text.as_bytes());
-    let text_len = text.len();
+    // Common case: the pane re-renders the file it already shows.
+    if let Some(entry) = take_cached(cache_lock, |entry| {
+        entry.matches_identity(language, text, origin)
+    }) {
+        return entry;
+    }
 
-    {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(idx) = cache.iter().position(|entry| {
-            entry.text_hash == text_hash
-                && entry.text_len == text_len
-                && entry.language == language
-                && entry.path.as_deref() == path
-                && entry.text.as_ref() == text
-        }) {
-            if idx + 1 < cache.len() {
-                let entry = cache.remove(idx);
-                cache.push(Arc::clone(&entry));
-                return entry;
-            }
-            return Arc::clone(&cache[idx]);
-        }
+    // Otherwise fall back to the previous hash + length + full-text comparison,
+    // which still reuses an entry when the same content arrives by another route.
+    let text_hash = fnv1a_64(text.as_bytes());
+    if let Some(entry) = take_cached(cache_lock, |entry| {
+        entry.matches_content(language, text, text_hash, origin)
+    }) {
+        return entry;
     }
 
     let mut total_lines = 0usize;
@@ -86,10 +168,11 @@ fn cached_code_preview(path: Option<&Path>, language: &str, text: &str) -> Arc<C
     }
 
     let entry = Arc::new(CachedCodePreview {
-        path: path.map(Path::to_path_buf),
+        path: origin.path.map(Path::to_path_buf),
         language: language.to_string(),
+        modified_secs: origin.modified_secs,
         text_hash,
-        text_len,
+        text_len: text.len(),
         text: Arc::from(text),
         total_lines,
         lines: Arc::new(lines),
@@ -97,11 +180,8 @@ fn cached_code_preview(path: Option<&Path>, language: &str, text: &str) -> Arc<C
 
     let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = cache.iter().find(|item| {
-        item.text_hash == text_hash
-            && item.text_len == text_len
-            && item.language == language
-            && item.path.as_deref() == path
-            && item.text.as_ref() == text
+        item.matches_identity(language, text, origin)
+            || item.matches_content(language, text, text_hash, origin)
     }) {
         return Arc::clone(existing);
     }
@@ -234,6 +314,12 @@ impl DecodedPreview {
 #[derive(Default)]
 pub struct PreviewState {
     pub path: Option<PathBuf>,
+    /// Modification time in Unix seconds of the file `text` was read from.
+    ///
+    /// Taken from the selected [`FileEntry`] when the preview is reset, so the
+    /// per-frame preview caches can recognise an unchanged file without a file
+    /// system call and without comparing the previewed text.
+    pub content_modified: Option<i64>,
     pub title: String,
     pub subtitle: String,
     pub kind: PreviewKind,
@@ -268,6 +354,20 @@ impl std::fmt::Debug for PreviewState {
 }
 
 impl PreviewState {
+    /// Cheap identity of the file `text` was read from, for the preview caches.
+    ///
+    /// Both values are already in memory - the path was set when the entry was
+    /// selected and the modification second comes from that selection's
+    /// [`FileEntry`] - so this performs no file system call and is safe to call
+    /// on every render.
+    #[must_use]
+    pub fn source_identity(&self) -> SourceIdentity<'_> {
+        SourceIdentity {
+            path: self.path.as_deref(),
+            modified_secs: self.content_modified,
+        }
+    }
+
     /// Clears active inline media playback fields without disturbing metadata.
     pub fn reset_playback(&mut self) {
         self.media_active = false;
@@ -294,6 +394,7 @@ impl PreviewState {
 
         let Some(entry) = entry else {
             self.path = None;
+            self.content_modified = None;
             self.title.clear();
             self.subtitle.clear();
             self.kind = PreviewKind::None;
@@ -301,6 +402,7 @@ impl PreviewState {
         };
 
         self.path = Some(entry.path.clone());
+        self.content_modified = entry.modified;
         self.title = entry.name.clone();
         self.subtitle = if entry.is_dir() {
             "Folder".to_string()
@@ -1121,7 +1223,11 @@ fn render_preview_surface(
                             .border_color(theme.border_subtle())
                             .bg(theme.bg_surface())
                             .overflow_y_scroll()
-                            .child(markdown::render_markdown_document(&preview.text, theme)),
+                            .child(markdown::render_markdown_document(
+                                &preview.text,
+                                preview.source_identity(),
+                                theme,
+                            )),
                     )
                     .into_any_element()
             } else {
@@ -1136,9 +1242,9 @@ fn render_preview_surface(
                     );
                 } else {
                     let cached = cached_code_preview(
-                        preview.path.as_deref(),
                         &preview.language,
                         &preview.text,
+                        preview.source_identity(),
                     );
                     for (idx, tokens) in cached.lines.iter().enumerate() {
                         let mut spans = div()
@@ -1811,6 +1917,42 @@ fn render_media_transport_bar(
 mod tests {
     use super::*;
     use onyx_core::{FileAttributes, FileKind};
+    use std::sync::MutexGuard;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Serialises the tests that share the process-wide code preview cache.
+    ///
+    /// Cargo runs tests of one binary concurrently, so a test that counts full
+    /// text comparisons has to exclude the cache traffic of the others.
+    fn cache_test_guard() -> MutexGuard<'static, ()> {
+        static GUARD: Mutex<()> = Mutex::new(());
+        GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Modification second of `path`, read the way the preview pane's
+    /// `FileEntry` reports it.
+    fn modified_secs(path: &Path) -> Option<i64> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
+    }
+
+    /// Rewrites `path` with `content` and pins its modification time to `secs`
+    /// seconds after the Unix epoch, so a length-preserving rewrite still shows
+    /// up as a different file version.
+    fn write_with_mtime(path: &Path, content: &str, secs: u64) {
+        if std::fs::write(path, content).is_err() {
+            panic!("write {}", path.display());
+        }
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+            panic!("reopen {} to stamp its modification time", path.display());
+        };
+        if file
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .is_err()
+        {
+            panic!("set modification time of {}", path.display());
+        }
+    }
 
     fn sample_file_entry(name: &str, kind: FileKind, size: u64) -> FileEntry {
         FileEntry {
@@ -1939,23 +2081,119 @@ mod tests {
 
     #[test]
     fn code_preview_cache_hits_and_keys_by_path_language_and_content() {
+        let _guard = cache_test_guard();
         let path = Path::new("C:\\temp\\sample.rs");
         let src = "pub fn hello() -> u32 {\n    42\n}\n";
+        let origin = SourceIdentity {
+            path: Some(path),
+            modified_secs: Some(1_700_000_000),
+        };
 
-        let first = cached_code_preview(Some(path), "Rust", src);
-        let second = cached_code_preview(Some(path), "Rust", src);
+        let first = cached_code_preview("Rust", src, origin);
+        let second = cached_code_preview("Rust", src, origin);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.total_lines, 3);
         assert_eq!(first.lines.len(), 3);
 
-        let diff_lang = cached_code_preview(Some(path), "Python", src);
+        let diff_lang = cached_code_preview("Python", src, origin);
         assert!(!Arc::ptr_eq(&first, &diff_lang));
 
-        let diff_path = cached_code_preview(Some(Path::new("C:\\temp\\other.rs")), "Rust", src);
+        let diff_path = cached_code_preview(
+            "Rust",
+            src,
+            SourceIdentity {
+                path: Some(Path::new("C:\\temp\\other.rs")),
+                modified_secs: Some(1_700_000_000),
+            },
+        );
         assert!(!Arc::ptr_eq(&first, &diff_path));
 
-        let diff_text = cached_code_preview(Some(path), "Rust", "pub fn hello() -> u32 { 7 }\n");
+        let diff_text = cached_code_preview("Rust", "pub fn hello() -> u32 { 7 }\n", origin);
         assert!(!Arc::ptr_eq(&first, &diff_text));
         assert_eq!(diff_text.total_lines, 1);
+    }
+
+    #[test]
+    fn code_preview_cache_identity_hit_skips_the_full_text_comparison() {
+        let _guard = cache_test_guard();
+        let path = Path::new("C:\\temp\\identity.rs");
+        let src = "fn alpha() {}\nfn beta() {}\n";
+        let origin = SourceIdentity {
+            path: Some(path),
+            modified_secs: Some(1_700_000_000),
+        };
+
+        let first = cached_code_preview("Rust", src, origin);
+        let comparisons_before = content_comparisons();
+        let second = cached_code_preview("Rust", src, origin);
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            content_comparisons(),
+            comparisons_before,
+            "an unchanged file must hit on its identity, without comparing the preview text"
+        );
+
+        // A touched file loses that identity, so the hash + length + text
+        // fallback compares the text again - and still reuses the entry, because
+        // the content is equal.
+        let touched = SourceIdentity {
+            path: Some(path),
+            modified_secs: Some(1_700_000_042),
+        };
+        let retouched = cached_code_preview("Rust", src, touched);
+        assert!(Arc::ptr_eq(&first, &retouched));
+        assert!(
+            content_comparisons() > comparisons_before,
+            "a new modification second must go through the fallback comparison"
+        );
+
+        // A rewrite that keeps the byte length but changes the content has to be
+        // invalidated, not served from the stale entry.
+        let changed = "fn alpha() {}\nfn zeta() {}\n";
+        assert_eq!(changed.len(), src.len());
+        let rewritten = cached_code_preview("Rust", changed, touched);
+        assert!(!Arc::ptr_eq(&first, &rewritten));
+        assert_eq!(rewritten.text.as_ref(), changed);
+    }
+
+    #[test]
+    fn code_preview_cache_invalidates_a_length_preserving_rewrite_by_modification_time() {
+        let _guard = cache_test_guard();
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("temporary directory for the code preview cache test");
+        };
+        let path = dir.path().join("sample.rs");
+        let original = "let value = 1;\n";
+        let rewritten = "let value = 2;\n";
+        assert_eq!(rewritten.len(), original.len());
+
+        write_with_mtime(&path, original, 1_700_000_000);
+        let first_stamp = modified_secs(&path);
+        assert_eq!(first_stamp, Some(1_700_000_000));
+        let first = cached_code_preview(
+            "Rust",
+            original,
+            SourceIdentity {
+                path: Some(&path),
+                modified_secs: first_stamp,
+            },
+        );
+
+        write_with_mtime(&path, rewritten, 1_700_000_042);
+        let second_stamp = modified_secs(&path);
+        assert_ne!(second_stamp, first_stamp);
+        let second = cached_code_preview(
+            "Rust",
+            rewritten,
+            SourceIdentity {
+                path: Some(&path),
+                modified_secs: second_stamp,
+            },
+        );
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.text.as_ref(), rewritten);
+        assert_eq!(second.total_lines, 1);
     }
 }

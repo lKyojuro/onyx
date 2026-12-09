@@ -17,9 +17,9 @@ impl OnyxExplorer {
             return;
         }
         self.cancel_list_search();
-        self.apply_filter_and_sort();
-        self.update_preview(cx);
-        self.queue_thumbnails(cx);
+        // Every character used to clone and sort the whole folder here, on the UI thread.
+        // The list stays as it is and the debounced run replaces it once typing pauses.
+        self.request_view_refresh(cx);
         cx.notify();
     }
 
@@ -30,9 +30,9 @@ impl OnyxExplorer {
                 input.set_value("", window, cx);
             });
             self.cancel_list_search();
-            self.apply_filter_and_sort();
-            self.update_preview(cx);
-            self.queue_thumbnails(cx);
+            // Clearing is the end of an interaction, so the full list comes back without
+            // waiting out the typing debounce.
+            self.request_view_refresh_now(cx);
         }
         self.focus_active_pane(window, cx);
         cx.notify();
@@ -195,7 +195,7 @@ impl OnyxExplorer {
             self.index_status = IndexStatus::Disabled;
             self.rebuild_pending = None;
             self.cancel_list_search();
-            self.apply_filter_and_sort();
+            self.request_view_refresh_now(cx);
             self.status_message = Some("Indexed search off.".to_string());
         }
         self.update_preview(cx);

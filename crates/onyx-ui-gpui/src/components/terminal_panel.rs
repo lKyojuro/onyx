@@ -92,6 +92,7 @@ use gpui_kit::{
 use onyx_config::{TerminalDock, TerminalFontFamily};
 use onyx_terminal::grid::CellWidth;
 use onyx_terminal::{Cell, Color, Cursor, CursorShape, Screen, TerminalSize, palette_color};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,6 +125,16 @@ pub const TERMINAL_HEADER_HEIGHT: f32 = 34.0;
 /// the icon's tooltip and the two shell commands move into the overflow menu, which leaves the
 /// folder the room it needs to stay readable.
 pub const TERMINAL_HEADER_COMPACT_WIDTH: f32 = 320.0;
+/// Panel width below which the header drops the [`TERMINAL_PENDING_HINT_LABEL`] hint.
+///
+/// The hint is the first thing to go when the row runs out of room, because the folder badge -
+/// the thing the user actually reads - is the only child that can shrink: below this width the
+/// hint would take its space and the path would ellipsize to nothing. The budget is the row's
+/// fixed chrome (20 px padding, the 14 px icon, up to 100 px of shell name, ~150 px of buttons
+/// and 8 px between each of the eight children) plus a 140 px path and the ~150 px hint.
+pub const TERMINAL_HEADER_HINT_WIDTH: f32 = 600.0;
+/// The hint the header shows while a `cd` waits for the shell to be quiet.
+pub const TERMINAL_PENDING_HINT_LABEL: &str = "waiting for the shell";
 /// The chord that toggles the whole panel, spelled once so tooltips, key shortcuts and hints
 /// cannot drift apart into the two different spellings the panel used to mix.
 pub const TERMINAL_TOGGLE_SHORTCUT: &str = "Ctrl+`";
@@ -1486,19 +1497,53 @@ pub struct TerminalHeaderLayout {
     pub shell_label: bool,
     /// Whether `Clear` and `Restart` live in the overflow menu rather than in the row.
     pub collapsed_actions: bool,
+    /// Whether the row has room for the [`TERMINAL_PENDING_HINT_LABEL`] hint next to the folder
+    /// badge. It is dropped long before the folder, and the close button is never dropped.
+    pub pending_hint: bool,
 }
 
 impl TerminalHeaderLayout {
     /// The layout for a panel `panel_w` pixels wide.
     #[must_use]
     pub fn for_width(panel_w: f32) -> Self {
-        // A NaN width is not wider than the threshold either, so it lands here too.
-        let compact = panel_w < TERMINAL_HEADER_COMPACT_WIDTH || panel_w.is_nan();
+        // Every comparison against a NaN width is false, so this spelling keeps junk widths on
+        // the narrow layouts instead of handing them the full row.
+        let wide_enough = |threshold: f32| panel_w >= threshold;
+        let compact = !wide_enough(TERMINAL_HEADER_COMPACT_WIDTH);
         Self {
             shell_label: !compact,
             collapsed_actions: compact,
+            pending_hint: wide_enough(TERMINAL_HEADER_HINT_WIDTH),
         }
     }
+}
+
+/// The folder badge's tooltip.
+///
+/// A shell with the prompt hook (`PowerShell`) reports the folder it runs in, so the badge can
+/// state it: the tooltip is nothing but the path it could not show. `cmd.exe` reports nothing,
+/// and there the badge shows the last folder Onyx *sent* the shell to - which is a different
+/// claim, so the tooltip has to spell it out instead of presenting a hope as a fact.
+#[must_use]
+pub fn terminal_folder_tooltip(cwd: &str, shell_reports_folder: bool) -> String {
+    if shell_reports_folder {
+        cwd.to_string()
+    } else {
+        format!("Last folder Onyx sent the shell to: {cwd}")
+    }
+}
+
+/// The "waiting for the shell" hint's tooltip: which folder is queued, and what it waits for.
+///
+/// A queued `cd` lands only once the shell has printed nothing for the idle window and the panel
+/// has lost the keyboard ([`OnyxExplorer::try_apply_terminal_cwd`]), so on a chatty shell it can
+/// wait a long time; without this the header would keep showing the old folder as if nothing
+/// were pending.
+#[must_use]
+pub fn terminal_pending_hint_tooltip(pending: &str) -> String {
+    format!(
+        "Queued folder: {pending}. Onyx types the cd once the shell has been quiet and the panel is not focused."
+    )
 }
 
 /// Renders the bottom-docked terminal panel, or `None` while it is hidden or docked to a
@@ -1743,7 +1788,9 @@ fn render_terminal_header(
 
     // The folder the shell runs in. It is the row's only shrinkable child, so it is also the
     // one that gives way: it head-ellipsizes instead of pushing the buttons out of the panel,
-    // and its tooltip holds the path the row could not show.
+    // and its tooltip holds the path the row could not show. Whether that path is a fact or a
+    // hope depends on the shell: see [`terminal_folder_tooltip`].
+    let folder_tooltip = terminal_folder_tooltip(&cwd, explorer.terminal_shell_reports_folder());
     header = header.child(with_tooltip(
         div()
             .id("onyx-terminal-cwd")
@@ -1758,11 +1805,23 @@ fn render_terminal_header(
             .bg(theme.bg_badge())
             .text_size(FONT_XS)
             .text_color(theme.text_muted())
-            .child(cwd.clone()),
-        cwd,
+            .child(cwd),
+        folder_tooltip,
         None,
         theme,
     ));
+
+    // A queued `cd` - follow-the-folder with a busy shell - is otherwise invisible: the badge
+    // keeps showing the folder the shell sits in and nothing says a move is waiting. The hint
+    // is read straight off the queue every frame, so it clears itself when the `cd` is typed
+    // or the queue is dropped; it gives way to the folder before the folder gives way to the
+    // buttons (`TerminalHeaderLayout::pending_hint`).
+    let pending = explorer
+        .terminal_pending_folder()
+        .filter(|_| layout.pending_hint);
+    if let Some(pending) = pending {
+        header = header.child(render_terminal_pending_hint(pending, theme));
+    }
 
     if explorer.terminal_rows_cache.scroll_offset > 0 {
         header = header.child(render_terminal_action_chip(
@@ -1944,6 +2003,36 @@ fn render_terminal_action_chip(
         })
         .child(label);
     with_tooltip(chip, tooltip, None, theme).into_any_element()
+}
+
+/// The "waiting for the shell" hint next to the folder badge.
+///
+/// A read-only pill, not a button: there is nothing to press about a queued `cd`. It is dimmed
+/// against the badge it sits beside so it reads as a footnote to the folder, and its tooltip
+/// names the queued folder and says what the queue is waiting for
+/// ([`terminal_pending_hint_tooltip`]).
+fn render_terminal_pending_hint(pending: &Path, theme: OnyxTheme) -> AnyElement {
+    let tooltip = terminal_pending_hint_tooltip(&pending.display().to_string());
+    let hint = div()
+        .id("onyx-terminal-pending")
+        .role(Role::Label)
+        .aria_label(tooltip.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(RADIUS_PILL)
+        .border_1()
+        .border_color(theme.border_subtle())
+        .bg(theme.bg_badge())
+        .text_size(FONT_XS)
+        .text_color(theme.text_muted())
+        .whitespace_nowrap()
+        .child(TERMINAL_PENDING_HINT_LABEL);
+    with_tooltip(hint, tooltip, None, theme).into_any_element()
 }
 
 fn render_terminal_grid(
@@ -3386,6 +3475,57 @@ mod tests {
                 assert_ne!(base[first], base[second]);
             }
         }
+    }
+
+    #[test]
+    fn the_waiting_hint_gives_way_to_the_folder_before_the_folder_gives_way_to_the_buttons() {
+        // At the minimum width and up to the hint's own threshold the row keeps the folder (and
+        // every button) and drops the hint, which is the order the row has to give things up in.
+        for width in [onyx_config::MIN_TERMINAL_WIDTH, 320.0, 480.0, 599.0] {
+            let layout = TerminalHeaderLayout::for_width(width);
+            assert!(!layout.pending_hint, "{width} px drops the waiting hint");
+        }
+        // Where the hint appears, the row still has room for the shell's name and both shell
+        // commands: the hint never shows by squeezing something else out.
+        for width in [TERMINAL_HEADER_HINT_WIDTH, 720.0, 1_600.0] {
+            let layout = TerminalHeaderLayout::for_width(width);
+            assert!(layout.pending_hint, "{width} px shows the waiting hint");
+            assert!(layout.shell_label, "{width} px still spells the shell name");
+            assert!(
+                !layout.collapsed_actions,
+                "{width} px still holds Clear and Restart"
+            );
+        }
+        // Junk widths lose the hint rather than the folder.
+        assert!(!TerminalHeaderLayout::for_width(f32::NAN).pending_hint);
+        assert!(!TerminalHeaderLayout::for_width(0.0).pending_hint);
+        assert!(!TERMINAL_PENDING_HINT_LABEL.is_empty());
+    }
+
+    #[test]
+    fn the_folder_badge_says_whether_its_path_is_reported_or_only_sent() {
+        let path = "C:\\Onyx\\crates";
+        // PowerShell reports the folder it runs in, so the badge states it: the tooltip is just
+        // the path the row could not show.
+        assert_eq!(terminal_folder_tooltip(path, true), path);
+        // cmd.exe reports nothing, so the badge shows what Onyx last *sent* it. That is a
+        // different claim and the tooltip has to say so instead of presenting it as fact.
+        let sending = terminal_folder_tooltip(path, false);
+        assert!(
+            sending.starts_with("Last folder Onyx sent the shell to:"),
+            "{sending}"
+        );
+        assert!(sending.ends_with(path), "{sending}");
+        assert_ne!(sending, path);
+    }
+
+    #[test]
+    fn the_waiting_hint_names_the_queued_folder_and_what_it_waits_for() {
+        let hint = terminal_pending_hint_tooltip("C:\\Onyx\\docs");
+        assert!(hint.contains("C:\\Onyx\\docs"), "{hint}");
+        // The two conditions `try_apply_terminal_cwd` waits on, spelled out.
+        assert!(hint.contains("quiet"), "{hint}");
+        assert!(hint.contains("not focused"), "{hint}");
     }
 
     // ---- Wide cells -------------------------------------------------------------
