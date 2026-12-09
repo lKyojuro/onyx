@@ -63,10 +63,8 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     if needle.is_empty() {
         return haystack.to_string();
     }
-    let hay_lower = haystack.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    if hay_lower.len() != haystack.len() || needle_lower.len() != needle.len() {
-        // Non-ASCII fallback: case-insensitive match via char indices.
+    if !haystack.is_ascii() || !needle.is_ascii() {
+        // Non-ASCII fallback: case-insensitive match via Unicode lowercase char sequences.
         let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
         if needle_chars.is_empty() {
             return haystack.to_string();
@@ -75,15 +73,25 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
         let mut out = String::with_capacity(haystack.len());
         let mut i = 0usize;
         while i < hay_chars.len() {
-            let remaining = &hay_chars[i..];
-            let matched = remaining.len() >= needle_chars.len()
-                && remaining[..needle_chars.len()]
-                    .iter()
-                    .flat_map(|c| c.to_lowercase())
-                    .eq(needle_chars.iter().copied());
-            if matched {
+            let mut matched_hay_chars = 0usize;
+            let mut needle_idx = 0usize;
+            let mut is_match = true;
+            for &hc in &hay_chars[i..] {
+                for lc in hc.to_lowercase() {
+                    if needle_idx >= needle_chars.len() || lc != needle_chars[needle_idx] {
+                        is_match = false;
+                        break;
+                    }
+                    needle_idx += 1;
+                }
+                matched_hay_chars += 1;
+                if !is_match || needle_idx == needle_chars.len() {
+                    break;
+                }
+            }
+            if is_match && needle_idx == needle_chars.len() {
                 out.push_str(replacement);
-                i += needle_chars.len();
+                i += matched_hay_chars;
             } else {
                 out.push(hay_chars[i]);
                 i += 1;
@@ -92,6 +100,8 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
         return out;
     }
 
+    let hay_lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
     let mut out = String::with_capacity(haystack.len());
     let mut pos = 0usize;
     while let Some(rel) = hay_lower[pos..].find(&needle_lower) {
@@ -393,10 +403,37 @@ pub fn preview_batch_rename(
     items
 }
 
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        onyx_windows::rename_without_replace(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        if path_exists_any(dst) && normalize_cmp_path(src) != normalize_cmp_path(dst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Destination already exists: {}", dst.display()),
+            ));
+        }
+        fs::rename(src, dst)
+    }
+}
+
 /// Applies validated batch renames using two-phase temporary staging when any target
 /// overlaps another source in the batch (supporting swaps like `a <-> b` cleanly),
 /// and records [`UndoAction::ReverseMoves`] on `OperationReport`.
 pub fn apply_batch_rename_blocking(pairs: &[(PathBuf, String)]) -> OnyxResult<OperationReport> {
+    apply_batch_rename_blocking_with(pairs, rename_no_replace)
+}
+
+fn apply_batch_rename_blocking_with<F>(
+    pairs: &[(PathBuf, String)],
+    mut rename_fn: F,
+) -> OnyxResult<OperationReport>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     if pairs.is_empty() {
         return Ok(OperationReport::default());
     }
@@ -456,7 +493,7 @@ pub fn apply_batch_rename_blocking(pairs: &[(PathBuf, String)]) -> OnyxResult<Op
 
     if !has_overlap {
         for (src, dst) in pending {
-            match fs::rename(&src, &dst) {
+            match rename_fn(&src, &dst) {
                 Ok(()) => {
                     reverse_moves.push((dst.clone(), src));
                     report.succeeded.push(dst);
@@ -486,25 +523,62 @@ pub fn apply_batch_rename_blocking(pairs: &[(PathBuf, String)]) -> OnyxResult<Op
                 tmp_name = format!(".onyx_batch_tmp_{pid}_{idx}_{attempt}");
             }
             let tmp_path = parent.join(tmp_name);
-            if let Err(err) = fs::rename(&src, &tmp_path) {
+            if let Err(err) = rename_fn(&src, &tmp_path) {
+                let mut rollback_errors = Vec::new();
                 for (orig, tmp, _) in staged.into_iter().rev() {
-                    let _ = fs::rename(&tmp, &orig);
+                    if let Err(rb_err) = rename_fn(&tmp, &orig) {
+                        rollback_errors.push(format!(
+                            "'{}' -> '{}': {rb_err}",
+                            tmp.display(),
+                            orig.display()
+                        ));
+                    }
                 }
-                return Err(OnyxError::Io(err));
+                if rollback_errors.is_empty() {
+                    return Err(OnyxError::Io(err));
+                }
+                return Err(OnyxError::OperationFailed {
+                    message: format!(
+                        "Batch rename staging failed ({err}); rollback errors: {}",
+                        rollback_errors.join("; ")
+                    ),
+                });
             }
             staged.push((src, tmp_path, dst));
         }
 
         for (idx, (orig, tmp, dst)) in staged.iter().enumerate() {
-            if let Err(err) = fs::rename(tmp, dst) {
-                // Roll back remaining staged and previously committed items.
-                for (rem_orig, rem_tmp, _) in staged[idx..].iter() {
-                    let _ = fs::rename(rem_tmp, rem_orig);
+            if let Err(err) = rename_fn(tmp, dst) {
+                let mut rollback_errors = Vec::new();
+                // Phase-2 rollback must first vacate committed targets back to their staging
+                // paths before restoring every staged item to its original path so cycles never clobber.
+                for (_, done_tmp, done_dst) in staged[..idx].iter().rev() {
+                    if let Err(rb_err) = rename_fn(done_dst, done_tmp) {
+                        rollback_errors.push(format!(
+                            "'{}' -> '{}': {rb_err}",
+                            done_dst.display(),
+                            done_tmp.display()
+                        ));
+                    }
                 }
-                for (done_dst, done_orig) in reverse_moves.iter().rev() {
-                    let _ = fs::rename(done_dst, done_orig);
+                for (all_orig, all_tmp, _) in staged.iter().rev() {
+                    if let Err(rb_err) = rename_fn(all_tmp, all_orig) {
+                        rollback_errors.push(format!(
+                            "'{}' -> '{}': {rb_err}",
+                            all_tmp.display(),
+                            all_orig.display()
+                        ));
+                    }
                 }
-                return Err(OnyxError::Io(err));
+                if rollback_errors.is_empty() {
+                    return Err(OnyxError::Io(err));
+                }
+                return Err(OnyxError::OperationFailed {
+                    message: format!(
+                        "Batch rename failed ({err}); rollback errors: {}",
+                        rollback_errors.join("; ")
+                    ),
+                });
             }
             reverse_moves.push((dst.clone(), orig.clone()));
             report.succeeded.push(dst.clone());
@@ -683,5 +757,152 @@ mod tests {
         assert!(p1[1].new_name.starts_with("vacation_006_raw_"));
         assert!(p1[0].new_name.ends_with("_mp4.mp4"));
         assert!(!p1[0].new_name.contains("_005_mp4_5"));
+    }
+
+    #[test]
+    fn replace_case_insensitive_handles_non_ascii_characters() {
+        assert_eq!(
+            replace_case_insensitive("Äpfel und Birnen", "äpfel", "Orangen"),
+            "Orangen und Birnen"
+        );
+        assert_eq!(
+            replace_case_insensitive("straße", "STRASSE", "weg"),
+            "straße"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let apple = tmp.path().join("Äpfel.txt");
+        fs::write(&apple, b"fruit").unwrap();
+        let rule = BatchRenameRule {
+            find: "äpfel".to_string(),
+            replace: "äpfel_neu".to_string(),
+            case_sensitive: false,
+            ..Default::default()
+        };
+        let preview = preview_batch_rename(&[apple], &rule);
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].new_name, "äpfel_neu.txt");
+        assert!(preview[0].error.is_none());
+    }
+
+    #[test]
+    fn apply_batch_rename_phase2_rollback_preserves_cyclic_targets_without_clobbering() {
+        // 2-cycle: a.txt <-> b.txt where the second Phase-2 rename fails.
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, b"content-A").unwrap();
+        fs::write(&b, b"content-B").unwrap();
+
+        let mut phase2_commits = 0usize;
+        let err = apply_batch_rename_blocking_with(
+            &[
+                (a.clone(), "b.txt".to_string()),
+                (b.clone(), "a.txt".to_string()),
+            ],
+            |src, dst| {
+                let src_is_tmp = src
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                let dst_is_tmp = dst
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                if src_is_tmp && !dst_is_tmp && dst == a && phase2_commits == 0 {
+                    phase2_commits += 1;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated phase-2 failure",
+                    ));
+                }
+                rename_no_replace(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, OnyxError::Io(_)));
+        assert_eq!(phase2_commits, 1);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "content-A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "content-B");
+        let leftover: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".onyx_batch_tmp_")
+            })
+            .collect();
+        assert!(leftover.is_empty());
+
+        // 3-cycle: c1 -> c2 -> c3 -> c1 where the third Phase-2 rename fails.
+        let c1 = tmp.path().join("c1.txt");
+        let c2 = tmp.path().join("c2.txt");
+        let c3 = tmp.path().join("c3.txt");
+        fs::write(&c1, b"one").unwrap();
+        fs::write(&c2, b"two").unwrap();
+        fs::write(&c3, b"three").unwrap();
+
+        let mut failed_3cycle = false;
+        let err3 = apply_batch_rename_blocking_with(
+            &[
+                (c1.clone(), "c2.txt".to_string()),
+                (c2.clone(), "c3.txt".to_string()),
+                (c3.clone(), "c1.txt".to_string()),
+            ],
+            |src, dst| {
+                let src_is_tmp = src
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                let dst_is_tmp = dst
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                if src_is_tmp && !dst_is_tmp && dst == c1 && !failed_3cycle {
+                    failed_3cycle = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated 3-cycle phase-2 failure",
+                    ));
+                }
+                rename_no_replace(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err3, OnyxError::Io(_)));
+        assert_eq!(fs::read_to_string(&c1).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&c2).unwrap(), "two");
+        assert_eq!(fs::read_to_string(&c3).unwrap(), "three");
+
+        // Rollback failure reports OnyxError::OperationFailed with rollback error details.
+        let rb_err = apply_batch_rename_blocking_with(
+            &[
+                (a.clone(), "b.txt".to_string()),
+                (b.clone(), "a.txt".to_string()),
+            ],
+            |src, dst| {
+                let src_is_tmp = src
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                let dst_is_tmp = dst
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".onyx_batch_tmp_"));
+                if src_is_tmp && !dst_is_tmp && dst == a {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "phase-2 failure",
+                    ));
+                }
+                if !src_is_tmp && dst_is_tmp && src == b {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "rollback failure",
+                    ));
+                }
+                rename_no_replace(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            rb_err,
+            OnyxError::OperationFailed { ref message } if message.contains("rollback failure")
+        ));
     }
 }

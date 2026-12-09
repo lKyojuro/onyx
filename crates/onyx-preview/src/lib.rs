@@ -20,8 +20,13 @@ use onyx_core::{OnyxError, OnyxResult, to_extended_length_path};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+/// Default maximum number of concurrent blocking preview decodes.
+const DEFAULT_MAX_CONCURRENT_PREVIEWS: usize = 4;
 
 /// Safety and performance limits governing preview generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,9 +89,16 @@ pub enum PreviewContent {
 }
 
 /// Async, bounded, untrusted-input-safe preview engine.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PreviewEngine {
     limits: PreviewLimits,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for PreviewEngine {
+    fn default() -> Self {
+        Self::with_limits(PreviewLimits::default())
+    }
 }
 
 impl PreviewEngine {
@@ -99,7 +111,10 @@ impl PreviewEngine {
     /// Creates a preview engine with custom [`PreviewLimits`].
     #[must_use]
     pub fn with_limits(limits: PreviewLimits) -> Self {
-        Self { limits }
+        Self {
+            limits,
+            semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_PREVIEWS)),
+        }
     }
 
     /// Returns the active [`PreviewLimits`].
@@ -118,31 +133,81 @@ impl PreviewEngine {
             return Err(OnyxError::Cancelled);
         }
 
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(OnyxError::Cancelled),
+            res = Arc::clone(&self.semaphore).acquire_owned() => {
+                res.map_err(|_| OnyxError::Preview {
+                    message: "Preview concurrency semaphore closed".to_string(),
+                })?
+            }
+        };
+
+        if cancel.is_cancelled() {
+            drop(permit);
+            return Err(OnyxError::Cancelled);
+        }
+
         let limits = self.limits.clone();
         let timeout_duration = Duration::from_millis(limits.timeout_ms.max(1));
         let worker_cancel = cancel.child_token();
         let worker_cancel_bg = worker_cancel.clone();
 
         let join_handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             load_preview_blocking(&path, &limits, &worker_cancel_bg)
         });
 
-        match tokio::time::timeout(timeout_duration, join_handle).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(join_err)) => Err(OnyxError::Preview {
-                message: format!("preview worker task failed: {join_err}"),
-            }),
-            Err(_) => {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 worker_cancel.cancel();
-                if cancel.is_cancelled() {
-                    Err(OnyxError::Cancelled)
-                } else {
-                    Ok(PreviewContent::Unavailable {
-                        reason: format!("Preview timed out after {} ms", self.limits.timeout_ms),
-                    })
+                Err(OnyxError::Cancelled)
+            }
+            timed = tokio::time::timeout(timeout_duration, join_handle) => {
+                match timed {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(join_err)) => Err(OnyxError::Preview {
+                        message: format!("preview worker task failed: {join_err}"),
+                    }),
+                    Err(_) => {
+                        worker_cancel.cancel();
+                        if cancel.is_cancelled() {
+                            Err(OnyxError::Cancelled)
+                        } else {
+                            Ok(PreviewContent::Unavailable {
+                                reason: format!("Preview timed out after {} ms", self.limits.timeout_ms),
+                            })
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+fn map_fs_error(path: &Path, err: std::io::Error) -> OnyxError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => OnyxError::NotFound {
+            path: path.to_path_buf(),
+        },
+        std::io::ErrorKind::PermissionDenied => OnyxError::PermissionDenied {
+            path: path.to_path_buf(),
+        },
+        _ => OnyxError::Io(err),
+    }
+}
+
+fn is_cloud_placeholder_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        thumbnails::is_cloud_placeholder_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
     }
 }
 
@@ -156,19 +221,24 @@ fn load_preview_blocking(
     }
 
     let ext_path = to_extended_length_path(path);
-    let meta = match std::fs::metadata(&ext_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(OnyxError::NotFound {
-                path: path.to_path_buf(),
+    let link_meta = std::fs::symlink_metadata(&ext_path).map_err(|err| map_fs_error(path, err))?;
+
+    if is_cloud_placeholder_metadata(&link_meta) {
+        return Ok(PreviewContent::Unavailable {
+            reason: "Cloud-only placeholder (not downloaded locally)".to_string(),
+        });
+    }
+
+    let meta = if link_meta.file_type().is_symlink() {
+        let target_meta = std::fs::metadata(&ext_path).map_err(|err| map_fs_error(path, err))?;
+        if is_cloud_placeholder_metadata(&target_meta) {
+            return Ok(PreviewContent::Unavailable {
+                reason: "Cloud-only placeholder (not downloaded locally)".to_string(),
             });
         }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(OnyxError::PermissionDenied {
-                path: path.to_path_buf(),
-            });
-        }
-        Err(err) => return Err(OnyxError::Io(err)),
+        target_meta
+    } else {
+        link_meta
     };
 
     if meta.is_dir() {
@@ -708,5 +778,81 @@ mod tests {
             }
             other => panic!("expected truncated DirectorySummary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cloud_placeholder_attributes_are_detected() {
+        assert!(!thumbnails::is_cloud_placeholder_attributes(0));
+        assert!(!thumbnails::is_cloud_placeholder_attributes(0x0000_0020)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(!thumbnails::is_cloud_placeholder_attributes(0x0000_0080)); // FILE_ATTRIBUTE_NORMAL
+
+        assert!(thumbnails::is_cloud_placeholder_attributes(0x0040_0000)); // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        assert!(thumbnails::is_cloud_placeholder_attributes(0x0004_0000)); // FILE_ATTRIBUTE_RECALL_ON_OPEN
+        assert!(thumbnails::is_cloud_placeholder_attributes(0x0000_1000)); // FILE_ATTRIBUTE_OFFLINE
+        assert!(thumbnails::is_cloud_placeholder_attributes(
+            0x0000_0020 | 0x0040_0000
+        ));
+        assert!(thumbnails::is_cloud_placeholder_attributes(
+            0x0000_0020 | 0x0004_0000
+        ));
+        assert!(thumbnails::is_cloud_placeholder_attributes(
+            0x0000_0020 | 0x0000_1000
+        ));
+    }
+
+    #[tokio::test]
+    async fn load_preview_cancels_immediately_without_waiting_for_timeout() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("sample.txt");
+        fs::write(&file_path, "hello onyx").unwrap();
+
+        let engine = PreviewEngine::with_limits(PreviewLimits {
+            timeout_ms: 5_000,
+            ..PreviewLimits::default()
+        });
+        assert_eq!(
+            engine.semaphore.available_permits(),
+            DEFAULT_MAX_CONCURRENT_PREVIEWS
+        );
+
+        // Hold all concurrency permits so `load_preview` blocks awaiting a permit.
+        let held_permits = engine
+            .semaphore
+            .clone()
+            .acquire_many_owned(DEFAULT_MAX_CONCURRENT_PREVIEWS as u32)
+            .await
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = engine
+            .load_preview(file_path.clone(), cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OnyxError::Cancelled));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        drop(held_permits);
+        assert_eq!(
+            engine.semaphore.available_permits(),
+            DEFAULT_MAX_CONCURRENT_PREVIEWS
+        );
+
+        // Normal preview still succeeds and returns its permit to the pool.
+        let ok_preview = engine
+            .load_preview(file_path, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(ok_preview, PreviewContent::Text { .. }));
+        assert_eq!(
+            engine.semaphore.available_permits(),
+            DEFAULT_MAX_CONCURRENT_PREVIEWS
+        );
     }
 }

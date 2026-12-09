@@ -321,33 +321,62 @@ fn recycle_paths_sta(paths: &[String]) -> OnyxResult<()> {
         message: format!("IFileOperation::SetOperationFlags failed: {err}"),
     })?;
 
+    let mut failed = Vec::new();
+    let mut queued_paths = Vec::new();
+
     for path_str in paths {
         let wide = to_wide_null(OsStr::new(path_str));
         // SAFETY: `wide` is a valid null-terminated UTF-16 path and `IShellItem` is requested.
-        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
-            .map_err(|err| OnyxError::Platform {
-                message: format!("SHCreateItemFromParsingName failed for '{path_str}': {err}"),
-            })?;
+        let item: IShellItem =
+            match unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) } {
+                Ok(item) => item,
+                Err(err) => {
+                    failed.push(format!("{path_str} (SHCreateItemFromParsingName: {err})"));
+                    continue;
+                }
+            };
 
         // SAFETY: `file_op` and `item` are valid COM objects on the same STA thread.
-        unsafe { file_op.DeleteItem(&item, None) }.map_err(|err| OnyxError::Platform {
-            message: format!("IFileOperation::DeleteItem failed for '{path_str}': {err}"),
-        })?;
+        if let Err(err) = unsafe { file_op.DeleteItem(&item, None) } {
+            failed.push(format!("{path_str} (DeleteItem: {err})"));
+            continue;
+        }
+        queued_paths.push(path_str.as_str());
     }
 
-    // SAFETY: All queued items are valid and flags explicitly enforce Recycle Bin behavior.
-    unsafe { file_op.PerformOperations() }.map_err(|err| OnyxError::Platform {
-        message: format!("IFileOperation::PerformOperations failed: {err}"),
-    })?;
+    let mut perform_err: Option<String> = None;
+    let mut aborted = false;
+    if !queued_paths.is_empty() {
+        // SAFETY: All queued items are valid and flags explicitly enforce Recycle Bin behavior.
+        if let Err(err) = unsafe { file_op.PerformOperations() } {
+            perform_err = Some(err.to_string());
+        } else {
+            // SAFETY: Querying abort status after `PerformOperations` is valid on `file_op`.
+            aborted = unsafe { file_op.GetAnyOperationsAborted() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+        }
+    }
 
-    // SAFETY: Querying abort status after `PerformOperations` is valid on `file_op`.
-    let aborted = unsafe { file_op.GetAnyOperationsAborted() }
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
+    for path_str in &queued_paths {
+        if std::fs::symlink_metadata(path_str).is_ok() {
+            failed.push((*path_str).to_string());
+        }
+    }
 
-    if aborted {
+    if perform_err.is_some() || aborted || !failed.is_empty() {
+        let mut details = Vec::new();
+        if let Some(err) = perform_err {
+            details.push(format!("PerformOperations failed: {err}"));
+        }
+        if aborted {
+            details.push("operation aborted".to_string());
+        }
+        if !failed.is_empty() {
+            details.push(format!("failed paths: {}", failed.join(", ")));
+        }
         return Err(OnyxError::OperationFailed {
-            message: "Recycle Bin operation was aborted before completing".to_string(),
+            message: format!("Recycle Bin operation failed ({})", details.join("; ")),
         });
     }
 
@@ -565,5 +594,49 @@ mod tests {
     #[test]
     fn recycle_empty_slice_is_noop() {
         assert!(recycle_paths(&[]).is_ok());
+    }
+
+    #[test]
+    fn recycle_paths_sta_reports_partial_failures_and_locked_files() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        use tempfile::TempDir;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing_item.txt");
+        let locked = dir.path().join("locked_item.txt");
+        std::fs::write(&locked, b"locked").unwrap();
+
+        // Hold an exclusive-delete lock so IFileOperation cannot move the file to Recycle Bin.
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&locked)
+            .unwrap();
+
+        let batch = vec![
+            normalize_display_path(&missing),
+            normalize_display_path(&locked),
+        ];
+        let err = recycle_paths_sta(&batch).unwrap_err();
+        let message = match err {
+            OnyxError::OperationFailed { message } => message,
+            other => panic!("expected OperationFailed, got {other:?}"),
+        };
+        assert!(
+            message.contains("missing_item.txt"),
+            "missing item should be reported in {message}"
+        );
+        assert!(
+            message.contains("locked_item.txt"),
+            "locked item still on disk should be reported in {message}"
+        );
+        assert!(locked.is_file());
+
+        // Public entry point must also fail rather than silently succeeding on a locked file.
+        let public_err = recycle_paths(std::slice::from_ref(&locked)).unwrap_err();
+        assert!(matches!(public_err, OnyxError::OperationFailed { .. }));
+        assert!(locked.is_file());
     }
 }

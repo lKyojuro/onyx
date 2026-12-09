@@ -6,7 +6,8 @@ use crate::to_wide_null;
 use onyx_core::normalize_display_path;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -186,7 +187,31 @@ fn next_base36_id() -> String {
     String::from_utf8_lossy(&chars).into_owned()
 }
 
+struct TempFileGuard<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 fn fast_recycle_item_into_bin(src: &Path, bin_dir: &Path) -> std::io::Result<()> {
+    fast_recycle_item_into_bin_with_id(src, bin_dir, next_base36_id)
+}
+
+fn fast_recycle_item_into_bin_with_id<F>(
+    src: &Path,
+    bin_dir: &Path,
+    mut make_id: F,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> String,
+{
     let meta = fs::symlink_metadata(src)?;
     if crate::thumbnails::is_cloud_placeholder(meta.file_attributes()) {
         return Err(std::io::Error::new(
@@ -203,23 +228,65 @@ fn fast_recycle_item_into_bin(src: &Path, bin_dir: &Path) -> std::io::Result<()>
             .map_or_else(String::new, |e| format!(".{e}"))
     };
     let file_size = if meta.is_file() { meta.len() } else { 0 };
+    let metadata_bytes = build_recycle_metadata_v2(src, file_size, current_filetime_ticks());
+
+    // Stage the complete `$I` V2 record in a unique temporary file so `$I<id>` is never
+    // exposed partially written and can be claimed atomically via `rename_without_replace`.
+    let (temp_path, mut temp_file) = {
+        let mut created = None;
+        for _ in 0..32 {
+            let candidate = bin_dir.join(format!(".onyx-meta-{}.tmp", next_base36_id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Exhausted temporary Recycle Bin metadata attempts",
+            )
+        })?
+    };
+    let mut temp_guard = TempFileGuard {
+        path: &temp_path,
+        active: true,
+    };
+    temp_file.write_all(&metadata_bytes)?;
+    temp_file.sync_all()?;
+    drop(temp_file);
 
     for _ in 0..32 {
-        let id = next_base36_id();
+        let id = make_id();
         let data_path = bin_dir.join(format!("$R{id}{ext_suffix}"));
         let info_path = bin_dir.join(format!("$I{id}{ext_suffix}"));
         if data_path.exists() || info_path.exists() {
             continue;
         }
 
-        // Move payload first; if metadata write fails, restore the item to its original path.
-        fs::rename(src, &data_path)?;
-        let metadata_bytes = build_recycle_metadata_v2(src, file_size, current_filetime_ticks());
-        if let Err(err) = fs::write(&info_path, metadata_bytes) {
-            let _ = fs::rename(&data_path, src);
-            return Err(err);
+        match crate::transfer::rename_without_replace(&temp_path, &info_path) {
+            Ok(()) => {
+                temp_guard.active = false;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
-        return Ok(());
+
+        match crate::transfer::rename_without_replace(src, &data_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(err);
+            }
+        }
     }
 
     Err(std::io::Error::new(
@@ -369,5 +436,61 @@ mod tests {
             u64::from_le_bytes(meta_bytes[8..16].try_into().unwrap()),
             "# Onyx Fast Recycle".len() as u64
         );
+    }
+
+    #[test]
+    fn fast_recycle_skips_colliding_ids_without_clobbering_existing_bin_files() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("source");
+        let bin_dir = tmp.path().join("fake_bin");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let src_file = src_dir.join("report.txt");
+        fs::write(&src_file, b"new-payload").unwrap();
+
+        let existing_i = bin_dir.join("$IAAAAAA.txt");
+        let existing_r = bin_dir.join("$RBBBBBB.txt");
+        fs::write(&existing_i, b"existing-meta").unwrap();
+        fs::write(&existing_r, b"existing-data").unwrap();
+
+        let mut ids = ["AAAAAA", "BBBBBB", "CCCCCC"].into_iter();
+        fast_recycle_item_into_bin_with_id(&src_file, &bin_dir, || ids.next().unwrap().to_string())
+            .unwrap();
+
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&existing_i).unwrap(), b"existing-meta");
+        assert_eq!(fs::read(&existing_r).unwrap(), b"existing-data");
+        assert_eq!(
+            fs::read(bin_dir.join("$RCCCCCC.txt")).unwrap(),
+            b"new-payload"
+        );
+        assert!(bin_dir.join("$ICCCCCC.txt").is_file());
+    }
+
+    #[test]
+    fn fast_recycle_cleans_up_info_file_when_data_rename_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("source");
+        let bin_dir = tmp.path().join("fake_bin");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let locked = src_dir.join("locked.txt");
+        fs::write(&locked, b"locked-contents").unwrap();
+        // Open without FILE_SHARE_DELETE so MoveFileExW fails on rename.
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&locked)
+            .unwrap();
+
+        let err = fast_recycle_item_into_bin(&locked, &bin_dir).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(locked.is_file());
+        assert_eq!(fs::read_dir(&bin_dir).unwrap().count(), 0);
     }
 }

@@ -24,7 +24,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows_core::{BSTR, IUnknown, Interface, implement};
+use windows_core::{BSTR, HRESULT, IUnknown, Interface, implement};
 
 /// Decoded BGRA8 video frame delivered by [`InlineMediaPlayer`].
 #[derive(Debug, Clone)]
@@ -98,7 +98,8 @@ pub fn scale_video_dimensions(native_w: u32, native_h: u32, max_dim: u32) -> (u3
 
 /// Handle to a background Media Foundation playback session.
 ///
-/// Dropping this handle stops playback cleanly and joins the worker thread.
+/// Dropping this handle signals the worker thread to stop without blocking the caller;
+/// call [`Self::stop`] for synchronous teardown.
 #[derive(Debug)]
 pub struct InlineMediaPlayer {
     tx: mpsc::Sender<MediaCommand>,
@@ -175,7 +176,10 @@ impl InlineMediaPlayer {
 
 impl Drop for InlineMediaPlayer {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.tx.send(MediaCommand::Stop);
+        // Detach the worker thread so dropping on the UI thread never blocks synchronously
+        // on Media Foundation shutdown; callers wanting synchronous teardown call `stop()`.
+        drop(self.thread.take());
     }
 }
 
@@ -629,14 +633,25 @@ fn create_media_engine(
     })
 }
 
+#[inline]
+fn is_new_video_frame_tick(hr: HRESULT) -> bool {
+    hr == S_OK
+}
+
 fn try_grab_video_frame(
     engine: &IMFMediaEngine,
     wic: &mut WicFrameTarget,
     max_video_dim: u32,
 ) -> Option<VideoFrame> {
-    // SAFETY: `engine` is live on its MTA thread. `OnVideoStreamTick` returns `S_OK` when a new frame is ready.
-    let pts = unsafe { engine.OnVideoStreamTick() }.ok()?;
-    let _ = pts;
+    let mut pts = 0i64;
+    // SAFETY: `engine` is live on its MTA thread. Calling `OnVideoStreamTick` via the COM vtable
+    // preserves the raw `HRESULT` so `S_FALSE` (no new frame yet) is distinguished from `S_OK`.
+    let hr = unsafe {
+        (Interface::vtable(engine).OnVideoStreamTick)(Interface::as_raw(engine), &raw mut pts)
+    };
+    if !is_new_video_frame_tick(hr) {
+        return None;
+    }
     let mut native_w = 0u32;
     let mut native_h = 0u32;
     // SAFETY: Output pointers are valid stack integers.
@@ -748,5 +763,31 @@ mod tests {
 
         let count = updates.lock().unwrap().len();
         assert!(count > 0, "expected at least one status update from worker");
+    }
+
+    #[test]
+    fn on_video_stream_tick_requires_exact_s_ok() {
+        use windows::Win32::Foundation::E_FAIL;
+
+        assert!(is_new_video_frame_tick(S_OK));
+        assert!(!is_new_video_frame_tick(S_FALSE));
+        assert!(!is_new_video_frame_tick(E_FAIL));
+    }
+
+    #[test]
+    fn inline_media_player_drop_without_stop_signals_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let wav = dir.path().join("silent_drop.wav");
+        write_silent_wav(&wav);
+
+        let player = match InlineMediaPlayer::start(wav, false, 0, |_| {}) {
+            Ok(p) => p,
+            Err(err) => {
+                assert!(!err.to_string().is_empty());
+                return;
+            }
+        };
+
+        drop(player);
     }
 }

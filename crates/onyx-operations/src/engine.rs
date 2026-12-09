@@ -14,9 +14,12 @@ use crate::types::{
 use crate::undo::{RedoAction, RedoEntry, UndoAction, UndoEntry, UndoHistorySnapshot, UndoJournal};
 use chrono::Utc;
 use onyx_core::{OnyxError, OnyxResult};
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -25,6 +28,11 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const SMALL_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const TINY_FAST_PATH_LIMIT: u64 = 128 * 1024;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
 /// Centralized async file operations engine for Onyx.
 ///
@@ -494,14 +502,26 @@ impl FileOperationsEngine {
         let Some(entry) = entry else {
             return Ok(None);
         };
+        let rollback_entry = entry.clone();
 
         let recycler = Arc::clone(&self.recycler);
-        let (report, redo_entry) =
+        let task_res =
             tokio::task::spawn_blocking(move || execute_undo_blocking(entry, recycler.as_ref()))
                 .await
                 .map_err(|err| OnyxError::OperationFailed {
                     message: format!("Undo task join failed: {err}"),
-                })??;
+                });
+
+        let (report, redo_entry) = match task_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(err)) | Err(err) => {
+                self.undo_journal
+                    .lock()
+                    .await
+                    .push_undo_from_redo(rollback_entry);
+                return Err(err);
+            }
+        };
 
         if let Some(redo) = redo_entry {
             self.undo_journal.lock().await.push_redo(redo);
@@ -517,14 +537,22 @@ impl FileOperationsEngine {
         let Some(entry) = entry else {
             return Ok(None);
         };
+        let rollback_entry = entry.clone();
 
         let op_id = self.alloc_op_id();
-        let (report, undo_entry) =
-            tokio::task::spawn_blocking(move || execute_redo_blocking(op_id, entry))
-                .await
-                .map_err(|err| OnyxError::OperationFailed {
-                    message: format!("Redo task join failed: {err}"),
-                })??;
+        let task_res = tokio::task::spawn_blocking(move || execute_redo_blocking(op_id, entry))
+            .await
+            .map_err(|err| OnyxError::OperationFailed {
+                message: format!("Redo task join failed: {err}"),
+            });
+
+        let (report, undo_entry) = match task_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(err)) | Err(err) => {
+                self.undo_journal.lock().await.push_redo(rollback_entry);
+                return Err(err);
+            }
+        };
 
         if let Some(undo) = undo_entry {
             self.undo_journal.lock().await.push_undo_from_redo(undo);
@@ -539,6 +567,118 @@ fn send_progress(tx: Option<&mpsc::Sender<OperationProgress>>, snapshot: Operati
             let _ = sender.blocking_send(snapshot);
         } else {
             let _ = sender.try_send(snapshot);
+        }
+    }
+}
+
+fn normalize_windows_name_key(name: &OsStr) -> String {
+    name.to_string_lossy()
+        .trim_end_matches(['.', ' '])
+        .to_uppercase()
+}
+
+#[derive(Clone, Copy)]
+struct PreScannedMeta {
+    is_file: bool,
+    is_dir: bool,
+    is_reparse: bool,
+    len: u64,
+}
+
+impl PreScannedMeta {
+    fn from_fs(meta: &fs::Metadata) -> Self {
+        Self {
+            is_file: meta.is_file(),
+            is_dir: meta.is_dir(),
+            is_reparse: is_reparse_or_symlink(meta),
+            len: meta.len(),
+        }
+    }
+}
+
+fn prescan_copy_sources(
+    sources: &[PathBuf],
+    destination_dir: &Path,
+) -> OnyxResult<(u64, Vec<Option<PreScannedMeta>>)> {
+    let mut total = 0u64;
+    let mut visited = HashSet::new();
+    let mut metas = Vec::with_capacity(sources.len());
+
+    let shared_dir_map = if sources.len() >= 16
+        && let Some(first_parent) = sources.first().and_then(|p| p.parent())
+        && !first_parent.as_os_str().is_empty()
+        && sources.iter().all(|p| p.parent() == Some(first_parent))
+        && let Ok(entries) = fs::read_dir(first_parent)
+    {
+        let mut map = HashMap::with_capacity(sources.len());
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                map.insert(
+                    normalize_windows_name_key(&entry.file_name()),
+                    PreScannedMeta::from_fs(&meta),
+                );
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    for src in sources {
+        let resolved = shared_dir_map
+            .as_ref()
+            .and_then(|map| {
+                src.file_name()
+                    .and_then(|name| map.get(&normalize_windows_name_key(name)).copied())
+            })
+            .or_else(|| {
+                fs::symlink_metadata(src)
+                    .ok()
+                    .as_ref()
+                    .map(PreScannedMeta::from_fs)
+            });
+
+        let Some(meta) = resolved else {
+            metas.push(None);
+            continue;
+        };
+        if !meta.is_reparse {
+            if meta.is_file {
+                total = total.saturating_add(meta.len);
+            } else if meta.is_dir {
+                if is_same_or_descendant(src, destination_dir) {
+                    return Err(OnyxError::RecursiveOperation {
+                        source_path: src.clone(),
+                        target_path: destination_dir.to_path_buf(),
+                    });
+                }
+                measure_dir_bytes(src, &mut visited, &mut total);
+            }
+        }
+        metas.push(Some(meta));
+    }
+    Ok((total, metas))
+}
+
+fn measure_dir_bytes(path: &Path, visited: &mut HashSet<PathBuf>, total: &mut u64) {
+    if let Ok(canon) = fs::canonicalize(path)
+        && !visited.insert(canon)
+    {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                measure_dir_bytes(&entry.path(), visited, total);
+            }
         }
     }
 }
@@ -662,72 +802,114 @@ fn copy_items_blocking(
         });
     }
 
-    ensure_not_recursive(sources, destination_dir)?;
-    let total_bytes = measure_total_bytes(sources);
+    let (total_bytes, source_metas) = prescan_copy_sources(sources, destination_dir)?;
     check_disk_space(space_checker, destination_dir, total_bytes)?;
 
     let mut transfer = TransferProgress::new(op_id, kind, sources.len(), total_bytes, progress);
-    let workers = onyx_windows::recommended_transfer_workers(
+    let workers = onyx_windows::recommended_small_file_workers(
         sources.first().map_or(destination_dir, PathBuf::as_path),
         destination_dir,
     );
+    let mut existing_dest_names: Option<HashSet<String>> =
+        fs::read_dir(destination_dir).ok().map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| normalize_windows_name_key(&entry.file_name()))
+                .collect()
+        });
     let mut report = OperationReport::default();
     let mut sticky_resolution = None;
     let mut batch = CopyBatch::default();
 
     let result = (|| {
-        for src in sources {
-            check_cancelled(cancel)?;
+        for (src, pre_meta) in sources.iter().zip(source_metas) {
+            options.wait_if_paused(cancel)?;
 
             let planned = (|| {
                 let item_name = src.file_name().ok_or_else(|| OnyxError::InvalidPath {
                     message: "Source path has no file name".into(),
                 })?;
                 let desired = destination_dir.join(item_name);
-                let name_key = item_name
-                    .to_string_lossy()
-                    .trim_end_matches(['.', ' '])
-                    .to_uppercase();
+                let name_key = normalize_windows_name_key(item_name);
+                let dest_exists = existing_dest_names
+                    .as_ref()
+                    .map_or_else(|| path_exists_any(&desired), |set| set.contains(&name_key));
                 // Conflicts must see the effects of preceding entries, including auto-renames.
                 if batch.names.contains(&name_key)
-                    || path_exists_any(&desired)
+                    || dest_exists
                     || src.starts_with(destination_dir)
                 {
                     batch.execute(workers, options, cancel, &mut transfer, &mut report)?;
                 }
-                let meta = fs::symlink_metadata(src)?;
-                let target = match resolve_item_conflict(
-                    src,
-                    &desired,
-                    conflict,
-                    &mut resolver,
-                    &mut sticky_resolution,
-                )? {
-                    PathConflictOutcome::Skip => return Ok(None),
-                    PathConflictOutcome::Proceed(path) => path,
-                    PathConflictOutcome::Overwrite(path) => {
-                        let outcome =
-                            copy_replacement(src, &path, &meta, options, cancel, &transfer)?;
-                        return Ok((outcome == CopyOutcome::Copied).then_some(path));
-                    }
-                };
+                let (target, newly_created, outcome) = if !dest_exists
+                    && let Some(pre) = pre_meta
+                    && pre.is_file
+                    && !pre.is_reparse
+                {
+                    batch.files.push(PlannedFile {
+                        src: src.clone(),
+                        dst: desired.clone(),
+                        size: pre.len,
+                        top_idx: batch.items.len(),
+                    });
+                    (desired, true, Ok(CopyOutcome::Copied))
+                } else {
+                    let meta = fs::symlink_metadata(src)?;
+                    let (target, newly_created) = if dest_exists {
+                        match resolve_item_conflict(
+                            src,
+                            &desired,
+                            conflict,
+                            &mut resolver,
+                            &mut sticky_resolution,
+                        )? {
+                            PathConflictOutcome::Skip => return Ok(None),
+                            PathConflictOutcome::Proceed(path) => (path, true),
+                            PathConflictOutcome::Overwrite(path) => {
+                                let outcome = copy_replacement(
+                                    src, &path, &meta, options, cancel, &transfer, false,
+                                )?;
+                                if outcome == CopyOutcome::Copied
+                                    && let Some(set) = existing_dest_names.as_mut()
+                                    && let Some(name) = path.file_name()
+                                {
+                                    set.insert(normalize_windows_name_key(name));
+                                }
+                                return Ok((outcome == CopyOutcome::Copied).then_some(
+                                    PlannedCopyTarget {
+                                        path,
+                                        newly_created: false,
+                                    },
+                                ));
+                            }
+                        }
+                    } else {
+                        (desired, true)
+                    };
 
-                let mut plan = CopyPlan {
-                    files: &mut batch.files,
-                    top_idx: batch.items.len(),
-                    cancel,
-                    require_complete: false,
-                    visited: HashSet::new(),
+                    let mut plan = CopyPlan {
+                        files: &mut batch.files,
+                        top_idx: batch.items.len(),
+                        cancel,
+                        require_complete: false,
+                        visited: HashSet::new(),
+                    };
+                    let outcome = plan.entry(src, &target, &meta);
+                    (target, newly_created, outcome)
                 };
-                let outcome = plan.entry(src, &target, &meta);
                 if let Some(name) = target.file_name() {
-                    batch.names.insert(
-                        name.to_string_lossy()
-                            .trim_end_matches(['.', ' '])
-                            .to_uppercase(),
-                    );
+                    let key = normalize_windows_name_key(name);
+                    batch.names.insert(key.clone());
+                    if let Some(set) = existing_dest_names.as_mut() {
+                        set.insert(key);
+                    }
                 }
-                outcome.map(|outcome| (outcome == CopyOutcome::Copied).then_some(target))
+                outcome.map(|outcome| {
+                    (outcome == CopyOutcome::Copied).then_some(PlannedCopyTarget {
+                        path: target,
+                        newly_created,
+                    })
+                })
             })();
             if matches!(planned, Err(OnyxError::Cancelled)) {
                 return Err(OnyxError::Cancelled);
@@ -740,8 +922,8 @@ fn copy_items_blocking(
 
     transfer.emit("", true, result.is_err());
     result?;
-    if !report.succeeded.is_empty() {
-        report.undo_action = Some(UndoAction::RecycleCreatedCopies(report.succeeded.clone()));
+    if !batch.newly_created.is_empty() {
+        report.undo_action = Some(UndoAction::RecycleCreatedCopies(batch.newly_created));
         if !batch.created_pairs.is_empty() {
             report.redo_action = Some(RedoAction::CopyFiles(batch.created_pairs));
         }
@@ -757,11 +939,18 @@ fn check_cancelled(cancel: &CancellationToken) -> OnyxResult<()> {
     }
 }
 
+#[derive(Clone)]
+struct PlannedCopyTarget {
+    path: PathBuf,
+    newly_created: bool,
+}
+
 #[derive(Default)]
 struct CopyBatch<'a> {
     names: HashSet<String>,
     files: Vec<PlannedFile>,
-    items: Vec<(&'a Path, OnyxResult<Option<PathBuf>>)>,
+    items: Vec<(&'a Path, OnyxResult<Option<PlannedCopyTarget>>)>,
+    newly_created: Vec<PathBuf>,
     created_pairs: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -787,10 +976,13 @@ impl CopyBatch<'_> {
         )?;
         for ((source, planned), failure) in self.items.drain(..).zip(failures) {
             match planned.and_then(|target| failure.map_or(Ok(target), Err)) {
-                Ok(Some(target)) => {
-                    self.created_pairs
-                        .push((source.to_path_buf(), target.clone()));
-                    report.succeeded.push(target);
+                Ok(Some(planned_target)) => {
+                    if planned_target.newly_created {
+                        self.newly_created.push(planned_target.path.clone());
+                        self.created_pairs
+                            .push((source.to_path_buf(), planned_target.path.clone()));
+                    }
+                    report.succeeded.push(planned_target.path);
                 }
                 Ok(None) => report.skipped.push(source.to_path_buf()),
                 Err(err) => report.failed.push((source.to_path_buf(), err.to_string())),
@@ -958,7 +1150,10 @@ fn execute_copy_plan(
         .collect();
     let parallel = workers > 1 && small.len() >= 4;
 
-    let copy = |file: &PlannedFile, tiny_fast_path| {
+    let copy = |file: &PlannedFile,
+                tiny_fast_path,
+                copy_buf: &mut [u8],
+                verify_bufs: &mut (Vec<u8>, Vec<u8>)| {
         let failure = &failures[file.top_idx];
         if failure
             .lock()
@@ -967,7 +1162,15 @@ fn execute_copy_plan(
         {
             return;
         }
-        let result = transfer_file(file, tiny_fast_path, options, &cancel, progress);
+        let result = transfer_file(
+            file,
+            tiny_fast_path,
+            options,
+            &cancel,
+            progress,
+            copy_buf,
+            verify_bufs,
+        );
         match result {
             Ok(()) => {}
             Err(OnyxError::Cancelled) => cancel.cancel(),
@@ -981,28 +1184,41 @@ fn execute_copy_plan(
     };
 
     if parallel {
+        const CHUNK: usize = 16;
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers.min(small.len()) {
                 scope.spawn(|| {
+                    let mut copy_buf = vec![0u8; 64 * 1024];
+                    let mut verify_bufs = (Vec::new(), Vec::new());
                     while !cancel.is_cancelled() {
                         if options.wait_if_paused(&cancel).is_err() {
                             cancel.cancel();
                             break;
                         }
-                        let Some(file) = small.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+                        if start >= small.len() {
                             break;
-                        };
-                        copy(file, true);
+                        }
+                        let end = (start + CHUNK).min(small.len());
+                        for file in &small[start..end] {
+                            if cancel.is_cancelled() || options.wait_if_paused(&cancel).is_err() {
+                                cancel.cancel();
+                                return;
+                            }
+                            copy(file, true, &mut copy_buf, &mut verify_bufs);
+                        }
                     }
                 });
             }
         });
     }
+    let mut seq_copy_buf = Vec::new();
+    let mut seq_verify_bufs = (Vec::new(), Vec::new());
     for file in files {
         options.wait_if_paused(&cancel)?;
         if !parallel || file.size >= SMALL_FILE_LIMIT {
-            copy(file, false);
+            copy(file, false, &mut seq_copy_buf, &mut seq_verify_bufs);
         }
     }
     check_cancelled(&cancel)?;
@@ -1018,8 +1234,56 @@ fn transfer_file(
     options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
+    copy_buf: &mut [u8],
+    verify_bufs: &mut (Vec<u8>, Vec<u8>),
 ) -> OnyxResult<()> {
+    transfer_file_with_verifier(
+        file,
+        tiny_fast_path,
+        options,
+        cancel,
+        progress,
+        copy_buf,
+        verify_bufs,
+        verify_file_bytes_with_bufs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transfer_file_with_verifier<V>(
+    file: &PlannedFile,
+    tiny_fast_path: bool,
+    options: &TransferOptions,
+    cancel: &CancellationToken,
+    progress: &TransferProgress<'_>,
+    copy_buf: &mut [u8],
+    verify_bufs: &mut (Vec<u8>, Vec<u8>),
+    verifier: V,
+) -> OnyxResult<()>
+where
+    V: Fn(
+        &Path,
+        &Path,
+        &TransferOptions,
+        &CancellationToken,
+        &mut (Vec<u8>, Vec<u8>),
+    ) -> OnyxResult<()>,
+{
     options.wait_if_paused(cancel)?;
+    if tiny_fast_path
+        && file.size < TINY_FAST_PATH_LIMIT
+        && let Some(done) = copy_tiny_file(&file.src, &file.dst, copy_buf, cancel)?
+    {
+        progress.add_bytes(&file.src, done);
+        if options.verify_after_copy
+            && let Err(err) = verifier(&file.src, &file.dst, options, cancel, verify_bufs)
+        {
+            let _ = fs::remove_file(&file.dst);
+            return Err(err);
+        }
+        return Ok(());
+    }
+
     let meta = fs::symlink_metadata(&file.src)?;
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(OnyxError::InvalidPath {
@@ -1029,17 +1293,11 @@ fn transfer_file(
     let size = meta.len();
     if size >= 64 * 1024 && onyx_windows::try_clone_file_refs(&file.src, &file.dst)? {
         progress.add_bytes(&file.src, size);
-        if options.verify_after_copy {
-            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
-        }
-        return Ok(());
-    }
-
-    if tiny_fast_path && size < 128 * 1024 {
-        let done = copy_tiny_file(&file.src, &file.dst, &meta, cancel)?;
-        progress.add_bytes(&file.src, done);
-        if options.verify_after_copy {
-            verify_file_bytes(&file.src, &file.dst, options, cancel)?;
+        if options.verify_after_copy
+            && let Err(err) = verifier(&file.src, &file.dst, options, cancel, verify_bufs)
+        {
+            let _ = fs::remove_file(&file.dst);
+            return Err(err);
         }
         return Ok(());
     }
@@ -1068,24 +1326,39 @@ fn transfer_file(
         progress.add_bytes(&file.src, size - reported);
     }
     if options.verify_after_copy {
-        verify_file_bytes(&file.src, &part_dst, options, cancel)?;
+        verifier(&file.src, &part_dst, options, cancel, verify_bufs)?;
     }
     options.wait_if_paused(cancel)?;
     Ok(onyx_windows::rename_without_replace(&part_dst, &file.dst)?)
 }
 
-/// Streams `src` and `dst` in 256 KiB chunks to verify an exact byte-for-byte match.
-/// On mismatch, deletes the corrupted destination file and returns an error.
+#[cfg(test)]
 fn verify_file_bytes(
     src: &Path,
     dst: &Path,
     options: &TransferOptions,
     cancel: &CancellationToken,
 ) -> OnyxResult<()> {
+    let mut bufs = (Vec::new(), Vec::new());
+    verify_file_bytes_with_bufs(src, dst, options, cancel, &mut bufs)
+}
+
+/// Streams `src` and `dst` in up to 256 KiB chunks to verify an exact byte-for-byte match.
+/// On mismatch, deletes the corrupted destination file and returns an error.
+fn verify_file_bytes_with_bufs(
+    src: &Path,
+    dst: &Path,
+    options: &TransferOptions,
+    cancel: &CancellationToken,
+    bufs: &mut (Vec<u8>, Vec<u8>),
+) -> OnyxResult<()> {
     const VERIFY_BUF_LEN: usize = 256 * 1024;
-    let src_len = fs::metadata(src)?.len();
-    let dst_len = fs::metadata(dst)?.len();
+    let mut src_file = File::open(src)?;
+    let mut dst_file = File::open(dst)?;
+    let src_len = src_file.metadata()?.len();
+    let dst_len = dst_file.metadata()?.len();
     if src_len != dst_len {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         return Err(OnyxError::OperationFailed {
             message: format!(
@@ -1094,16 +1367,20 @@ fn verify_file_bytes(
             ),
         });
     }
+    options.wait_if_paused(cancel)?;
+    if src_len == 0 {
+        return Ok(());
+    }
 
-    let mut src_file = File::open(src)?;
-    let mut dst_file = File::open(dst)?;
-    let mut src_buf = vec![0u8; VERIFY_BUF_LEN];
-    let mut dst_buf = vec![0u8; VERIFY_BUF_LEN];
+    let buf_len = (src_len.min(VERIFY_BUF_LEN as u64) as usize).max(1);
+    bufs.0.resize(buf_len, 0);
+    bufs.1.resize(buf_len, 0);
+    let (src_buf, dst_buf) = bufs;
 
     loop {
         options.wait_if_paused(cancel)?;
-        let n_src = read_full_or_eof(&mut src_file, &mut src_buf)?;
-        let n_dst = read_full_or_eof(&mut dst_file, &mut dst_buf)?;
+        let n_src = read_full_or_eof(&mut src_file, src_buf)?;
+        let n_dst = read_full_or_eof(&mut dst_file, dst_buf)?;
         if n_src != n_dst || src_buf[..n_src] != dst_buf[..n_dst] {
             drop(dst_file);
             let _ = fs::remove_file(dst);
@@ -1111,7 +1388,7 @@ fn verify_file_bytes(
                 message: format!("Byte-for-byte verification failed for '{}'", dst.display()),
             });
         }
-        if n_src == 0 {
+        if n_src < buf_len || n_src == 0 {
             return Ok(());
         }
     }
@@ -1130,28 +1407,90 @@ fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
+fn open_source_tiny_file(src: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(src)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(src)
+    }
+}
+
 fn copy_tiny_file(
     src: &Path,
     dst: &Path,
-    meta: &fs::Metadata,
+    buf: &mut [u8],
     cancel: &CancellationToken,
-) -> OnyxResult<u64> {
-    let mut reader = File::open(src)?;
+) -> OnyxResult<Option<u64>> {
+    let mut reader = open_source_tiny_file(src)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(OnyxError::InvalidPath {
+            message: format!("Copy source changed type: '{}'", src.display()),
+        });
+    }
+    let len = meta.len();
+    if len >= TINY_FAST_PATH_LIMIT {
+        return Ok(None);
+    }
+
     let mut writer = File::create_new(dst)?;
     let result = (|| {
-        let len = meta.len();
         let preallocated = len >= 64 * 1024 && onyx_windows::preallocate_file(&writer, len).is_ok();
-        let mut buf = [0u8; 64 * 1024];
         let mut done = 0u64;
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            };
-            std::io::Write::write_all(&mut writer, &buf[..n])?;
-            done = done.saturating_add(n as u64);
+        if len > 0 && (len as usize) < buf.len() {
+            let expected = len as usize;
+            // Read up to `expected + 1` bytes so a matching exact read proves EOF in one syscall.
+            let target_slice = &mut buf[..=expected];
+            let mut filled = 0;
+            loop {
+                match reader.read(&mut target_slice[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filled += n;
+                        if filled == expected {
+                            break;
+                        }
+                        if filled > expected {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if filled > 0 {
+                std::io::Write::write_all(&mut writer, &target_slice[..filled])?;
+                done = filled as u64;
+            }
+            if filled > expected {
+                loop {
+                    let n = match reader.read(buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    std::io::Write::write_all(&mut writer, &buf[..n])?;
+                    done = done.saturating_add(n as u64);
+                }
+            }
+        } else if len > 0 {
+            loop {
+                let n = match reader.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                std::io::Write::write_all(&mut writer, &buf[..n])?;
+                done = done.saturating_add(n as u64);
+            }
         }
         if preallocated && done < len {
             writer.set_len(done)?;
@@ -1160,7 +1499,7 @@ fn copy_tiny_file(
             let _ = writer.set_modified(modified);
         }
         check_cancelled(cancel)?;
-        Ok(done)
+        Ok(Some(done))
     })();
     drop(writer);
     if result.is_err() {
@@ -1347,9 +1686,11 @@ fn move_items_blocking(
     let mut sticky_resolution: Option<ConflictResolution> = None;
 
     for src in sources {
-        if cancel.is_cancelled() {
-            transfer.emit(&src.to_string_lossy(), true, true);
-            return Err(OnyxError::Cancelled);
+        if let Err(err) = options.wait_if_paused(cancel) {
+            if matches!(err, OnyxError::Cancelled) {
+                transfer.emit(&src.to_string_lossy(), true, true);
+            }
+            return Err(err);
         }
 
         let item_name = match src.file_name() {
@@ -1416,9 +1757,9 @@ fn move_items_blocking(
             Err(OnyxError::Io(err)) if is_cross_device_error(&err) => {
                 // Cross-volume move: copy completely, then delete source.
                 let result = if overwrite {
-                    copy_replacement(src, &target, &meta, options, cancel, &transfer)
+                    copy_replacement(src, &target, &meta, options, cancel, &transfer, true)
                 } else {
-                    copy_complete(src, &target, &meta, options, cancel, &transfer)
+                    copy_complete(src, &target, &meta, options, cancel, &transfer, true)
                 };
                 match result {
                     Ok(CopyOutcome::Copied) => {
@@ -1468,10 +1809,19 @@ fn copy_replacement(
     options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
+    require_complete: bool,
 ) -> OnyxResult<CopyOutcome> {
     let workspace = transfer_workspace(dst)?;
     let staged = workspace.path().join("incoming");
-    let outcome = copy_complete(src, &staged, meta, options, cancel, progress)?;
+    let outcome = copy_complete(
+        src,
+        &staged,
+        meta,
+        options,
+        cancel,
+        progress,
+        require_complete,
+    )?;
     if outcome == CopyOutcome::Copied {
         options.wait_if_paused(cancel)?;
         replace_existing(&staged, dst)?;
@@ -1486,13 +1836,14 @@ fn copy_complete(
     options: &TransferOptions,
     cancel: &CancellationToken,
     progress: &TransferProgress<'_>,
+    require_complete: bool,
 ) -> OnyxResult<CopyOutcome> {
     let mut files = Vec::new();
     let mut plan = CopyPlan {
         files: &mut files,
         top_idx: 0,
         cancel,
-        require_complete: true,
+        require_complete,
         visited: HashSet::new(),
     };
     let outcome = plan.entry(src, dst, meta)?;
@@ -1802,7 +2153,30 @@ fn apply_or_reverse_moves_blocking(
         } else {
             to
         };
-        match fs::rename(&from, &target) {
+        let move_res = match fs::rename(&from, &target) {
+            Ok(()) => Ok(()),
+            Err(err) if is_cross_device_error(&err) => {
+                let cancel = CancellationToken::new();
+                let options = TransferOptions::default();
+                let transfer = TransferProgress::new(0, OperationKind::Move, 1, 0, None);
+                fs::symlink_metadata(&from)
+                    .map_err(OnyxError::from)
+                    .and_then(|meta| {
+                        copy_complete(&from, &target, &meta, &options, &cancel, &transfer, true)
+                    })
+                    .and_then(|outcome| match outcome {
+                        CopyOutcome::Copied => remove_existing_for_overwrite(&from),
+                        CopyOutcome::Skipped => Err(OnyxError::OperationFailed {
+                            message: format!(
+                                "Could not copy '{}' during cross-volume move",
+                                from.display()
+                            ),
+                        }),
+                    })
+            }
+            Err(err) => Err(OnyxError::Io(err)),
+        };
+        match move_res {
             Ok(()) => {
                 reverse.push((target.clone(), from));
                 report.succeeded.push(target);
@@ -2250,7 +2624,13 @@ mod tests {
         };
         plan.entry(&source, &destination, &fs::metadata(&source).unwrap())
             .unwrap();
-        batch.items.push((&source, Ok(Some(destination.clone()))));
+        batch.items.push((
+            &source,
+            Ok(Some(PlannedCopyTarget {
+                path: destination.clone(),
+                newly_created: true,
+            })),
+        ));
         fs::remove_file(source.join("file-0.bin")).unwrap();
 
         let mut report = OperationReport::default();
@@ -3401,5 +3781,161 @@ mod tests {
         assert_eq!(fs::read(original).unwrap(), b"old");
         assert_eq!(fs::read(source).unwrap(), b"new");
         assert_eq!(fs::read_dir(work.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_undo_and_redo_retain_journal_entries() {
+        let work = TempDir::new().unwrap();
+        let trash = TempDir::new().unwrap();
+        let (engine, _) = test_engine(&trash);
+        let a = work.path().join("a.txt");
+        let b = work.path().join("b.txt");
+        fs::write(&a, b"payload").unwrap();
+
+        engine
+            .rename_item(&a, "b.txt", ConflictPolicy::Fail)
+            .await
+            .unwrap();
+        assert!(!a.exists() && b.exists());
+        assert_eq!(engine.undo_history_snapshot().await.undo_items.len(), 1);
+
+        // Delete `b.txt` externally so undo fails before modifying state.
+        fs::remove_file(&b).unwrap();
+        let undo_err = engine.undo_last().await.unwrap_err();
+        assert!(matches!(undo_err, OnyxError::NotFound { .. }));
+        assert_eq!(
+            engine.undo_history_snapshot().await.undo_items.len(),
+            1,
+            "Failed undo must retain the entry on the undo stack"
+        );
+
+        // Restore `b.txt` and undo cleanly.
+        fs::write(&b, b"payload").unwrap();
+        assert!(engine.undo_last().await.unwrap().is_some());
+        assert!(a.exists() && !b.exists());
+        assert_eq!(engine.undo_history_snapshot().await.redo_items.len(), 1);
+
+        // Delete `a.txt` externally so redo fails before modifying state.
+        fs::remove_file(&a).unwrap();
+        let redo_err = engine.redo_last().await.unwrap_err();
+        assert!(matches!(redo_err, OnyxError::NotFound { .. }));
+        assert_eq!(
+            engine.undo_history_snapshot().await.redo_items.len(),
+            1,
+            "Failed redo must retain the entry on the redo stack"
+        );
+
+        // Restore `a.txt` and redo cleanly.
+        fs::write(&a, b"payload").unwrap();
+        assert!(engine.redo_last().await.unwrap().is_some());
+        assert!(!a.exists() && b.exists());
+    }
+
+    #[tokio::test]
+    async fn overwrite_copy_excludes_preexisting_target_from_undo_recycle() {
+        let work = TempDir::new().unwrap();
+        let trash = TempDir::new().unwrap();
+        let (engine, _) = test_engine(&trash);
+        let src_dir = work.path().join("src");
+        let dst_dir = work.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_existing = src_dir.join("existing.txt");
+        let src_fresh = src_dir.join("fresh.txt");
+        let dst_existing = dst_dir.join("existing.txt");
+        let dst_fresh = dst_dir.join("fresh.txt");
+        fs::write(&src_existing, b"new-existing").unwrap();
+        fs::write(&src_fresh, b"new-fresh").unwrap();
+        fs::write(&dst_existing, b"old-existing").unwrap();
+
+        // Overwrite-only copy: succeeds, but produces no RecycleCreatedCopies undo action.
+        let overwrite_only = engine
+            .copy_items(
+                std::slice::from_ref(&src_existing),
+                &dst_dir,
+                ConflictPolicy::Overwrite,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(overwrite_only.succeeded, vec![dst_existing.clone()]);
+        assert!(overwrite_only.undo_action.is_none());
+        assert_eq!(fs::read(&dst_existing).unwrap(), b"new-existing");
+
+        // Mixed copy (existing overwritten + fresh created): only fresh file is undo-recycled.
+        let mixed = engine
+            .copy_items(
+                &[src_existing, src_fresh],
+                &dst_dir,
+                ConflictPolicy::Overwrite,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed.succeeded,
+            vec![dst_existing.clone(), dst_fresh.clone()]
+        );
+        assert_eq!(
+            mixed.undo_action,
+            Some(UndoAction::RecycleCreatedCopies(vec![dst_fresh.clone()]))
+        );
+
+        assert!(engine.undo_last().await.unwrap().is_some());
+        assert!(
+            dst_existing.exists(),
+            "Undo must never recycle pre-existing overwritten file"
+        );
+        assert!(
+            !dst_fresh.exists(),
+            "Undo should recycle newly created file"
+        );
+    }
+
+    #[test]
+    fn cancelled_verification_removes_destination_file() {
+        let work = TempDir::new().unwrap();
+        let src = work.path().join("src.bin");
+        let dst = work.path().join("dst.bin");
+        fs::write(&src, b"verify-me-payload").unwrap();
+
+        let planned = PlannedFile {
+            src: src.clone(),
+            dst: dst.clone(),
+            size: 17,
+            top_idx: 0,
+        };
+        let options = TransferOptions {
+            verify_after_copy: true,
+            pause_gate: None,
+        };
+        let cancel = CancellationToken::new();
+        let progress = TransferProgress::new(1, OperationKind::Copy, 1, 17, None);
+        let mut copy_buf = vec![0u8; 64 * 1024];
+        let mut verify_bufs = (Vec::new(), Vec::new());
+
+        let err = transfer_file_with_verifier(
+            &planned,
+            true,
+            &options,
+            &cancel,
+            &progress,
+            &mut copy_buf,
+            &mut verify_bufs,
+            |_, dst_path, _, _, _| {
+                assert!(dst_path.exists());
+                Err(OnyxError::Cancelled)
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, OnyxError::Cancelled));
+        assert!(
+            !dst.exists(),
+            "Cancelled verification must remove unverified destination file"
+        );
     }
 }

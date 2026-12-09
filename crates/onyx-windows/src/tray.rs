@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -24,8 +25,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HCURSOR, HICON,
-    HMENU, IDI_APPLICATION, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+    DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetSystemMetrics, HCURSOR,
+    HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
@@ -61,6 +62,7 @@ struct TrayWindowState {
     tip: [u16; 128],
     taskbar_created_msg: u32,
     menu_open: bool,
+    shutdown: Arc<AtomicBool>,
     _icon_guard: Option<OwnedTrayIcon>,
 }
 
@@ -116,6 +118,7 @@ impl Drop for MenuGuard {
 #[derive(Debug)]
 pub struct TrayIcon {
     hwnd: isize,
+    shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -129,17 +132,20 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         if self.hwnd != 0 {
             let window = HWND(self.hwnd as _);
             // SAFETY: `IsWindow` safely probes handle validity and `PostMessageW` asks the
-            // owning tray thread to delete the notify icon and destroy its window.
+            // owning tray thread to dismiss any active menu, delete the notify icon, and destroy its window.
             unsafe {
                 if IsWindow(Some(window)).as_bool() {
                     let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
         }
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.take()
+            && std::thread::current().id() != thread.thread().id()
+        {
             let _ = thread.join();
         }
     }
@@ -156,11 +162,13 @@ where
 {
     let callback: TrayCallback = Arc::new(on_command);
     let tooltip = tooltip.to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_worker = Arc::clone(&shutdown);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<OnyxResult<isize>>(1);
 
     let thread = std::thread::Builder::new()
         .name("onyx-tray".to_string())
-        .spawn(move || run_tray_thread(&tooltip, callback, ready_tx))
+        .spawn(move || run_tray_thread(&tooltip, callback, shutdown_worker, ready_tx))
         .map_err(|err| OnyxError::Platform {
             message: format!("Could not spawn the system tray thread: {err}"),
         })?;
@@ -168,6 +176,7 @@ where
     match ready_rx.recv() {
         Ok(Ok(hwnd)) => Ok(TrayIcon {
             hwnd,
+            shutdown,
             thread: Some(thread),
         }),
         Ok(Err(err)) => {
@@ -249,7 +258,12 @@ fn load_tray_icon_handle() -> (isize, Option<OwnedTrayIcon>) {
     (fallback.0 as isize, None)
 }
 
-fn run_tray_thread(tooltip: &str, callback: TrayCallback, ready: SyncSender<OnyxResult<isize>>) {
+fn run_tray_thread(
+    tooltip: &str,
+    callback: TrayCallback,
+    shutdown: Arc<AtomicBool>,
+    ready: SyncSender<OnyxResult<isize>>,
+) {
     let window = match create_tray_window() {
         Ok(window) => window,
         Err(err) => {
@@ -286,6 +300,7 @@ fn run_tray_thread(tooltip: &str, callback: TrayCallback, ready: SyncSender<Onyx
             tip,
             taskbar_created_msg,
             menu_open: false,
+            shutdown: Arc::clone(&shutdown),
             _icon_guard: icon_guard,
         },
     );
@@ -299,7 +314,7 @@ fn run_tray_thread(tooltip: &str, callback: TrayCallback, ready: SyncSender<Onyx
         return;
     }
 
-    run_message_loop();
+    run_message_loop(&shutdown);
 
     remove_notify_icon_and_state(key);
     // SAFETY: `window` belongs to this thread; destroying an already-destroyed window is harmless.
@@ -318,9 +333,9 @@ fn remove_notify_icon_and_state(key: isize) {
     }
 }
 
-fn run_message_loop() {
+fn run_message_loop(shutdown: &AtomicBool) {
     let mut msg = MSG::default();
-    loop {
+    while !shutdown.load(Ordering::Acquire) {
         // SAFETY: `msg` is a writable `MSG` buffer for this thread's queue.
         let result = unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0;
         if result == 0 || result == -1 {
@@ -523,6 +538,12 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            if let Some(state) = tray_registry().get(&key) {
+                state.shutdown.store(true, Ordering::Release);
+            }
+            // SAFETY: Dismiss any active modal popup menu on this thread before destroying
+            // the window so `TrackPopupMenuEx` exits cleanly without blocking shutdown.
+            let _ = unsafe { EndMenu() };
             remove_notify_icon_and_state(key);
             // SAFETY: `hwnd` belongs to this window procedure's thread.
             unsafe {
@@ -531,6 +552,9 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(state) = tray_registry().get(&key) {
+                state.shutdown.store(true, Ordering::Release);
+            }
             // SAFETY: `PostQuitMessage` stops the dedicated tray message loop.
             unsafe {
                 PostQuitMessage(0);
@@ -620,5 +644,67 @@ mod tests {
             assert_ne!(tray.hwnd(), 0);
             drop(tray);
         }
+    }
+
+    #[test]
+    fn tray_icon_drop_on_own_thread_does_not_self_join() {
+        let (handle_tx, handle_rx) = mpsc::channel::<JoinHandle<()>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let join = std::thread::spawn(move || {
+            let my_handle = handle_rx.recv().unwrap();
+            let tray = TrayIcon {
+                hwnd: 0,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                thread: Some(my_handle),
+            };
+            drop(tray);
+            let _ = done_tx.send(());
+        });
+
+        handle_tx.send(join).unwrap();
+        done_rx.recv().unwrap();
+    }
+
+    #[test]
+    fn tray_window_wm_close_sets_shutdown_and_exits_message_loop() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
+        let (hwnd_tx, hwnd_rx) = mpsc::sync_channel::<isize>(1);
+
+        let thread = std::thread::spawn(move || {
+            let window = create_tray_window().unwrap();
+            let key = window.0 as isize;
+            tray_registry().insert(
+                key,
+                TrayWindowState {
+                    callback: Arc::new(|_| {}),
+                    hicon_raw: 0,
+                    tip: [0; 128],
+                    taskbar_created_msg: 0,
+                    menu_open: false,
+                    shutdown: Arc::clone(&shutdown_worker),
+                    _icon_guard: None,
+                },
+            );
+            hwnd_tx.send(key).unwrap();
+            run_message_loop(&shutdown_worker);
+            remove_notify_icon_and_state(key);
+            // SAFETY: Cleanup if the window survived loop termination.
+            unsafe {
+                if IsWindow(Some(window)).as_bool() {
+                    let _ = DestroyWindow(window);
+                }
+            }
+        });
+
+        let hwnd = hwnd_rx.recv().unwrap();
+        let tray = TrayIcon {
+            hwnd,
+            shutdown: Arc::clone(&shutdown),
+            thread: Some(thread),
+        };
+        drop(tray);
+        assert!(shutdown.load(Ordering::Acquire));
     }
 }

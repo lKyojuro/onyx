@@ -94,8 +94,9 @@ pub use startup::{
 pub use theme::{detect_system_accent_hex, detect_system_theme};
 pub use thumbnails::{ShellThumbnail, extract_shell_thumbnail_rgba};
 pub use transfer::{
-    CopyFileOptions, StorageMediaKind, copy_file_fast, detect_storage_media, is_path_on_ssd,
-    preallocate_file, recommended_transfer_workers, rename_without_replace, try_clone_file_refs,
+    CopyFileOptions, MappedReadOnlyFile, StorageMediaKind, copy_file_fast, detect_storage_media,
+    is_path_on_ssd, preallocate_file, recommended_small_file_workers, recommended_transfer_workers,
+    rename_without_replace, try_clone_file_refs,
 };
 pub use tray::{TrayCommand, TrayIcon, start_tray_icon};
 pub use usn::{

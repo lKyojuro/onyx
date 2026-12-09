@@ -32,6 +32,10 @@ use windows::Win32::System::Ioctl::{
     IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
     StorageDeviceSeekPenaltyProperty,
 };
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+    UnmapViewOfFile,
+};
 use windows::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows::core::PCWSTR;
 
@@ -84,6 +88,15 @@ fn drive_letter(path: &Path) -> Option<char> {
 
 fn drive_root(letter: char) -> Vec<u16> {
     to_wide_null(OsStr::new(&format!("{letter}:\\")))
+}
+
+fn is_fixed_local_drive(path: &Path) -> bool {
+    let Some(letter) = drive_letter(path) else {
+        return false;
+    };
+    let root = drive_root(letter);
+    // SAFETY: `root` is a null-terminated UTF-16 drive root path (`X:\`).
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
 }
 
 #[must_use]
@@ -168,6 +181,114 @@ pub fn recommended_transfer_workers(src: &Path, dst: &Path) -> usize {
             std::thread::available_parallelism().map_or(4, |workers| workers.get().clamp(4, 8))
         }
         _ => 4,
+    }
+}
+
+/// Returns a higher worker concurrency tailored for metadata-heavy small-file transfers
+/// and parallel archive extraction on SSDs.
+#[must_use]
+pub fn recommended_small_file_workers(src: &Path, dst: &Path) -> usize {
+    match (detect_storage_media(src), detect_storage_media(dst)) {
+        (StorageMediaKind::Hdd, _) | (_, StorageMediaKind::Hdd) => 1,
+        (StorageMediaKind::Ssd, StorageMediaKind::Ssd) => std::thread::available_parallelism()
+            .map_or(8, |workers| (workers.get() * 2).clamp(8, 24)),
+        _ => 8,
+    }
+}
+
+/// Read-only memory-mapped view of an existing file backed by Win32 `CreateFileMappingW`
+/// and `MapViewOfFile`.
+pub struct MappedReadOnlyFile {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    _mapping: Option<HandleGuard>,
+    _file: File,
+}
+
+impl MappedReadOnlyFile {
+    /// Opens `path` and maps its full contents into read-only virtual address space.
+    pub fn open(path: &Path) -> OnyxResult<Self> {
+        if !is_fixed_local_drive(path) {
+            return Err(OnyxError::Platform {
+                message: format!(
+                    "Memory mapping is only supported on local fixed drives: '{}'",
+                    path.display()
+                ),
+            });
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            return Ok(Self {
+                view: MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: ptr::null_mut(),
+                },
+                len: 0,
+                _mapping: None,
+                _file: file,
+            });
+        }
+        let len = usize::try_from(file_len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "File is too large to map into address space",
+            )
+        })?;
+        // SAFETY: `file` owns a valid open file handle; optional security/name pointers are null.
+        let mapping_handle =
+            unsafe { CreateFileMappingW(file_handle(&file), None, PAGE_READONLY, 0, 0, None) }
+                .map_err(file_io_error)?;
+        let mapping = HandleGuard(mapping_handle);
+        // SAFETY: `mapping` is a valid read-only file mapping handle covering the full file.
+        let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            view,
+            len,
+            _mapping: Some(mapping),
+            _file: file,
+        })
+    }
+
+    /// Returns the mapped file contents as an immutable byte slice.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.view` is non-null, mapped read-only for at least `self.len` bytes,
+        // and stays alive for the lifetime of `&self` (unmapped only in `Drop`).
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MappedReadOnlyFile {
+    fn drop(&mut self) {
+        if !self.view.Value.is_null() {
+            // SAFETY: `self.view` was returned by `MapViewOfFile` and has not been unmapped yet.
+            let _ = unsafe { UnmapViewOfFile(self.view) };
+            self.view.Value = ptr::null_mut();
+        }
+    }
+}
+
+// SAFETY: `MappedReadOnlyFile` exposes only an immutable read-only view (`&[u8]`) over an
+// OS file mapping whose handles are owned by the struct until `Drop`.
+unsafe impl Send for MappedReadOnlyFile {}
+// SAFETY: Concurrent shared reads (`&[u8]`) across threads on a read-only mapping are safe.
+unsafe impl Sync for MappedReadOnlyFile {}
+
+impl std::fmt::Debug for MappedReadOnlyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappedReadOnlyFile")
+            .field("len", &self.len)
+            .field("mapped", &(!self.view.Value.is_null()))
+            .finish()
     }
 }
 
@@ -644,5 +765,73 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"keep");
         assert!(!try_clone_file_refs(&src, &src).unwrap());
         assert_eq!(fs::metadata(&src).unwrap().len(), 65_539);
+    }
+
+    #[test]
+    fn small_file_worker_policy_and_memory_mapped_file() {
+        let dir = TempDir::new().unwrap();
+        let empty = dir.path().join("empty.bin");
+        let non_empty = dir.path().join("payload.bin");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&non_empty, b"onyx-mmap-test-1234").unwrap();
+
+        if is_fixed_local_drive(dir.path()) {
+            let mapped_empty = MappedReadOnlyFile::open(&empty).unwrap();
+            assert_eq!(mapped_empty.as_bytes(), b"");
+
+            let mapped = MappedReadOnlyFile::open(&non_empty).unwrap();
+            assert_eq!(mapped.as_bytes(), b"onyx-mmap-test-1234");
+        } else {
+            assert!(matches!(
+                MappedReadOnlyFile::open(&non_empty),
+                Err(OnyxError::Platform { .. })
+            ));
+        }
+
+        let workers = recommended_small_file_workers(dir.path(), dir.path());
+        match detect_storage_media(dir.path()) {
+            StorageMediaKind::Ssd => assert!((8..=24).contains(&workers)),
+            StorageMediaKind::Hdd => assert_eq!(workers, 1),
+            StorageMediaKind::Unknown => assert_eq!(workers, 8),
+        }
+        let unc = Path::new(r"\\server\share\file");
+        match detect_storage_media(dir.path()) {
+            StorageMediaKind::Hdd => assert_eq!(recommended_small_file_workers(dir.path(), unc), 1),
+            _ => assert_eq!(recommended_small_file_workers(dir.path(), unc), 8),
+        }
+    }
+
+    #[test]
+    fn mapped_read_only_file_rejects_non_fixed_paths_and_blocks_concurrent_writers() {
+        assert!(matches!(
+            MappedReadOnlyFile::open(Path::new(r"\\server\share\file.bin")),
+            Err(OnyxError::Platform { .. })
+        ));
+        assert!(matches!(
+            MappedReadOnlyFile::open(Path::new("relative.bin")),
+            Err(OnyxError::Platform { .. })
+        ));
+        assert!(matches!(
+            MappedReadOnlyFile::open(Path::new(r"C:relative.bin")),
+            Err(OnyxError::Platform { .. })
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("shared.bin");
+        fs::write(&file_path, b"immutable-payload").unwrap();
+
+        if is_fixed_local_drive(dir.path()) {
+            let mapped = MappedReadOnlyFile::open(&file_path).unwrap();
+            assert_eq!(mapped.as_bytes(), b"immutable-payload");
+            // Opened with FILE_SHARE_READ only, so concurrent write opens must fail.
+            assert!(OpenOptions::new().write(true).open(&file_path).is_err());
+            drop(mapped);
+            assert!(OpenOptions::new().write(true).open(&file_path).is_ok());
+        } else {
+            assert!(matches!(
+                MappedReadOnlyFile::open(&file_path),
+                Err(OnyxError::Platform { .. })
+            ));
+        }
     }
 }

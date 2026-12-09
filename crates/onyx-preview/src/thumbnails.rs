@@ -630,6 +630,17 @@ impl ThumbnailEngine {
         acquire_permit_from(&self.shell_semaphore, cancel).await
     }
 
+    fn is_shell_breaker_open(&self, ext: &str) -> bool {
+        if ext.is_empty() {
+            return false;
+        }
+        let breaker = self
+            .shell_breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        breaker.is_open(ext, Instant::now())
+    }
+
     /// Decodes a raster image on the blocking pool while holding `permit` for the decode's lifetime.
     async fn decode_raster_thumbnail(
         &self,
@@ -639,21 +650,20 @@ impl ThumbnailEngine {
         target_px: u32,
         cancel: CancellationToken,
     ) -> OnyxResult<ThumbnailImage> {
-        let _permit = permit;
         let max_source_bytes = self.config.max_source_file_bytes;
-        let worker_cancel = cancel.clone();
 
         run_isolated_blocking(
             self.config.raster_timeout,
             &cancel,
             "Raster thumbnail decode",
-            move || {
+            move |worker_cancel| {
+                let _permit = permit;
                 decode_thumbnail_blocking(
                     &ext_path,
                     file_size,
                     max_source_bytes,
                     target_px,
-                    &worker_cancel,
+                    worker_cancel,
                 )
             },
         )
@@ -677,28 +687,36 @@ impl ThumbnailEngine {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
-        if !ext.is_empty() {
-            let breaker = self
-                .shell_breaker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if breaker.is_open(&ext, Instant::now()) {
-                return Err(OnyxError::Preview {
-                    message: format!(
-                        "Skipping shell thumbnail for '.{ext}' during handler cooldown"
-                    ),
-                });
-            }
+        if self.is_shell_breaker_open(&ext) {
+            return Err(OnyxError::Preview {
+                message: format!("Skipping shell thumbnail for '.{ext}' during handler cooldown"),
+            });
         }
 
-        let _permit = self.acquire_shell_permit(cancel).await?;
+        let permit = self.acquire_shell_permit(cancel).await?;
+
+        // Re-check circuit breaker after waiting on the semaphore so queued requests
+        // short-circuit immediately if earlier burst items tripped the breaker.
+        if self.is_shell_breaker_open(&ext) {
+            drop(permit);
+            return Err(OnyxError::Preview {
+                message: format!("Skipping shell thumbnail for '.{ext}' during handler cooldown"),
+            });
+        }
+
         let owned_path = path.to_path_buf();
 
         let res = run_isolated_blocking(
             self.config.shell_timeout,
             cancel,
             "Shell thumbnail handler",
-            move || extract_shell_thumbnail_image(&owned_path, target_px),
+            move |worker_cancel| {
+                let _permit = permit;
+                if worker_cancel.is_cancelled() {
+                    return Err(OnyxError::Cancelled);
+                }
+                extract_shell_thumbnail_image(&owned_path, target_px)
+            },
         )
         .await;
 
@@ -743,15 +761,27 @@ async fn run_isolated_blocking<T, F>(
 ) -> OnyxResult<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> OnyxResult<T> + Send + 'static,
+    F: FnOnce(&CancellationToken) -> OnyxResult<T> + Send + 'static,
 {
-    let mut handle = tokio::task::spawn_blocking(work);
+    if cancel.is_cancelled() {
+        return Err(OnyxError::Cancelled);
+    }
+
+    let worker_cancel = cancel.child_token();
+    let worker_cancel_bg = worker_cancel.clone();
+    let mut handle = tokio::task::spawn_blocking(move || work(&worker_cancel_bg));
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(OnyxError::Cancelled),
-        () = tokio::time::sleep(timeout) => Err(OnyxError::Preview {
-            message: format!("{label} timed out after {} ms", timeout.as_millis()),
-        }),
+        () = cancel.cancelled() => {
+            worker_cancel.cancel();
+            Err(OnyxError::Cancelled)
+        }
+        () = tokio::time::sleep(timeout) => {
+            worker_cancel.cancel();
+            Err(OnyxError::Preview {
+                message: format!("{label} timed out after {} ms", timeout.as_millis()),
+            })
+        }
         join_res = &mut handle => match join_res {
             Ok(inner) => inner,
             Err(join_err) => Err(OnyxError::Preview {
@@ -1290,46 +1320,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn isolated_blocking_times_out_and_releases_permit() {
+    async fn isolated_blocking_times_out_cancels_worker_and_holds_permit_until_exit() {
         let sem = Arc::new(Semaphore::new(1));
         let cancel = CancellationToken::new();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
 
         let started = Instant::now();
         let permit = acquire_permit_from(&sem, &cancel).await.unwrap();
-        let err = {
-            let _permit = permit;
-            run_isolated_blocking::<(), _>(
-                Duration::from_millis(30),
-                &cancel,
-                "Test shell handler",
-                || {
-                    std::thread::sleep(Duration::from_millis(400));
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap_err()
-        };
+        let err = run_isolated_blocking::<(), _>(
+            Duration::from_millis(30),
+            &cancel,
+            "Test shell handler",
+            move |worker_cancel| {
+                let _permit = permit;
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let _ = done_tx.send(worker_cancel.is_cancelled());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(started.elapsed() < Duration::from_millis(300));
         assert!(matches!(
             err,
             OnyxError::Preview { ref message } if message.contains("timed out after")
         ));
 
+        // Permit must NOT be released prematurely while the timed-out worker is still running.
+        assert!(
+            sem.try_acquire().is_err(),
+            "permit must stay held until the blocking closure exits"
+        );
+
+        let _ = release_tx.send(());
+        let worker_was_cancelled = done_rx.await.unwrap();
+        assert!(
+            worker_was_cancelled,
+            "worker_cancel must be cancelled when run_isolated_blocking times out"
+        );
+
         let next_permit = tokio::time::timeout(
-            Duration::from_millis(100),
+            Duration::from_millis(200),
             acquire_permit_from(&sem, &cancel),
         )
         .await
-        .expect("permit should be released after timeout")
+        .expect("permit should be released once blocking closure exits")
         .unwrap();
         drop(next_permit);
     }
 
     #[tokio::test]
-    async fn isolated_blocking_cancels_immediately() {
+    async fn isolated_blocking_cancels_immediately_and_holds_permit_until_exit() {
+        let sem = Arc::new(Semaphore::new(1));
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        let permit = acquire_permit_from(&sem, &cancel).await.unwrap();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
             trigger.cancel();
@@ -1340,8 +1389,10 @@ mod tests {
             Duration::from_secs(2),
             &cancel,
             "Test shell handler",
-            || {
-                std::thread::sleep(Duration::from_millis(500));
+            move |worker_cancel| {
+                let _permit = permit;
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let _ = done_tx.send(worker_cancel.is_cancelled());
                 Ok(())
             },
         )
@@ -1349,6 +1400,77 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, OnyxError::Cancelled));
         assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(
+            sem.try_acquire().is_err(),
+            "permit must stay held until cancelled blocking closure exits"
+        );
+
+        let _ = release_tx.send(());
+        let worker_was_cancelled = done_rx.await.unwrap();
+        assert!(
+            worker_was_cancelled,
+            "worker_cancel must be cancelled on external cancellation"
+        );
+
+        let next_permit = tokio::time::timeout(
+            Duration::from_millis(200),
+            acquire_permit_from(&sem, &CancellationToken::new()),
+        )
+        .await
+        .expect("permit should be released once blocking closure exits")
+        .unwrap();
+        drop(next_permit);
+    }
+
+    #[tokio::test]
+    async fn shell_thumbnail_rechecks_circuit_breaker_after_acquiring_permit() {
+        let dir = TempDir::new().unwrap();
+        let mkv_path = dir.path().join("queued.mkv");
+        fs::write(&mkv_path, b"").unwrap();
+
+        let engine = ThumbnailEngine::with_config(ThumbnailConfig {
+            max_concurrent_decodes: 1,
+            shell_cooldown: Duration::from_secs(60),
+            ..ThumbnailConfig::default()
+        });
+
+        // Hold the sole shell semaphore permit while the queued request passes the pre-permit check.
+        let held_permit = engine
+            .shell_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let engine_clone = engine.clone();
+        let path_clone = mkv_path.clone();
+        let task = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            engine_clone.shell_thumbnail(&path_clone, 64, &cancel).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Trip the circuit breaker for `.mkv` while the queued request is waiting for the permit.
+        {
+            let mut breaker = engine.shell_breaker.lock().unwrap();
+            let now = Instant::now();
+            assert!(!breaker.record_timeout("mkv", now, Duration::from_secs(60)));
+            assert!(breaker.record_timeout("mkv", now, Duration::from_secs(60)));
+        }
+
+        drop(held_permit);
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OnyxError::Preview { ref message } if message.contains("during handler cooldown")
+            ),
+            "expected cooldown error from post-permit breaker check, got {err:?}"
+        );
+
+        let breaker = engine.shell_breaker.lock().unwrap();
+        assert!(breaker.is_open("mkv", Instant::now()));
     }
 
     #[test]

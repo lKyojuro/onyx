@@ -246,9 +246,10 @@ struct MenuOwner {
 }
 
 impl MenuOwner {
-    fn new(owner: HWND) -> OnyxResult<Self> {
-        // SAFETY: STATIC is a system-defined class. WS_POPUP uses owner as an owner
-        // HWND. The window belongs to this worker, so Shell menu messages stay on its STA.
+    fn new(_owner: HWND) -> OnyxResult<Self> {
+        // SAFETY: STATIC is a system-defined class. Using `None` as parent/owner avoids
+        // implicit cross-thread `AttachThreadInput` coupling with the UI thread's HWND;
+        // the temporary window belongs strictly to this STA worker thread.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -259,7 +260,7 @@ impl MenuOwner {
                 0,
                 0,
                 0,
-                Some(owner),
+                None,
                 None,
                 None,
                 None,
@@ -446,6 +447,21 @@ mod tests {
             })
         };
         assert!(has_delete, "the native Delete verb must be recognized");
+        Ok(())
+    }
+
+    #[test]
+    fn menu_owner_does_not_attach_to_caller_owner_hwnd() -> OnyxResult<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GWLP_HWNDPARENT, GetWindowLongPtrW};
+
+        let caller_window = MenuOwner::new(HWND::default())?;
+        let menu_owner = MenuOwner::new(caller_window.hwnd)?;
+        // SAFETY: `menu_owner.hwnd` is a live window owned by this thread.
+        let owner_ptr = unsafe { GetWindowLongPtrW(menu_owner.hwnd, GWLP_HWNDPARENT) };
+        assert_eq!(
+            owner_ptr, 0,
+            "temporary Shell menu owner must not attach to caller HWND"
+        );
         Ok(())
     }
 }

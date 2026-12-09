@@ -283,7 +283,6 @@ fn set_default_file_manager_under_roots(
                 {
                     let prev_root_default = read_hkcu_string(root, None);
                     let prev_delegate = read_hkcu_string(&command_key, Some("DelegateExecute"));
-                    write_hkcu_string(&backup_key, Some("HasBackup"), "1")?;
                     snapshot_reg_value(
                         &backup_key,
                         "HadRootDefault",
@@ -297,6 +296,7 @@ fn set_default_file_manager_under_roots(
                         "DelegateExecute",
                         prev_delegate.as_deref(),
                     )?;
+                    write_hkcu_string(&backup_key, Some("HasBackup"), "1")?;
                 }
             }
 
@@ -336,7 +336,10 @@ fn set_default_file_manager_under_roots(
                     delete_hkcu_tree_if_exists(&open_key)?;
                 }
                 delete_hkcu_tree_if_exists(&backup_key)?;
-            } else {
+            } else if read_hkcu_string(&command_key, None)
+                .as_deref()
+                .is_some_and(|cmd| command_targets_onyx(cmd, exe_path))
+            {
                 delete_hkcu_tree_if_exists(&open_key)?;
                 delete_hkcu_default_if_open(root)?;
             }
@@ -420,7 +423,6 @@ fn set_win_e_intercept_under_root(
                 .is_none_or(|c| !command_targets_onyx(c, exe_path))
             {
                 let prev_delegate = read_hkcu_string(&command_key, Some("DelegateExecute"));
-                write_hkcu_string(&win_e_backup_key, Some("HasBackup"), "1")?;
                 snapshot_reg_value(
                     &win_e_backup_key,
                     "HadCommand",
@@ -433,6 +435,7 @@ fn set_win_e_intercept_under_root(
                     "DelegateExecute",
                     prev_delegate.as_deref(),
                 )?;
+                write_hkcu_string(&win_e_backup_key, Some("HasBackup"), "1")?;
             }
         }
         let command = format_win_e_command(exe_path);
@@ -457,7 +460,10 @@ fn set_win_e_intercept_under_root(
             delete_hkcu_tree_if_exists(clsid_root)?;
         }
         delete_hkcu_tree_if_exists(&win_e_backup_key)?;
-    } else {
+    } else if read_hkcu_string(&command_key, None)
+        .as_deref()
+        .is_some_and(|cmd| command_targets_onyx(cmd, exe_path))
+    {
         delete_hkcu_tree_if_exists(clsid_root)?;
     }
     Ok(())
@@ -665,6 +671,58 @@ mod tests {
         assert_eq!(
             read_hkcu_string(&format!(r"{}\open\command", roots[2]), None),
             None
+        );
+    }
+
+    #[test]
+    fn no_backup_disable_preserves_third_party_handlers_and_removes_onyx() {
+        let base = format!(r"Software\Onyx\TestNoBackupGuard_{}", std::process::id());
+        let _cleanup = IsolatedRegCleanup(base.clone());
+        let backup = format!(r"{base}\Backup");
+        let roots = [
+            format!(r"{base}\Directory\shell"),
+            format!(r"{base}\Drive\shell"),
+            format!(r"{base}\Folder\shell"),
+        ];
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let exe = Path::new(r"C:\Program Files\Onyx\onyx.exe");
+
+        // Directory has a third-party file manager and no HasBackup="1".
+        let third_party_cmd = r#""C:\Tools\OtherFM.exe" "%1""#;
+        let dir_cmd_key = format!(r"{}\open\command", roots[0]);
+        write_hkcu_string(&roots[0], None, "open").unwrap();
+        write_hkcu_string(&dir_cmd_key, None, third_party_cmd).unwrap();
+        write_hkcu_string(&dir_cmd_key, Some("DelegateExecute"), "{99999999-0000}").unwrap();
+
+        // Drive has an Onyx registration without a backup entry.
+        let drive_cmd_key = format!(r"{}\open\command", roots[1]);
+        write_hkcu_string(&roots[1], None, "open").unwrap();
+        write_hkcu_string(&drive_cmd_key, None, &format_shell_open_command(exe)).unwrap();
+
+        set_default_file_manager_under_roots(&root_refs, &backup, exe, false).unwrap();
+
+        assert_eq!(read_hkcu_string(&roots[0], None).as_deref(), Some("open"));
+        assert_eq!(
+            read_hkcu_string(&dir_cmd_key, None).as_deref(),
+            Some(third_party_cmd)
+        );
+        assert_eq!(
+            read_hkcu_string(&dir_cmd_key, Some("DelegateExecute")).as_deref(),
+            Some("{99999999-0000}")
+        );
+        assert_eq!(read_hkcu_string(&roots[1], None), None);
+        assert_eq!(read_hkcu_string(&drive_cmd_key, None), None);
+
+        // Win+E CLSID owned by a third-party file manager without HasBackup="1" must also survive.
+        let clsid_root = format!(r"{base}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}");
+        let win_e_cmd_key = format!(r"{clsid_root}\{WIN_E_COMMAND_SUBKEY}");
+        let third_party_win_e = r#""C:\Tools\OtherFM.exe""#;
+        write_hkcu_string(&win_e_cmd_key, None, third_party_win_e).unwrap();
+
+        set_win_e_intercept_under_root(&clsid_root, &backup, exe, false).unwrap();
+        assert_eq!(
+            read_hkcu_string(&win_e_cmd_key, None).as_deref(),
+            Some(third_party_win_e)
         );
     }
 }
