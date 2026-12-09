@@ -25,8 +25,14 @@
 //!   and output still queued when the last client exits can be dropped by `conhost`.
 //!
 //! Typical use (see `onyx-terminal`): [`ConPtySession::spawn`],
-//! [`ConPtySession::take_reader`], [`ConPtySession::write`], [`ConPtySession::resize`], poll
-//! [`ConPtySession::try_wait`], and finally [`ConPtySession::kill`] or a plain drop.
+//! [`ConPtySession::take_reader`], [`ConPtySession::take_writer`], [`ConPtySession::resize`],
+//! poll [`ConPtySession::try_wait`], and finally [`ConPtySession::kill`] or a plain drop.
+//!
+//! Both pipe ends can be handed out, so the session itself never has to be held while a call
+//! blocks: a reader thread can sit in `ReadFile` and a writer thread in `WriteFile` while the
+//! owner keeps polling and resizing. [`ConPtySession`] is `Send` — the handle guards carry a
+//! documented `unsafe impl Send` — so a caller can also release the session on a worker thread
+//! instead of paying for `ClosePseudoConsole` on the UI thread.
 
 use onyx_core::{OnyxError, OnyxResult};
 use std::ffi::c_void;
@@ -223,7 +229,21 @@ impl ConPtySession {
         self.stdout.take()
     }
 
+    /// Hands the input pipe to the caller, which owns it from then on.
+    ///
+    /// This is the way to feed a shell without ever blocking the session's owner: the caller
+    /// keeps the returned file on its own thread, so a `WriteFile` that stalls on a full pipe
+    /// stalls that thread instead of whoever holds this session. Once taken, [`Self::write`]
+    /// reports the input pipe as closed and `kill`/`Drop` no longer close it — the caller's
+    /// `File` does, whenever its writer thread lets go of it.
+    pub fn take_writer(&mut self) -> Option<std::fs::File> {
+        self.stdin.take()
+    }
+
     /// Writes user input to the shell's stdin.
+    ///
+    /// Blocks until the pipe has room, which is why a caller that owns this session from a UI
+    /// thread should [`Self::take_writer`] the pipe onto a writer thread instead.
     pub fn write(&mut self, bytes: &[u8]) -> OnyxResult<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -293,7 +313,34 @@ impl ConPtySession {
     }
 
     /// Terminates the shell and releases the pseudo console.
+    ///
+    /// The terminate half is cheap and happens inline so a caller can rely on the shell being gone
+    /// when this returns; the console itself is closed here too, which is why a UI is expected to
+    /// run the whole release on a worker thread — `ClosePseudoConsole` can stall while `conhost`
+    /// tears itself down (measured at 2.7 ms with a full output pipe, unbounded in principle). The
+    /// `Send` guards below allow exactly that.
     pub fn kill(&mut self) {
+        self.terminate();
+        // Order matters when tearing down: drop the input write end first so conhost sees EOF on
+        // its stdin, then any output read end we still hold (a reader thread that already took it
+        // keeps its own), and only then close the pseudoconsole.
+        self.stdin = None;
+        self.stdout = None;
+        // Record the exit status if it is already visible, so a later `try_wait` agrees with
+        // whatever the caller observed after the kill.
+        let _ = self.try_wait();
+        if let Some(pseudo_console) = self.pseudo_console.take() {
+            drop(pseudo_console);
+        }
+    }
+
+    /// Terminates the shell process, leaving the console and the pipes to [`Self::kill`].
+    ///
+    /// Split out so a caller can kill the shell — which must not outlive its owner, even when the
+    /// process exits right after — without paying for the console teardown on the same thread.
+    /// Bounded by [`TERMINATE_WAIT_MILLIS`] and normally sub-millisecond; idempotent, because a
+    /// second terminate on a dead child only reports that it is gone.
+    pub fn terminate(&mut self) {
         if let Some(process) = self.process.as_ref().map(OwnedHandle::raw) {
             // SAFETY: `process` is a live process handle owned by this session. Failing to
             // terminate (already gone, or access denied on a protected child) is not fatal.
@@ -306,18 +353,6 @@ impl ConPtySession {
                     tracing::debug!(%error, "the pseudo console shell was already gone");
                 }
             }
-        }
-
-        // Order matters when tearing down: drop the input write end first so conhost sees EOF on
-        // its stdin, then any output read end we still hold (a reader thread that already took it
-        // keeps its own), and only then close the pseudoconsole.
-        self.stdin = None;
-        self.stdout = None;
-        // Record the exit status if it is already visible, so a later `try_wait` agrees with
-        // whatever the caller observed after the kill.
-        let _ = self.try_wait();
-        if let Some(pseudo_console) = self.pseudo_console.take() {
-            drop(pseudo_console);
         }
     }
 }
@@ -333,6 +368,12 @@ impl Drop for ConPtySession {
 /// Wraps a freshly created `HPCON`, closing it exactly once on drop.
 #[derive(Debug)]
 struct OwnedPseudoConsole(HPCON);
+
+// SAFETY: same reasoning as `OwnedHandle`. `HPCON` wraps a `*mut c_void`, but the value is an
+// opaque console reference that `ResizePseudoConsole` and `ClosePseudoConsole` accept on any
+// thread, and this guard is its only owner, so moving it to a worker cannot interleave two closes.
+// Not `Sync`, so two threads can never close the same console.
+unsafe impl Send for OwnedPseudoConsole {}
 
 impl OwnedPseudoConsole {
     /// Takes ownership of `console`, rejecting a null or `-1` handle.
@@ -366,6 +407,15 @@ impl Drop for OwnedPseudoConsole {
 /// Owns a raw Win32 `HANDLE` and closes it exactly once on drop.
 #[derive(Debug)]
 struct OwnedHandle(HANDLE);
+
+// SAFETY: `HANDLE` is `*mut c_void` only because that is how Win32 spells a handle. A handle is a
+// process-wide reference to a kernel object, not an address into this process, and every Win32
+// call that takes one accepts it from any thread — the SDK's own samples hand handles to worker
+// threads. Moving this guard is therefore safe as long as it stays the single owner: nothing
+// clones it, `into_raw` and `into_file` hand ownership over instead of copying it, and every
+// method borrows it or consumes `self`. It is deliberately **not** `Sync`, because two threads
+// closing one owned handle is exactly the double close the guard exists to prevent.
+unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
     /// Takes ownership of `handle`, returning `None` for a null or `INVALID_HANDLE_VALUE`.
@@ -660,6 +710,59 @@ mod tests {
                 .map(|c| (c.X, c.Y)),
             Some((i16::MAX, i16::MAX))
         );
+    }
+
+    /// A session can be released from a worker thread, which is what lets a caller keep
+    /// `ClosePseudoConsole` off its UI thread.
+    #[test]
+    fn a_session_can_be_released_on_a_worker() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ConPtySession>();
+    }
+
+    /// Closing the read end of a pipe makes a write that is blocked on it return with an error.
+    ///
+    /// This is the property the terminal's teardown relies on: a writer thread parked inside
+    /// `WriteFile` because the child stopped reading is released by closing the pseudoconsole,
+    /// which takes `conhost` — and with it the pipe's read end — away from under the write.
+    #[test]
+    fn closing_the_read_end_unblocks_a_blocked_write() {
+        use std::io::Write;
+
+        let (read_end, write_end) = match create_pipe("unblock test pipe") {
+            Ok(pipe) => pipe,
+            Err(error) => panic!("could not create the test pipe: {error}"),
+        };
+        // Far more than the 64 KiB pipe buffer, so the write has to block.
+        let payload = vec![0u8; 4 * 1024 * 1024];
+        let writer = std::thread::spawn(move || {
+            let mut file = write_end.into_file();
+            file.write_all(&payload)
+        });
+
+        // Give the writer time to fill the pipe and park in `WriteFile`.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !writer.is_finished(),
+            "the write finished although nobody drained the pipe"
+        );
+
+        drop(read_end);
+        let released_by = Instant::now() + Duration::from_secs(10);
+        while !writer.is_finished() && Instant::now() < released_by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            writer.is_finished(),
+            "the blocked write did not return after the read end closed"
+        );
+        match writer.join() {
+            Ok(outcome) => assert!(
+                outcome.is_err(),
+                "a write into a pipe whose read end is gone has to fail, got {outcome:?}"
+            ),
+            Err(_) => panic!("the writer thread panicked"),
+        }
     }
 
     /// Real-shell round trip against `cmd.exe`: covers spawning a pseudo console, writing input,

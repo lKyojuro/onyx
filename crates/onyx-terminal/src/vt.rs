@@ -20,8 +20,11 @@
 //!   (mouse reporting, read back through [`Screen::mouse_protocol`] and
 //!   [`Screen::mouse_sgr`]).
 //! - OSC for the window title (codes 0 and 2), the shell's working directory (code 7, a
-//!   `file://` URL, read back through [`Screen::reported_cwd`]) and the prompt markers (code
-//!   133, read back through [`Screen::prompt_state`]), each terminated by BEL or ST.
+//!   `file://` URL naming this machine and a drive-qualified path, read back through
+//!   [`Screen::reported_cwd`]) and the prompt markers (code 133, read back through
+//!   [`Screen::prompt_state`]), each terminated by BEL or ST. A payload longer than
+//!   [`MAX_OSC_BYTES`] is discarded instead of being cut short, so a report too long to keep
+//!   leaves the previous state alone.
 //! - ESC sequences DECSC, DECRC, IND, NEL, RI and RIS.
 //!
 //! # What is deliberately not implemented
@@ -56,7 +59,12 @@ use crate::grid::{Cell, CellWidth, Color, CursorShape, MouseProtocol, PromptStat
 /// Maximum number of CSI parameters kept; the rest of a longer sequence is dropped.
 const MAX_PARAMS: usize = 32;
 
-/// Maximum OSC payload retained; longer payloads are truncated, never extended.
+/// Maximum OSC payload retained; a longer payload is discarded whole, never cut short.
+///
+/// Truncating would hand the state machine half a payload, and half a URL can still decode into
+/// a plausible directory (`file:///C:/a/very/long...` cut in the middle still names a path), so
+/// the shell's report would silently disagree with where the shell really is. A dropped report
+/// only means the previous directory stays; see [`decode_file_url`].
 const MAX_OSC_BYTES: usize = 4096;
 
 /// Distance between the implicit horizontal tab stops.
@@ -184,6 +192,8 @@ pub struct Parser {
     private: Option<u8>,
     intermediates: Vec<u8>,
     osc: Vec<u8>,
+    /// The OSC payload grew past [`MAX_OSC_BYTES`], so it is being discarded until it ends.
+    osc_overflowed: bool,
     /// Current graphic rendition applied to every written cell.
     pen: Cell,
     saved: Option<SavedCursor>,
@@ -209,6 +219,7 @@ impl Parser {
             private: None,
             intermediates: Vec::new(),
             osc: Vec::new(),
+            osc_overflowed: false,
             pen: Cell::default(),
             saved: None,
         }
@@ -245,11 +256,11 @@ impl Parser {
                     self.state = State::Ground;
                 }
                 0x18 | 0x1a => {
-                    self.osc.clear();
+                    self.reset_osc();
                     self.state = State::Ground;
                 }
                 _ => {
-                    self.osc.clear();
+                    self.reset_osc();
                     self.state = State::Escape;
                     self.escape_byte(screen, byte);
                 }
@@ -308,7 +319,7 @@ impl Parser {
                 self.state = State::Csi;
             }
             b']' => {
-                self.osc.clear();
+                self.reset_osc();
                 self.state = State::Osc;
             }
             // DCS, SOS, PM, APC: skip the payload up to ST.
@@ -394,15 +405,33 @@ impl Parser {
             }
             0x1b => self.state = State::OscEscape,
             0x18 | 0x1a => {
-                self.osc.clear();
+                self.reset_osc();
                 self.state = State::Ground;
             }
-            _ => {
-                if self.osc.len() < MAX_OSC_BYTES {
-                    self.osc.push(byte);
-                }
-            }
+            _ => self.push_osc_byte(byte),
         }
+    }
+
+    /// Adds one byte to the OSC payload, discarding the whole payload once it is too long.
+    ///
+    /// The buffer is emptied at the moment it would overflow and every following byte is
+    /// ignored until the terminator: a report too long to keep is not a report to shorten.
+    fn push_osc_byte(&mut self, byte: u8) {
+        if self.osc_overflowed {
+            return;
+        }
+        if self.osc.len() < MAX_OSC_BYTES {
+            self.osc.push(byte);
+        } else {
+            self.osc.clear();
+            self.osc_overflowed = true;
+        }
+    }
+
+    /// Drops the OSC payload being collected, oversized or not.
+    fn reset_osc(&mut self) {
+        self.osc.clear();
+        self.osc_overflowed = false;
     }
 
     /// Applies a finished OSC payload, then clears it.
@@ -410,9 +439,12 @@ impl Parser {
     /// Only the codes that carry state are read: the window title (0 and 2), the shell's
     /// working directory (7) and its prompt markers (133). Every other code — including a
     /// colour palette or a hyperlink — is dropped without touching anything, and a payload this
-    /// module cannot decode leaves the previous value in place rather than clearing it.
+    /// module cannot decode leaves the previous value in place rather than clearing it. A
+    /// payload that grew past [`MAX_OSC_BYTES`] is one of those: it was discarded as it arrived
+    /// instead of being cut short, so nothing of it is applied.
     fn finish_osc(&mut self, screen: &mut Screen) {
-        if let Some((code, text)) = split_osc(&self.osc) {
+        let overflowed = std::mem::take(&mut self.osc_overflowed);
+        if !overflowed && let Some((code, text)) = split_osc(&self.osc) {
             match code {
                 0 | 2 => screen.set_title(&text),
                 7 => {
@@ -797,19 +829,22 @@ fn prompt_state_of(text: &str) -> Option<PromptState> {
 
 /// Decodes an OSC 7 payload (the part after `7;`) into the Windows path the shell reported.
 ///
-/// Accepted form: `file://<host>/<path>`, with the host optional (`file:///C:/Users`), empty or
-/// `localhost`. The host is not used for anything else — this is a single-machine terminal, so
-/// a report from another host still names a local directory in practice.
+/// Accepted form: `file://<host>/<path>`, where the host is empty or `localhost` and the path is
+/// drive-qualified — `file:///C:/Users/me`, `file://localhost/C:/Users/me`, and the
+/// `file://C:/Users/me` form some shells send, with no slash in front of the drive. A drive
+/// letter is accepted in either case.
 ///
-/// The path is percent-decoded (`%20` is a space) and may carry an escaped separator; it is
-/// then turned into a Windows path, so `/C:/Users/me` becomes `C:\Users\me` and a path without a
-/// drive keeps its leading separator (`/etc` becomes `\etc`, the root of the current drive).
-/// A drive letter is accepted in either case; see [`to_windows_path`].
+/// The path is percent-decoded (`%20` is a space) and may carry an escaped separator; see
+/// [`to_windows_path`].
 ///
-/// Returns `None` — i.e. "ignore, keep whatever was known before" — for a non-`file` scheme, for
-/// a payload that is not a URL at all (a bare `/tmp`, the `OSC 7` some tools send as a plain
-/// path) and for a `file://` URL without any path. A shell that reports nothing must not erase a
-/// directory another mechanism already found.
+/// A report from another host is *not* reinterpreted locally: `file://build-pc/share` names a
+/// directory on that machine, and dropping the authority would turn it into `\share`, a place on
+/// whatever drive happens to be current here. Such a report is ignored like every other one this
+/// module cannot decode — the previous directory stays, because the shell is still the same
+/// shell and a value another mechanism found must not be erased by a report that means something
+/// else. The same goes for a path without a drive letter (`file:///etc/hosts`) and for a
+/// non-`file` scheme, a payload that is not a URL at all (a bare `/tmp`, the `OSC 7` some tools
+/// send as a plain path) and a `file://` URL without any path.
 fn decode_file_url(text: &str) -> Option<PathBuf> {
     let (scheme, rest) = text.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -824,26 +859,35 @@ fn decode_file_url(text: &str) -> Option<PathBuf> {
         None => (rest, ""),
     };
     // Some shells omit the slash in front of the drive (`file://C:/Users`), which parses as a
-    // one-letter host followed by a colon. Take that letter as the drive it obviously is.
+    // one-letter host followed by a colon. Take that letter as the drive it obviously is. Every
+    // other authority has to name this machine, or the report is about another one.
     let path = if is_drive(authority) {
         format!("{authority}{path}")
-    } else {
+    } else if is_local_authority(authority) {
         path.to_owned()
+    } else {
+        return None;
     };
     if path.is_empty() {
         return None;
     }
-    let path = to_windows_path(&path);
-    if path.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(path))
+    to_windows_path(&path).map(PathBuf::from)
 }
 
 /// Whether `text` is a bare Windows drive spec: one ASCII letter followed by a colon.
 fn is_drive(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Whether the authority of a `file://` URL names this machine: the empty authority of
+/// `file:///C:/x`, or `localhost` in either case.
+///
+/// Anything else is another machine. This is a single-machine terminal, so a report from another
+/// host cannot describe a directory here, and treating its share name as a local path would
+/// silently switch the explorer to an unrelated folder (usually on the current drive).
+fn is_local_authority(authority: &str) -> bool {
+    authority.is_empty() || authority.eq_ignore_ascii_case("localhost")
 }
 
 /// Turns a URL path into a Windows path: percent-decoded, backslash-separated, and without the
@@ -854,19 +898,23 @@ fn is_drive(text: &str) -> bool {
 /// letter is normalised to upper case so a comparison against an explorer path does not depend
 /// on how the shell spelled it; the rest of the path keeps its case, which Windows tolerates
 /// either way.
-fn to_windows_path(url_path: &str) -> String {
+///
+/// Returns `None` for a path that is not drive-qualified and absolute (`C:\Users\me`), which
+/// includes every path without a drive letter: a URL path starts with a separator, but on
+/// Windows that separator alone is relative to whatever drive is current, so `file:///etc` is
+/// not an absolute directory that can be adopted.
+fn to_windows_path(url_path: &str) -> Option<String> {
     let separated = percent_decode(url_path).replace('/', "\\");
     let without_root = separated.strip_prefix('\\').unwrap_or(&separated);
     let bytes = without_root.as_bytes();
-    let drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
-    if !drive {
-        // No drive letter: keep the leading separator. A URL path is absolute, so
-        // `file:///etc` is the root of the current drive, not a relative `etc`.
-        return separated;
+    let drive_qualified =
+        bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if !drive_qualified {
+        return None;
     }
     let letter = char::from(bytes[0].to_ascii_uppercase());
     let rest = without_root.get(1..).unwrap_or_default();
-    format!("{letter}{rest}")
+    Some(format!("{letter}{rest}"))
 }
 
 /// Decodes the `%XX` escapes of a URL path, keeping a malformed escape as it was written.
@@ -1339,16 +1387,56 @@ mod tests {
         assert_eq!(text(&screen, 0), "ok");
     }
 
+    /// Replaces the former `bracketed_paste_is_cleared_by_ris_and_leaving_the_alternate_screen`,
+    /// which asserted that leaving the alternate screen wiped bracketed paste. That was F2d: the
+    /// shell had set the mode before the program started, so losing it made the next paste go out
+    /// unbracketed and every line of it execute. RIS still clears it, and a mode set *inside* the
+    /// program's buffer still goes away with that buffer.
     #[test]
-    fn bracketed_paste_is_cleared_by_ris_and_leaving_the_alternate_screen() {
+    fn leaving_the_alternate_screen_restores_the_process_modes_the_shell_set() {
         let mut screen = Screen::new(10, 2);
-        run(&mut screen, b"\x1b[?2004h\x1bc");
-        assert!(!screen.bracketed_paste_enabled());
-        // A full-screen program that exits without its own DECRST cannot leave paste on.
-        run(&mut screen, b"\x1b[?2004h\x1b[?1049h");
+        // The shell turned bracketed paste and mouse reporting on at its prompt.
+        run(&mut screen, b"\x1b[?2004h\x1b[?1000;1006h");
         assert!(screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+
+        // A full-screen program enters, changes the modes for its own use and exits.
+        run(&mut screen, b"\x1b[?1049h");
+        run(&mut screen, b"\x1b[?2004l\x1b[?1000;1006l\x1b[?1003h");
+        assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        assert!(!screen.mouse_sgr());
+        run(&mut screen, b"\x1b[?1049l");
+
+        // The prompt's modes are back: a paste after `vim` exits is bracketed again, and a click
+        // is reported again instead of becoming a selection.
+        assert!(screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+        // Leaving without having entered changes nothing.
+        run(&mut screen, b"\x1b[?1049l");
+        assert!(screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+    }
+
+    #[test]
+    fn ris_clears_the_process_modes_even_inside_the_alternate_screen() {
+        let mut screen = Screen::new(10, 2);
+        run(&mut screen, b"\x1b[?2004h\x1b[?1002;1006h");
+        assert!(screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        assert!(screen.mouse_sgr());
+        // RIS inside the full-screen buffer still means "forget everything the shell said".
+        run(&mut screen, b"\x1b[?1049h\x1bc");
+        assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+        // The parked primary modes were wiped with the buffer, so nothing comes back.
         run(&mut screen, b"\x1b[?1049l");
         assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
     }
 
     #[test]
@@ -1548,18 +1636,22 @@ mod tests {
         assert_eq!(text(&screen, 0), "");
     }
 
+    /// Replaces the former `osc_seven_decodes_hosts_and_drives`, which asserted that a report
+    /// from a foreign host was accepted and that a drive-less path stayed root-relative. Both
+    /// are the defect fixed here, so the accepted cases are asserted on their own and the
+    /// rejected ones in `osc_seven_rejects_foreign_hosts_and_drive_less_paths`.
     #[test]
-    fn osc_seven_decodes_hosts_and_drives() {
+    fn osc_seven_accepts_local_drive_qualified_paths() {
         let mut screen = Screen::new(10, 2);
         assert_eq!(screen.reported_cwd(), None);
-        // The documented form: a host, then a drive path.
+        // The documented form: `localhost`, then a drive path.
         run(&mut screen, b"\x1b]7;file://localhost/C:/Users/me\x07");
         assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Users\\me")));
         // An empty host is the same thing.
         run(&mut screen, b"\x1b]7;file:///D:/work\x07");
         assert_eq!(screen.reported_cwd(), Some(Path::new("D:\\work")));
-        // Any other host is still the local machine as far as the grid is concerned.
-        run(&mut screen, b"\x1b]7;file://build-pc/C:/src\x07");
+        // `localhost` is the local machine in either case.
+        run(&mut screen, b"\x1b]7;file://LocalHost/C:/src\x07");
         assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\src")));
         // A drive letter is case-insensitive and comes out upper case, so comparing it with an
         // explorer path does not depend on how the shell spelled it.
@@ -1571,14 +1663,98 @@ mod tests {
         // The drive letter itself is the only thing upper-cased.
         run(&mut screen, b"\x1b]7;file:///e:/Mixed/Case\x07");
         assert_eq!(screen.reported_cwd(), Some(Path::new("E:\\Mixed\\Case")));
-        // A URL path without a drive stays absolute on the current drive.
-        run(&mut screen, b"\x1b]7;file:///etc/hosts\x07");
-        assert_eq!(screen.reported_cwd(), Some(Path::new("\\etc\\hosts")));
+        // A drive root is a directory like any other.
+        run(&mut screen, b"\x1b]7;file:///D:/\x07");
+        assert_eq!(screen.reported_cwd(), Some(Path::new("D:\\")));
         // OSC 7 never touches the title, and the title's own code still works.
         assert_eq!(screen.title(), "");
         run(&mut screen, b"\x1b]0;onyx\x07");
         assert_eq!(screen.title(), "onyx");
-        assert_eq!(screen.reported_cwd(), Some(Path::new("\\etc\\hosts")));
+    }
+
+    /// The second half of F2b: a report this terminal cannot place locally is ignored rather
+    /// than reinterpreted, and never erases a directory that is already known.
+    #[test]
+    fn osc_seven_rejects_foreign_hosts_and_drive_less_paths() {
+        let mut screen = Screen::new(10, 2);
+        // Nothing known yet: an unusable report leaves the value unset.
+        run(&mut screen, b"\x1b]7;file://evil.example/C:/x\x07");
+        assert_eq!(screen.reported_cwd(), None);
+        run(&mut screen, b"\x1b]7;file:///etc/hosts\x07");
+        assert_eq!(screen.reported_cwd(), None);
+
+        let keep = Path::new("C:\\Keep");
+        run(&mut screen, b"\x1b]7;file:///C:/Keep\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        // A foreign host names a directory on another machine. Dropping the authority would
+        // turn `file://host/share` into `\share`, a folder on whatever drive happens to be
+        // current here, so the whole report is dropped instead.
+        for report in [
+            &b"\x1b]7;file://evil.example/C:/x\x07"[..],
+            &b"\x1b]7;file://evil.example/share\x07"[..],
+            &b"\x1b]7;file://build-pc/C:/src\x07"[..],
+            // A drive-less URL path is relative to the current drive, not absolute.
+            &b"\x1b]7;file:///etc/hosts\x07"[..],
+            &b"\x1b]7;file://localhost/etc/hosts\x07"[..],
+            // `C:` alone means "the current directory of drive C:", not a folder to adopt.
+            &b"\x1b]7;file:///C:\x07"[..],
+            &b"\x1b]7;file://C:\x07"[..],
+            // A bare share name on a drive-less path is the same defect in one segment.
+            &b"\x1b]7;file:///share\x07"[..],
+        ] {
+            run(&mut screen, report);
+            assert_eq!(
+                screen.reported_cwd(),
+                Some(keep),
+                "{} should not have been adopted",
+                String::from_utf8_lossy(report)
+            );
+        }
+        // None of it reached the grid or moved the cursor.
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+    }
+
+    /// F2a: an OSC payload past the cap is dropped whole. The truncated leftovers of a long
+    /// `OSC 7` used to decode into a directory the shell was never in.
+    #[test]
+    fn over_long_osc_is_discarded_instead_of_truncated() {
+        let mut screen = Screen::new(10, 2);
+        let keep = Path::new("C:\\Keep");
+        run(&mut screen, b"\x1b]7;file:///C:/Keep\x07");
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        run(&mut screen, b"\x1b]0;short title\x07");
+        assert_eq!(screen.title(), "short title");
+
+        // A 5000-byte OSC 7: a real URL, then padding, then the terminator. It used to keep the
+        // first 4096 bytes, so the trimmed path was adopted as the shell's directory.
+        let mut payload = Vec::from(&b"\x1b]7;file:///C:/Other/"[..]);
+        payload.resize(5000 - 1, b'a');
+        payload.push(0x07);
+        assert!(payload.len() > MAX_OSC_BYTES);
+        run(&mut screen, &payload);
+        assert_eq!(screen.reported_cwd(), Some(keep));
+        assert_eq!(screen.title(), "short title");
+
+        // The same for a title: nothing of an oversized payload is applied.
+        let mut payload = Vec::from(&b"\x1b]2;"[..]);
+        payload.resize(5000 - 1, b'b');
+        payload.push(0x07);
+        run(&mut screen, &payload);
+        assert_eq!(screen.title(), "short title");
+
+        // A payload exactly at the cap still fits, so the rule is "too long", not "long".
+        let prefix = b"\x1b]7;file:///C:/Pad/";
+        let mut payload = Vec::from(&prefix[..]);
+        payload.resize(MAX_OSC_BYTES - 1, b'c');
+        payload.push(0x07);
+        run(&mut screen, &payload);
+        let mut expected = String::from("C:\\Pad\\");
+        expected.extend(std::iter::repeat_n('c', MAX_OSC_BYTES - 1 - prefix.len()));
+        assert_eq!(screen.reported_cwd(), Some(Path::new(&expected)));
+
+        // Whatever the padded report did, none of these payloads reached the grid.
+        assert_eq!(text(&screen, 0), "");
     }
 
     #[test]
@@ -1816,13 +1992,14 @@ mod tests {
         assert_eq!(screen.prompt_state(), PromptState::Running);
         assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
         assert!(screen.mouse_sgr());
-        // A full-screen program's buffers do not carry them off either, but leaving it stops
-        // mouse reporting so the primary shell never receives pointer bytes.
+        // A full-screen program's buffers do not carry them off either, and neither do the mode
+        // changes it makes for itself: what the shell parked comes back when it exits.
         run(&mut screen, b"\x1b[?1049h");
         assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
-        run(&mut screen, b"\x1b[?1049l");
-        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
-        assert!(!screen.mouse_sgr());
+        run(&mut screen, b"\x1b[?1000l\x1b[?1049l");
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::AnyMotion);
+        assert!(screen.mouse_sgr());
+        assert!(screen.bracketed_paste_enabled());
         assert_eq!(screen.reported_cwd(), Some(Path::new("C:\\Work")));
         assert_eq!(screen.prompt_state(), PromptState::Running);
     }

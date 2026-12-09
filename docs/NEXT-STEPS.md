@@ -24,7 +24,7 @@ Vor weiteren Features oder größeren Umbauten im echten Windows-Alltag prüfen:
 
 ## 2. Technische Konsolidierung (nach dem Dogfooding)
 
-- [x] **`explorer/mod.rs` weiter modularisieren:** Von `12.971` auf `4.080` Zeilen reduziert und in 14 fokussierte Submodule (`operations`, `navigation`, `layout`, `settings`, `view_state`, `network`, `menus`, `dnd`, `preview`, `search`, `selection_ops`, `archives`, `recycle_bin`, `render`) aufgeteilt.
+- [x] **`explorer/mod.rs` weiter modularisieren:** Von `12.971` auf `4.386` Zeilen reduziert (`wc -l crates/onyx-ui-gpui/src/explorer/mod.rs`) und in 20 fokussierte Submodule aufgeteilt, in dieser Reihenfolge in `mod.rs` deklariert: `archives`, `batch_rename`, `dnd`, `folder_sizes`, `keybindings`, `layout`, `menus`, `navigation`, `network`, `operations`, `preview`, `recycle_bin`, `remote`, `render`, `search`, `selection_ops`, `settings`, `tags`, `terminal`, `view_state`.
 - [x] **Cold-Start & Binary-Größe zurück unter Zielwerte bringen:**
   - Cold-Start wieder unter `< 300 ms` gedrückt (`251,00 ms` Median bei `--new-window D:\Onyx`).
   - Release-Binary-Größe von `44,58 MB` auf `26,62 MB` reduziert (`opt-level = "s"` global + `opt-level = 3` für Core-/FS-/Search-/Operations-Crates) und Idle-`PrivateMemorySize64` auf `85,04 MB` gesenkt.

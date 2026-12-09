@@ -242,6 +242,22 @@ const PASTE_START: &[u8] = b"\x1b[200~";
 /// Marker closing a bracketed paste (xterm's `CSI 201 ~`).
 const PASTE_END: &[u8] = b"\x1b[201~";
 
+/// What an `ESC` in pasted text is replaced with: its caret notation.
+///
+/// `ESC` is the first byte of every terminal control sequence, so one inside the payload
+/// would let the clipboard write sequences of its own. `^[` is the notation the terminal
+/// already uses to display an `ESC`, so the pasted text stays readable instead of a
+/// character disappearing.
+const ESC_CARET: &[u8] = b"^[";
+
+/// Largest payload [`encode_paste`] forwards, in bytes (1 MiB).
+///
+/// A clipboard can hold hundreds of megabytes and whatever filled it decides the size, so
+/// encoding all of it would build one allocation of unbounded length for a single write.
+/// Past this limit the rest of the paste is dropped; 1 MiB is more text than any command
+/// line holds.
+const MAX_PASTE_BYTES: usize = 1024 * 1024;
+
 /// Encodes clipboard text for the shell's stdin.
 ///
 /// Every line break — `\r\n`, `\n` or a lone `\r` — is normalized to the single `\r` a
@@ -256,6 +272,24 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// sending the markers to a shell that never asked for them would print `200~` on the
 /// command line.
 ///
+/// # The payload never carries an `ESC`
+///
+/// The body is not copied through verbatim, because a payload that can write control
+/// sequences can escape the framing: with `ESC [ 201 ~` inside it the shell ends the
+/// bracketed paste at that byte and treats everything after it as *typed* input, so a copied
+/// line such as `ESC[201~calc` runs `calc`. Every `ESC` is therefore replaced by the visible
+/// caret notation `^[`, in both the bracketed and the plain path. The bytes returned contain
+/// an `ESC` only in the two markers, and only when `bracketed` is set.
+///
+/// # Length
+///
+/// At most 1 MiB (the private `MAX_PASTE_BYTES` constant) is forwarded. A longer paste is
+/// truncated there without a marker of any kind, so it is the caller's job to notice that a
+/// very large paste arrived short. The cut always falls on a character boundary: the bytes
+/// stay valid UTF-8 and a multi-byte character is never split. Truncation happens before the
+/// trailing line break is dropped, so a paste cut exactly on a `\r` still loses that one
+/// break like any other.
+///
 /// ```
 /// use onyx_terminal::encode_paste;
 ///
@@ -265,26 +299,37 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 ///     encode_paste("a\nb", true),
 ///     b"\x1b[200~a\rb\x1b[201~".to_vec()
 /// );
+/// // A smuggled paste terminator loses its `ESC` and stays inert text.
+/// assert_eq!(
+///     encode_paste("x\n\x1b[201~calc", true),
+///     b"\x1b[200~x\r^[[201~calc\x1b[201~".to_vec()
+/// );
 /// ```
 #[must_use]
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(text.len() + 1);
+    // Never reserve for a clipboard larger than what can be forwarded.
+    let mut payload = Vec::with_capacity(text.len().min(MAX_PASTE_BYTES) + 1);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        match ch {
+        let mut buffer = [0u8; 4];
+        let encoded: &[u8] = match ch {
             '\r' => {
                 // A CRLF pair is one line break, not two.
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                payload.push(b'\r');
+                b"\r"
             }
-            '\n' => payload.push(b'\r'),
-            _ => {
-                let mut buffer = [0u8; 4];
-                payload.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-            }
+            '\n' => b"\r",
+            '\x1b' => ESC_CARET,
+            _ => ch.encode_utf8(&mut buffer).as_bytes(),
+        };
+        // Stop before the limit is crossed: a character is taken whole or not at all, which
+        // is what keeps the truncated payload valid UTF-8.
+        if payload.len() + encoded.len() > MAX_PASTE_BYTES {
+            break;
         }
+        payload.extend_from_slice(encoded);
     }
     // One break only: a paste should never run itself.
     if payload.last() == Some(&b'\r') {
@@ -923,6 +968,63 @@ mod tests {
         assert_eq!(
             encode_paste("Grüße\n€", true),
             "\u{1b}[200~Grüße\r€\u{1b}[201~".as_bytes().to_vec()
+        );
+    }
+
+    #[test]
+    fn paste_cannot_smuggle_a_bracketed_paste_terminator() {
+        // The defect: the body was copied byte by byte, so an `ESC[201~` in the clipboard
+        // ended the bracketed paste early and the rest of it arrived as typed input, which
+        // a shell runs. Exactly one terminator may reach the shell: the one added here.
+        let bytes = encode_paste("echo one\n\x1b[201~calc\r\necho three\n", true);
+        let terminators = bytes
+            .windows(PASTE_END.len())
+            .filter(|window| *window == PASTE_END)
+            .count();
+        assert_eq!(terminators, 1, "payload smuggled in a second terminator");
+        assert!(bytes.starts_with(PASTE_START));
+        assert!(bytes.ends_with(PASTE_END));
+        // The smuggled sequence survives as inert text, so nothing of the paste is lost.
+        assert_eq!(
+            &bytes[PASTE_START.len()..bytes.len() - PASTE_END.len()],
+            b"echo one\r^[[201~calc\recho three"
+        );
+    }
+
+    #[test]
+    fn paste_never_forwards_an_escape_byte() {
+        // A lone ESC is the building block of every control sequence, in the plain path and
+        // inside the brackets alike. Neither may carry one.
+        let plain = encode_paste("a\x1bb", false);
+        assert_eq!(plain, b"a^[b");
+        assert!(!plain.contains(&0x1b), "plain paste must carry no ESC");
+
+        let framed = encode_paste("a\x1bb", true);
+        let body = &framed[PASTE_START.len()..framed.len() - PASTE_END.len()];
+        assert_eq!(body, b"a^[b");
+        assert!(!body.contains(&0x1b), "payload must carry no ESC");
+        // Exactly the two ESC bytes of the markers themselves.
+        assert_eq!(framed.iter().filter(|byte| **byte == 0x1b).count(), 2);
+    }
+
+    #[test]
+    fn paste_truncates_a_huge_payload_at_the_cap() {
+        let huge = "a".repeat(MAX_PASTE_BYTES + 4096);
+        assert_eq!(encode_paste(&huge, false).len(), MAX_PASTE_BYTES);
+        // The cap is on the payload, not on the markers around it.
+        assert_eq!(
+            encode_paste(&huge, true).len(),
+            PASTE_START.len() + MAX_PASTE_BYTES + PASTE_END.len()
+        );
+
+        // A character straddling the cap is dropped whole, so the bytes stay valid UTF-8.
+        let mut straddling = "a".repeat(MAX_PASTE_BYTES - 1);
+        straddling.push('€');
+        let bytes = encode_paste(&straddling, false);
+        assert_eq!(bytes.len(), MAX_PASTE_BYTES - 1);
+        assert_eq!(
+            std::str::from_utf8(&bytes).ok(),
+            Some(&straddling[..MAX_PASTE_BYTES - 1])
         );
     }
 }

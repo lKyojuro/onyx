@@ -380,6 +380,11 @@ pub struct Cursor {
 }
 
 /// Primary buffer saved while the alternate screen is active.
+///
+/// Everything a full-screen program must not take with it when it exits is parked here and put
+/// back on leave: the cells, the cursor, the margins, the wrap flag, and the input modes the
+/// shell set *before* the program started — bracketed paste and mouse reporting belong to the
+/// shell's prompt, not to the program that borrowed the screen.
 #[derive(Debug)]
 struct PrimaryBuffer {
     cells: Vec<Cell>,
@@ -389,6 +394,9 @@ struct PrimaryBuffer {
     scroll_top: u16,
     scroll_bottom: u16,
     pending_wrap: bool,
+    bracketed_paste: bool,
+    mouse_protocol: MouseProtocol,
+    mouse_sgr: bool,
 }
 
 impl PrimaryBuffer {
@@ -571,9 +579,10 @@ impl Screen {
     /// command. When it is `false` the marker bytes must not be sent: a shell that never
     /// asked for them would print `200~` on its command line.
     ///
-    /// The flag starts `false`, follows DECSET/DECRST `?2004`, and is cleared by RIS and by
-    /// leaving the alternate screen, so a full-screen program that dies without resetting the
-    /// mode cannot leave paste in a state the primary shell never asked for.
+    /// The flag starts `false` and follows DECSET/DECRST `?2004`. It is cleared by RIS, and it
+    /// travels with the primary buffer across a full-screen program: a program that leaves it
+    /// alone gives back the value the shell set, and one that changed it inside its own buffer
+    /// loses that change when it exits.
     #[must_use]
     pub fn bracketed_paste_enabled(&self) -> bool {
         self.bracketed_paste
@@ -588,9 +597,10 @@ impl Screen {
     /// when [`Screen::mouse_sgr`] is set. Whether the protocol reports motion is what tells the
     /// UI to also feed pointer movement; see [`MouseProtocol`].
     ///
-    /// The mode is *not* cleared by writing text, by a resize or by scrolling. It is cleared by
-    /// RIS and by leaving the alternate screen, so a full-screen program that dies without its
-    /// own DECRST cannot leave the primary shell receiving mouse bytes it never asked for.
+    /// The mode is *not* cleared by writing text, by a resize or by scrolling, and it is not
+    /// cleared by leaving the alternate screen either: it is parked with the primary buffer, so a
+    /// full-screen program that dies without its own DECRST cannot take the shell's reporting
+    /// away, and one that turned reporting on invisibly cannot leave it behind. RIS clears it.
     #[must_use]
     pub fn mouse_protocol(&self) -> MouseProtocol {
         self.mouse_protocol
@@ -622,11 +632,12 @@ impl Screen {
     /// The working directory the shell reported through OSC 7, or `None` while it has not
     /// reported one.
     ///
-    /// The path is already in Windows form: a drive letter when the shell reported one
-    /// (`C:\Users\me`), backslash separators, and `%XX` escapes decoded. A shell that reports a
-    /// path without a drive (`\etc`) gives a root-relative path, which is what the shell meant.
-    /// The UI shows this value in the panel header instead of the folder it remembers, and
-    /// clears its own guess only when a value arrives.
+    /// The path is already in Windows form: a drive letter, backslash separators, and `%XX`
+    /// escapes decoded, e.g. `C:\Users\me`. Only a drive-qualified path is ever accepted — a
+    /// report on another machine's share (`file://host/share`) or one without a drive letter
+    /// (`file:///etc`) is not something this terminal can turn into a local directory, so such a
+    /// report leaves the previous value in place. The UI shows this value in the panel header
+    /// instead of the folder it remembers, and clears its own guess only when a value arrives.
     #[must_use]
     pub fn reported_cwd(&self) -> Option<&Path> {
         self.reported_cwd.as_deref()
@@ -867,13 +878,15 @@ impl Screen {
 
     /// Moves the cursor down one row, scrolling the region when it leaves the bottom margin.
     ///
-    /// A line that leaves the top of the viewport (not just of a sub-region) is handed to
-    /// scrollback, unless the alternate screen is active.
+    /// A line that leaves the top of the *screen* is handed to scrollback, unless the alternate
+    /// screen is active. Only a region that reaches the last row can do that: a program that
+    /// boxed itself in with DECSTBM (`ESC[1;3r` on a tall screen) scrolls inside its own region
+    /// and nothing has been scrolled past, so its rows must not become history.
     pub(crate) fn cursor_mut_line_feed(&mut self) {
         self.pending_wrap = false;
         self.scroll_offset = 0;
         if self.cursor.row == self.scroll_bottom {
-            let into_history = self.scroll_top == 0 && !self.alternate;
+            let into_history = self.region_reaches_the_bottom();
             self.scroll_rows_up(
                 self.scroll_top,
                 self.scroll_bottom,
@@ -915,9 +928,24 @@ impl Screen {
         self.scroll_bottom = self.rows - 1;
     }
 
+    /// Whether the scrolling region starts at the top row and ends on the last row.
+    ///
+    /// That is the only shape in which a row leaving the top of the region also leaves the
+    /// screen, i.e. becomes a scrollback line; see [`Screen::scroll_rows_up`]. A partial region
+    /// (`ESC[1;3r` on a six-row screen) is a box a program scrolls inside, and a row that leaves
+    /// its top is simply overwritten. The alternate screen never feeds history either: a
+    /// full-screen program owns its buffer and a line of it is not output the user scrolled
+    /// past.
+    fn region_reaches_the_bottom(&self) -> bool {
+        self.scroll_top == 0 && self.scroll_bottom + 1 >= self.rows && !self.alternate
+    }
+
     /// Scrolls the current region up by `lines`, the way SU does.
+    ///
+    /// The rule for history is the same as on a line feed: only a region that reaches the last
+    /// row pushes its top rows into scrollback, because only then have they left the screen.
     pub(crate) fn scroll_region_up(&mut self, lines: u16) {
-        let into_history = self.scroll_top == 0 && !self.alternate;
+        let into_history = self.region_reaches_the_bottom();
         self.scroll_rows_up(
             self.scroll_top,
             self.scroll_bottom,
@@ -1125,12 +1153,13 @@ impl Screen {
 
     /// Enters the alternate screen buffer (private modes 47, 1047 and 1049).
     ///
-    /// Kept deliberately simple: the primary buffer, its cursor position, its margins and its
-    /// wrap flags are parked while a blank alternate buffer is shown, and nothing written to
-    /// the alternate buffer reaches scrollback. Leaving restores the primary buffer exactly.
-    /// The cursor's visibility and shape are *not* parked, so DECSET/DECRST 25 and DECSCUSR
-    /// keep working across the switch. Nested enters are ignored; a leave without a matching
-    /// enter is a no-op.
+    /// Kept deliberately simple: the primary buffer, its cursor position, its margins, its wrap
+    /// flags and the input modes the shell asked for — bracketed paste and mouse reporting — are
+    /// parked while a blank alternate buffer is shown, and nothing written to the alternate
+    /// buffer reaches scrollback. Leaving restores the primary buffer exactly. The cursor's
+    /// visibility and shape are *not* parked, so DECSET/DECRST 25 and DECSCUSR keep working
+    /// across the switch. Nested enters are ignored; a leave without a matching enter is a
+    /// no-op.
     pub(crate) fn enter_alternate(&mut self) {
         if self.alternate {
             return;
@@ -1143,6 +1172,9 @@ impl Screen {
             scroll_top: self.scroll_top,
             scroll_bottom: self.scroll_bottom,
             pending_wrap: self.pending_wrap,
+            bracketed_paste: self.bracketed_paste,
+            mouse_protocol: self.mouse_protocol,
+            mouse_sgr: self.mouse_sgr,
         });
         self.alternate = true;
         self.cells = vec![Cell::default(); usize::from(self.cols) * usize::from(self.rows)];
@@ -1156,30 +1188,41 @@ impl Screen {
 
     /// Leaves the alternate screen buffer and restores the primary one.
     ///
-    /// Bracketed paste goes back to `false`: full-screen programs are the ones that switch
-    /// buffers, and one that exits without sending `CSI ? 2004 l` would otherwise leave the
-    /// primary shell with a paste mode it never requested. The mouse protocol and its encoding
-    /// are cleared for the same reason and with a worse consequence: reporting that outlives
-    /// the program sends pointer bytes to a shell that prints them as garbage at its prompt.
-    /// The prompt state and the reported directory are kept — they describe the shell, which
-    /// is still the same shell after a full-screen program ran and exited.
+    /// Bracketed paste, the mouse protocol and its encoding come back exactly as they were when
+    /// the alternate screen was entered. That is what the shell needs: it turns paste mode and
+    /// mouse reporting on at its prompt and expects to still have them afterwards, so a paste
+    /// after `vim` exits is still one bracketed paste, and a click still becomes a report instead
+    /// of a selection. A mode the full-screen program set *inside* its own buffer is dropped with
+    /// that buffer, which is the other half of the same rule: the program cannot leave anything
+    /// behind for a shell that never asked for it. RIS ([`Screen::full_reset`]) still clears all
+    /// three. The prompt state and the reported directory are kept either way — they describe
+    /// the shell, which is still the same shell after a full-screen program ran and exited.
     pub(crate) fn leave_alternate(&mut self) {
         if !self.alternate {
             return;
         }
         self.alternate = false;
-        self.bracketed_paste = false;
-        self.mouse_protocol = MouseProtocol::Off;
-        self.mouse_sgr = false;
         self.scroll_offset = 0;
-        if let Some(primary) = self.primary.take() {
-            self.cells = primary.cells;
-            self.wraps = primary.wraps;
-            self.cursor.row = primary.row.min(self.rows - 1);
-            self.cursor.col = primary.col.min(self.cols - 1);
-            self.scroll_top = primary.scroll_top.min(self.rows - 1);
-            self.scroll_bottom = primary.scroll_bottom.min(self.rows - 1);
-            self.pending_wrap = primary.pending_wrap;
+        match self.primary.take() {
+            Some(primary) => {
+                self.cells = primary.cells;
+                self.wraps = primary.wraps;
+                self.cursor.row = primary.row.min(self.rows - 1);
+                self.cursor.col = primary.col.min(self.cols - 1);
+                self.scroll_top = primary.scroll_top.min(self.rows - 1);
+                self.scroll_bottom = primary.scroll_bottom.min(self.rows - 1);
+                self.pending_wrap = primary.pending_wrap;
+                self.bracketed_paste = primary.bracketed_paste;
+                self.mouse_protocol = primary.mouse_protocol;
+                self.mouse_sgr = primary.mouse_sgr;
+            }
+            // Unreachable: `enter_alternate` always parks a buffer. Clearing the modes is still
+            // the safe guess, because they are the ones that send bytes to the shell.
+            None => {
+                self.bracketed_paste = false;
+                self.mouse_protocol = MouseProtocol::Off;
+                self.mouse_sgr = false;
+            }
         }
     }
 
@@ -2658,21 +2701,109 @@ mod tests {
         assert_eq!(screen.scrollback_len(), 0);
     }
 
+    /// Replaces `bracketed_paste_starts_off_and_survives_a_buffer_switch_until_reset`, which
+    /// asserted that leaving the alternate screen wipes paste mode — the F2d defect. The mode is
+    /// parked with the primary buffer instead, and RIS is what clears it.
     #[test]
-    fn bracketed_paste_starts_off_and_survives_a_buffer_switch_until_reset() {
+    fn process_modes_are_parked_with_the_primary_buffer_until_reset() {
         let mut screen = Screen::new(4, 1);
         assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+
+        // The shell sets them at its prompt, before any full-screen program runs.
         screen.set_bracketed_paste(true);
+        screen.set_mouse_protocol(MouseProtocol::Button);
+        screen.set_mouse_sgr(true);
+        screen.enter_alternate();
+
+        // A program changes them for its own buffer; leaving restores the shell's values.
+        screen.set_bracketed_paste(false);
+        screen.set_mouse_protocol(MouseProtocol::AnyMotion);
+        screen.set_mouse_sgr(false);
+        screen.leave_alternate();
         assert!(screen.bracketed_paste_enabled());
-        // A plain RIS wipes the mode along with everything else.
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+
+        // A program that leaves them alone gives back exactly what it was handed.
+        screen.enter_alternate();
+        screen.leave_alternate();
+        assert!(screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Button);
+        assert!(screen.mouse_sgr());
+
+        // RIS wipes all three, and the parked copy with them.
         screen.full_reset();
         assert!(!screen.bracketed_paste_enabled());
-        // Leaving the alternate screen drops it, so a crashed TUI cannot keep it on.
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+    }
+
+    #[test]
+    fn ris_inside_the_alternate_screen_leaves_nothing_to_restore() {
+        let mut screen = Screen::new(4, 1);
         screen.set_bracketed_paste(true);
+        screen.set_mouse_protocol(MouseProtocol::X10);
+        screen.set_mouse_sgr(true);
         screen.enter_alternate();
-        assert!(screen.bracketed_paste_enabled());
+        screen.full_reset();
+        assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
         screen.leave_alternate();
         assert!(!screen.bracketed_paste_enabled());
+        assert_eq!(screen.mouse_protocol(), MouseProtocol::Off);
+        assert!(!screen.mouse_sgr());
+    }
+
+    /// F2c: a region that does not reach the last row is a box the program scrolls inside, so a
+    /// row leaving its top must not appear in the scrollback. A full-screen region still does.
+    #[test]
+    fn a_scroll_region_above_the_last_row_keeps_history_clean() {
+        let mut screen = Screen::new(3, 6);
+        // `ESC[1;3r`: rows 0 to 2 scroll, rows 3 to 5 hold the rest of the program's frame.
+        screen.set_scroll_region(0, 2);
+        screen.cursor_mut_set_position(2, 0);
+        screen.put_cell(Cell::blank('a'));
+        screen.cursor_mut_line_feed();
+        assert_eq!(screen.scrollback_len(), 0);
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!(text(&screen, 1), "a");
+        assert_eq!(text(&screen, 2), "");
+
+        // SU inside the same region does not push either.
+        screen.put_cell(Cell::blank('b'));
+        screen.scroll_region_up(1);
+        assert_eq!(screen.scrollback_len(), 0);
+
+        // A region that ends on the last row is the screen itself: its top row has been scrolled
+        // past, so it becomes history.
+        screen.reset_scroll_region();
+        screen.cursor_mut_set_position(5, 0);
+        screen.put_cell(Cell::blank('z'));
+        screen.cursor_mut_line_feed();
+        assert_eq!(screen.scrollback_len(), 1);
+        assert_eq!(history_text(&screen, 0), "a");
+    }
+
+    /// The partial-retention rule under pressure: scrolling a sub-region many times keeps the
+    /// history at exactly what a full-screen region produced.
+    #[test]
+    fn sub_region_scrolling_never_grows_the_history() {
+        let mut screen = Screen::new(4, 6);
+        screen.set_scroll_region(1, 3);
+        for index in 0..20 {
+            screen.cursor_mut_set_position(3, 0);
+            for ch in format!("{index:02}").chars() {
+                screen.put_cell(Cell::blank(ch));
+            }
+            screen.cursor_mut_line_feed();
+        }
+        assert_eq!(screen.scrollback_len(), 0);
+        // The region still scrolled: the newest line sits one row above its bottom margin,
+        // because the last line feed pushed it there.
+        assert_eq!(text(&screen, 2), "19");
     }
 
     #[test]

@@ -20,10 +20,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # The compiler version lives in `rust-toolchain.toml` (currently 1.96.1, the version the tree
+      # is built and measured with; `rust-version = "1.95"` in Cargo.toml is the minimum). The
+      # runner ships rustup, which reads that file, installs the channel and uses its
+      # `components = ["rustfmt", "clippy"]`, so CI and a local checkout compile with the same
+      # rustc instead of whatever `stable` happens to be that week.
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup show
+          rustc --version
+          rustfmt --version
+          cargo --version
+          cargo clippy --version
 
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
@@ -36,6 +44,18 @@ jobs:
 
       - name: Run unit & integration tests
         run: cargo test --locked --workspace
+
+      # `cargo test --workspace` above never runs `#[ignore]`d tests, and the ignored ones are the
+      # tests that start a real shell through ConPTY: PowerShell and cmd.exe sessions in
+      # `crates/onyx-terminal` (`src/session.rs` and `tests/pty_smoke.rs`) and the pty smoke test in
+      # `crates/onyx-windows/src/conpty.rs`. They are their own steps so a failure is attributed to
+      # the process/ConPTY layer rather than to the unit-test suite, and so the ignored set is never
+      # silently skipped. `--ignored` runs only those tests.
+      - name: Run ignored ConPTY tests (onyx-terminal)
+        run: cargo test --locked -p onyx-terminal -- --ignored
+
+      - name: Run ignored ConPTY tests (onyx-windows)
+        run: cargo test --locked -p onyx-windows -- --ignored
 
       - name: Build release binaries
         run: cargo build --locked --release --bin onyx --bin onyx-launch

@@ -5,11 +5,39 @@
 | Metric | Target | Notes |
 |---|---|---|
 | Cold startup | < 300 ms | Measured from `CreateProcess` to first frame / main window ready on release binary |
-| Idle memory usage | < 50 MB | Stretch target; working set after opening default Home/Documents directory |
-| UI frame rate | 60–120 FPS | GPU-accelerated FemtoVG renderer on Windows 11 |
-| Directory scalability | 100,000+ entries | Virtualized `ListView`, streaming batches, Rayon sorting |
-| Executable size | < 20 MB | Release profile with `fat` LTO, `opt-level = "s"`, `codegen-units = 1`, and symbol stripping |
-| Idle CPU usage | Near zero | Event-driven UI + debounced OS directory watchers |
+| Idle memory usage | < 50 MB | Stretch target; working set after opening default Home/Documents directory. Judged against the **post-trim** figure (`17.36 MB`); the **pre-trim** figure is `91.76 MB` — both conditions in [Idle memory: pre-trim and post-trim working set](#idle-memory-pre-trim-and-post-trim-working-set) |
+| UI frame rate | 60–120 FPS | Target only, **unmeasured**: frames are produced by GPUI `gpui-fast` on DirectX 11 (`gpui-kit` `0.11.0`; FemtoVG/Slint is retired, [ADR 0004](decisions/0004-gpui-main-ui.md)), and no script or test in this repository measures the UI's frame rate |
+| Directory scalability | 100,000+ entries | Only the visible rows are built each frame (`components/smooth_scroll.rs::visible_rows`: the visible range plus 2 overscan rows, inside a spacer of the full content height), enumeration streams batches (`FsEngine::enumerate_dir_batched`), and sorting is Rayon-parallel (`onyx-fs/src/engine.rs`, `par_sort_by`). Measured on the 5700X3D host of the benchmark table below (optimized column): `118.74 ms` to enumerate and sort 100,000 files, `9.24–10.12 ms` to the first batched rows |
+| Executable size | < 20 MB | **Missed** — measured `26.62 MB` (`27,908,608` bytes) on the 2026-12-07 `release` build (`fat` LTO, `opt-level = "s"`, `codegen-units = 1`, stripped; see the size table below). Only the retired Slint build met this target (`16.17 MB`, Legacy Baseline section) |
+| Idle CPU usage | Near zero | **Unmeasured** — no instrument: `scripts/measure-perf.ps1` samples executable size, `--smoke-test` latency, startup-to-window-ready, `WorkingSet64` and `PrivateMemorySize64`, but no CPU time, so "near zero" has no measured value. Design intent: event-driven UI plus debounced `notify` directory watchers |
+
+## Idle memory: pre-trim and post-trim working set
+
+"Idle memory" has been quoted two ways in this repository. Both numbers are `WorkingSet64` of
+`onyx.exe`, sampled 4 s after the GUI window became ready; they describe two different points of the
+idle-memory strategy, not two opinions about the same measurement:
+
+| Condition | `WorkingSet64` (4 s idle) | Where the figure comes from |
+|---|---:|---|
+| **Pre-trim** — DX11/GPUI/font pages kept resident so a warm tray restore is instant | `91.76 MB` | 2026-12-07 `release` build, "Modularization & Cold-Start / Size Tuning" table below |
+| **Post-trim** — after `SetProcessWorkingSetSize` empties the reclaimable working set | `17.36 MB` (`18,206,720` bytes) | 2026-12-02 `release` build, "Phase 8 v1.0 Feature & Working-Set Trim Release" table below |
+
+Each figure is a single measurement from the build named in its row, so the pair is **not** a
+before/after pair from one run: do not subtract them, and do not compare them across builds.
+
+Which path produces which number, in the code as it stands:
+
+- `trim_process_working_set` (`onyx-windows/src/window_state.rs`, the `SetProcessWorkingSetSize`
+  call) is invoked only from the aggressive branch of `trim_idle_memory`
+  (`crates/onyx-ui-gpui/src/explorer/folder_sizes.rs`), and that branch is reachable through the
+  palette command **Trim Idle Memory** (`id: "trim-memory"`,
+  `crates/onyx-ui-gpui/src/components/command_palette.rs`). That is the path the post-trim figure
+  describes.
+- The automatic trims — 2 s after startup and when hiding to the tray while
+  `keep_running_in_background` is set (`crates/onyx-ui-gpui/src/explorer/mod.rs`) — call
+  `trim_idle_memory(false, …)`. That path shrinks the SQLite page caches (`PRAGMA shrink_memory` in
+  `onyx-cache` and `onyx-search`) and deliberately keeps thumbnails, icons and GPU/font pages, so
+  the pre-trim figure is the one the automatic path leaves behind.
 
 ## Onyx vs. RustyFiles Benchmark Suite (100k Files / 10k Copy / 10k ZIP / Search)
 

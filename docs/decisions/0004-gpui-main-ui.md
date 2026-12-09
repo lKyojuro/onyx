@@ -17,7 +17,7 @@ To evaluate a lighter DirectX 11 alternative without disturbing the 8 UI-free co
 | 3s Idle WorkingSet64 | `269.43 MB` | `67.37 MB` | **`-75.0%`** |
 | 3s Idle PrivateMemory64 | `455.86 MB` | `66.88 MB` | **`-85.3%`** |
 
-Feature parity (indexed search via `onyx-search`, OLE drag-out with drag image, accessibility roles/labels, 31-command palette, Recycle Bin shell namespace view, dual-pane, preview, settings, archives) was verified in the GPUI crate.
+Feature parity (indexed search via `onyx-search`, OLE drag-out with drag image, accessibility roles/labels, a command palette of 85 entries — the `COMMANDS` array in `crates/onyx-ui-gpui/src/components/command_palette.rs`, Recycle Bin shell namespace view, dual-pane, preview, settings, archives) was verified in the GPUI crate.
 
 ## Decision
 - Promote `crates/onyx-ui-gpui` into the root Cargo workspace as the sole primary UI crate producing the `onyx` binary (`onyx.exe`).
