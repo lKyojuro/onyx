@@ -10,6 +10,8 @@
 //! - [`session::TerminalSession`]: shell process, reader thread, parser wiring.
 //! - [`grid::Screen`]: cells, cursor, scrollback; the UI reads this.
 //! - [`input::encode_key`]: maps a keystroke to the bytes a VT expects on stdin.
+//! - [`input::encode_paste`]: frames clipboard text, with bracketed-paste markers when the
+//!   shell asked for them through [`grid::Screen::bracketed_paste_enabled`].
 
 pub mod grid;
 pub mod input;
@@ -17,6 +19,6 @@ mod session;
 pub mod vt;
 
 pub use grid::{Cell, Color, Cursor, CursorShape, DEFAULT_SCROLLBACK_LINES, Screen, palette_color};
-pub use input::{KeyMods, encode_key};
+pub use input::{KeyMods, encode_key, encode_paste};
 pub use session::{ShellKind, TerminalSession, TerminalSize};
 pub use vt::Parser;

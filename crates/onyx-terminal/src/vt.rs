@@ -12,7 +12,8 @@
 //! - CSI with parameters, sub-parameters and intermediates: CUU, CUD, CUF, CUB, CNL, CPL,
 //!   CHA, VPA, CUP, HVP, ED, EL, ECH, ICH, DCH, IL, DL, SU, SD, DECSTBM, SGR, DECSCUSR,
 //!   SCOSC/SCORC (`CSI s` / `CSI u`) and DECSET/DECRST for the private modes `?25`
-//!   (cursor visible) and `?47`/`?1047`/`?1049` (alternate screen) plus `?1048`.
+//!   (cursor visible), `?47`/`?1047`/`?1049` (alternate screen) plus `?1048`, and `?2004`
+//!   (bracketed paste, read back through [`Screen::bracketed_paste_enabled`]).
 //! - OSC for the window title (codes 0 and 2), terminated by BEL or ST.
 //! - ESC sequences DECSC, DECRC, IND, NEL, RI and RIS.
 //!
@@ -23,8 +24,9 @@
 //! - Device queries are never answered (`DSR`, `DA`, `DECRQM`, window ops): the parser has
 //!   no write path to the shell, and answering from here would need a channel the session
 //!   owns. The shells Onyx runs (cmd, PowerShell) do not need them to start.
-//! - No origin mode (`?6`), so CUP is always absolute; no insert mode, no bracketed
-//!   paste, no mouse reporting, no sixel, no reflow.
+//! - No origin mode (`?6`), so CUP is always absolute; no insert mode, no mouse reporting,
+//!   no sixel, no reflow. Bracketed paste (`?2004`) is *reported* but never sent: the
+//!   marker bytes come from [`crate::input::encode_paste`] when the UI pastes.
 //! - No charset designators (ESC `(B` and friends are consumed and ignored), no keypad
 //!   modes, no tab-stop setting, no double-width/height lines.
 //! - Unknown or malformed sequences are consumed up to and including their final byte and
@@ -555,6 +557,7 @@ impl Parser {
         for mode in modes {
             match mode {
                 25 => screen.set_cursor_visible(enabled),
+                2004 => screen.set_bracketed_paste(enabled),
                 47 | 1047 | 1049 => {
                     if enabled {
                         screen.enter_alternate();
@@ -569,7 +572,7 @@ impl Parser {
                         self.restore_cursor(screen);
                     }
                 }
-                // Cursor keys, wrap, insert, mouse and paste modes are not honoured.
+                // Cursor keys, wrap, insert and mouse modes are not honoured.
                 _ => {}
             }
         }
@@ -1053,6 +1056,85 @@ mod tests {
         run(&mut screen, b"\x1b[?25h");
         assert!(screen.cursor().visible);
         assert_eq!(text(&screen, 0), "");
+    }
+
+    #[test]
+    fn bracketed_paste_mode_follows_decset_and_decrst() {
+        let mut screen = Screen::new(10, 2);
+        // Off until the shell asks for it.
+        assert!(!screen.bracketed_paste_enabled());
+        run(&mut screen, b"\x1b[?2004h");
+        assert!(screen.bracketed_paste_enabled());
+        run(&mut screen, b"\x1b[?2004l");
+        assert!(!screen.bracketed_paste_enabled());
+        // The parameter list form works too, and neighbouring modes stay independent.
+        run(&mut screen, b"\x1b[?25;2004h");
+        assert!(screen.cursor().visible);
+        assert!(screen.bracketed_paste_enabled());
+        // Reset without a parameter runs the same code path.
+        run(&mut screen, b"\x1b[?2004;25l");
+        assert!(!screen.bracketed_paste_enabled());
+        assert!(!screen.cursor().visible);
+        run(&mut screen, b"\x1b[?25h");
+        assert!(screen.cursor().visible);
+        // A neighbouring private mode must not enable paste.
+        run(&mut screen, b"\x1b[?2005h\x1b[?1000h");
+        assert!(!screen.bracketed_paste_enabled());
+    }
+
+    #[test]
+    fn bracketed_paste_mode_does_not_leak_into_other_state() {
+        let mut screen = Screen::new(10, 2);
+        run(&mut screen, b"\x1b[?2004hX");
+        // The sequence is consumed whole: no stray digits or `~`, pen untouched.
+        assert_eq!(text(&screen, 0), "X");
+        assert_eq!(screen.row(0)[0], Cell::blank('X'));
+        assert_eq!(screen.cursor().col, 1);
+        assert_eq!(screen.title(), "");
+        run(&mut screen, b"\x1b[?2004lY");
+        assert_eq!(text(&screen, 0), "XY");
+        // `CSI ? 2004` without a final byte is still pending, not a mode change; the next
+        // byte terminates the sequence as an unknown final byte and is dropped with it.
+        run(&mut screen, b"\x1b[?2004Z!");
+        assert_eq!(text(&screen, 0), "XY!");
+        assert!(!screen.bracketed_paste_enabled());
+    }
+
+    #[test]
+    fn bracketed_paste_mode_split_across_advances() {
+        let mut parser = Parser::new();
+        let mut screen = Screen::new(10, 1);
+        // Byte by byte: the mode flips on the final byte only.
+        for byte in b"\x1b[?2004h" {
+            assert!(!screen.bracketed_paste_enabled());
+            parser.advance(&mut screen, &[*byte]);
+        }
+        assert!(screen.bracketed_paste_enabled());
+        for byte in b"\x1b[?2004l" {
+            assert!(screen.bracketed_paste_enabled());
+            parser.advance(&mut screen, &[*byte]);
+        }
+        assert!(!screen.bracketed_paste_enabled());
+        // The split sequence left nothing on the grid and moved no cursor.
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!((screen.cursor().row, screen.cursor().col), (0, 0));
+        // A CRLF-separated pair of calls behaves like one, and text still lands.
+        parser.advance(&mut screen, b"\x1b[?2004");
+        parser.advance(&mut screen, b"hok");
+        assert!(screen.bracketed_paste_enabled());
+        assert_eq!(text(&screen, 0), "ok");
+    }
+
+    #[test]
+    fn bracketed_paste_is_cleared_by_ris_and_leaving_the_alternate_screen() {
+        let mut screen = Screen::new(10, 2);
+        run(&mut screen, b"\x1b[?2004h\x1bc");
+        assert!(!screen.bracketed_paste_enabled());
+        // A full-screen program that exits without its own DECRST cannot leave paste on.
+        run(&mut screen, b"\x1b[?2004h\x1b[?1049h");
+        assert!(screen.bracketed_paste_enabled());
+        run(&mut screen, b"\x1b[?1049l");
+        assert!(!screen.bracketed_paste_enabled());
     }
 
     #[test]

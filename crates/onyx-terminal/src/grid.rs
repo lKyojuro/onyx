@@ -131,6 +131,8 @@ pub struct Screen {
     scroll_offset: usize,
     cursor: Cursor,
     title: String,
+    /// Whether the shell asked for bracketed paste (private mode 2004).
+    bracketed_paste: bool,
     /// Whether the alternate screen buffer is showing.
     alternate: bool,
     /// Primary buffer parked while `alternate` is set.
@@ -161,6 +163,7 @@ impl Screen {
                 ..Cursor::default()
             },
             title: String::new(),
+            bracketed_paste: false,
             alternate: false,
             primary: None,
             pending_wrap: false,
@@ -219,6 +222,23 @@ impl Screen {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Whether the shell asked for bracketed paste (`CSI ? 2004 h`) and has not turned it
+    /// off again.
+    ///
+    /// When this is `true`, the UI must wrap pasted text with
+    /// [`encode_paste`](crate::input::encode_paste) so the shell receives one paste event
+    /// instead of one line feed per line, which would run a multi-line paste command by
+    /// command. When it is `false` the marker bytes must not be sent: a shell that never
+    /// asked for them would print `200~` on its command line.
+    ///
+    /// The flag starts `false`, follows DECSET/DECRST `?2004`, and is cleared by RIS and by
+    /// leaving the alternate screen, so a full-screen program that dies without resetting
+    /// the mode cannot leave paste in a state the primary shell never asked for.
+    #[must_use]
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.bracketed_paste
     }
 
     /// Number of lines held in scrollback, capped by the scrollback limit.
@@ -636,6 +656,11 @@ impl Screen {
         self.title.push_str(title);
     }
 
+    /// Enables or disables bracketed paste (private mode 2004).
+    pub(crate) fn set_bracketed_paste(&mut self, enabled: bool) {
+        self.bracketed_paste = enabled;
+    }
+
     /// Enters the alternate screen buffer (private modes 47, 1047 and 1049).
     ///
     /// Kept deliberately simple: the primary buffer, its cursor position and its margins
@@ -666,11 +691,16 @@ impl Screen {
     }
 
     /// Leaves the alternate screen buffer and restores the primary one.
+    ///
+    /// Bracketed paste goes back to `false`: full-screen programs are the ones that switch
+    /// buffers, and one that exits without sending `CSI ? 2004 l` would otherwise leave the
+    /// primary shell with a paste mode it never requested.
     pub(crate) fn leave_alternate(&mut self) {
         if !self.alternate {
             return;
         }
         self.alternate = false;
+        self.bracketed_paste = false;
         self.scroll_offset = 0;
         if let Some(primary) = self.primary.take() {
             self.cells = primary.cells;
@@ -686,6 +716,7 @@ impl Screen {
     pub(crate) fn full_reset(&mut self) {
         self.alternate = false;
         self.primary = None;
+        self.bracketed_paste = false;
         self.scrollback.clear();
         self.scroll_offset = 0;
         self.cells = vec![Cell::default(); usize::from(self.cols) * usize::from(self.rows)];
@@ -1113,6 +1144,23 @@ mod tests {
         assert_eq!(text(&screen, 3), "bot");
         assert_eq!(text(&screen, 2), "");
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn bracketed_paste_starts_off_and_survives_a_buffer_switch_until_reset() {
+        let mut screen = Screen::new(4, 1);
+        assert!(!screen.bracketed_paste_enabled());
+        screen.set_bracketed_paste(true);
+        assert!(screen.bracketed_paste_enabled());
+        // A plain RIS wipes the mode along with everything else.
+        screen.full_reset();
+        assert!(!screen.bracketed_paste_enabled());
+        // Leaving the alternate screen drops it, so a crashed TUI cannot keep it on.
+        screen.set_bracketed_paste(true);
+        screen.enter_alternate();
+        assert!(screen.bracketed_paste_enabled());
+        screen.leave_alternate();
+        assert!(!screen.bracketed_paste_enabled());
     }
 
     #[test]

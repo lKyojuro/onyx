@@ -1,5 +1,6 @@
 //! Embedded terminal panel: session lifecycle, grid measurement, output wake loop, input
-//! routing, dock placement, follow-the-folder `cd` writes and session persistence.
+//! routing, selection and clipboard, the panel's own context menu, dock placement,
+//! follow-the-folder `cd` writes and session persistence.
 //!
 //! Cost model: nothing here runs until the panel is opened. Opening spawns the pseudo console
 //! once ([`OnyxExplorer::ensure_terminal_session`]), starts a 25 ms generation poll that only
@@ -25,8 +26,13 @@
 //! and quiet.
 
 use super::*;
-use crate::components::terminal_panel::{self, TerminalCellMetrics, TerminalRun, group_row_runs};
-use onyx_terminal::{Cursor, KeyMods, ShellKind, TerminalSession, TerminalSize, encode_key};
+use crate::components::terminal_panel::{
+    self, TerminalCellMetrics, TerminalCellPos, TerminalKeyAction, TerminalMenuAction,
+    TerminalMenuState, TerminalRun, TerminalSelection, classify_terminal_key, group_row_runs,
+};
+use onyx_terminal::{
+    Cursor, KeyMods, Screen, ShellKind, TerminalSession, TerminalSize, encode_key,
+};
 
 /// Cadence of the output poll while the panel is visible.
 const TERMINAL_WAKE_INTERVAL: Duration = Duration::from_millis(25);
@@ -61,8 +67,10 @@ fn is_terminal_toggle_key(ev: &KeyDownEvent) -> bool {
 pub(crate) struct TerminalRowsCache {
     /// Session generation these rows were built from.
     generation: u64,
-    cols: u16,
-    rows: u16,
+    /// Column count of the grid these rows came from.
+    pub(crate) cols: u16,
+    /// Row count of the grid these rows came from.
+    pub(crate) rows: u16,
     pub(crate) cursor: Cursor,
     pub(crate) scroll_offset: usize,
     pub(crate) exited: bool,
@@ -133,6 +141,8 @@ impl OnyxExplorer {
         self.terminal_visible = false;
         // Dropping the task cancels the poll: no timer, no notify, no render while docked away.
         self.terminal_wake_task = None;
+        // The panel's own menu has no panel to point at any more.
+        self.terminal_menu = None;
         self.release_terminal_focus(window, cx);
         self.persist_terminal_layout();
         cx.notify();
@@ -393,6 +403,9 @@ impl OnyxExplorer {
     }
 
     /// Rebuilds the render rows when the session produced output or exited.
+    ///
+    /// The selection is kept across output (a running build must not steal it mid-copy) but
+    /// clamped to the grid, so a resize cannot leave corners pointing outside the screen.
     pub(crate) fn refresh_terminal_rows_cache(&mut self) {
         let Some(session) = self.terminal.as_ref() else {
             return;
@@ -403,6 +416,18 @@ impl OnyxExplorer {
             self.terminal_rows_cache.rebuild(session);
         }
         self.terminal_generation = generation;
+        if let Some(selection) = self.terminal_selection {
+            let cols = self.terminal_rows_cache.cols;
+            let rows = self.terminal_rows_cache.rows;
+            if cols == 0 || rows == 0 {
+                self.terminal_selection = None;
+            } else {
+                let clamped = selection.clamped(cols, rows);
+                if clamped != selection {
+                    self.terminal_selection = Some(clamped);
+                }
+            }
+        }
     }
 
     /// Polls the session generation while the panel is visible.
@@ -465,39 +490,351 @@ impl OnyxExplorer {
     ///
     /// The panel's own listener runs during the bubble phase of the focused node, before the
     /// explorer root's handler, so Ctrl+C, Ctrl+W, Ctrl+A and Tab reach the shell instead of
-    /// Onyx's shortcuts. Escape hands the keyboard back to the file pane without closing the
-    /// dock.
+    /// Onyx's shortcuts - unless one of the panel's few own chords applies (see
+    /// [`classify_terminal_key`]). Escape clears a selection first and only then hands the
+    /// keyboard back to the file pane, so a stray Escape does not lose a selection the user is
+    /// about to copy.
+    ///
+    /// `KeyDownEvent::prefer_character_input` is passed through as
+    /// [`KeyMods::character_input`]: Windows reports Right Alt (AltGr) as Ctrl+Alt, and only that
+    /// flag says the keystroke produced real text (`@ € { } [ ] \ | ~` on a German layout)
+    /// instead of a control chord.
     pub(crate) fn handle_terminal_key_down(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = ev.keystroke.key.as_str();
-        if key == "escape" {
-            // Escape gives the keyboard back to the file pane instead of closing the dock; the
-            // panel keeps running behind Ctrl+` and the close button.
-            self.release_terminal_focus(window, cx);
+        // An open context menu owns the keyboard first: arrows move the highlight, Enter runs the
+        // row, Escape closes. Any other key closes it and falls through to the shell.
+        if self.handle_terminal_menu_key(ev, cx) {
             cx.stop_propagation();
             return;
         }
-        let mods = KeyMods {
-            ctrl: ev.keystroke.modifiers.control,
-            alt: ev.keystroke.modifiers.alt,
-            shift: ev.keystroke.modifiers.shift,
-        };
-        let key_char = ev
-            .keystroke
-            .key_char
-            .as_deref()
-            .and_then(|text| text.chars().next());
-        if let Some(bytes) = encode_key(key, key_char, mods) {
-            self.write_terminal_input(&bytes, cx);
+        let modifiers = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        let action = classify_terminal_key(
+            key,
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+            ev.prefer_character_input,
+        );
+        match action {
+            TerminalKeyAction::Copy => self.copy_terminal_selection(cx),
+            TerminalKeyAction::Paste => self.paste_terminal_clipboard(cx),
+            TerminalKeyAction::SelectAll => self.select_terminal_screen(cx),
+            TerminalKeyAction::ClearSelection => {
+                if self.terminal_selection.is_some() {
+                    self.clear_terminal_selection(cx);
+                } else {
+                    // Escape gives the keyboard back to the file pane instead of closing the
+                    // dock; the panel keeps running behind Ctrl+` and the close button.
+                    self.release_terminal_focus(window, cx);
+                }
+            }
+            TerminalKeyAction::SendToShell => {
+                let mods = KeyMods {
+                    ctrl: modifiers.control,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    character_input: ev.prefer_character_input,
+                };
+                let key_char = ev
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .and_then(|text| text.chars().next());
+                if let Some(bytes) = encode_key(key, key_char, mods) {
+                    self.write_terminal_input(&bytes, cx);
+                }
+                // Typing always pulls the viewport back to the line the shell is writing to.
+                self.scroll_terminal_to_bottom(cx);
+            }
         }
-        // Typing always pulls the viewport back to the line the shell is writing to.
-        self.scroll_terminal_to_bottom(cx);
         // Everything else belongs to the shell, including keys Onyx would otherwise claim.
         cx.stop_propagation();
+    }
+
+    /// Pastes the clipboard into the shell as one bracketed-paste-safe edit.
+    ///
+    /// The text goes through `terminal_paste_bytes`, which turns every line break into the one
+    /// Enter byte a terminal sends, drops one trailing line break (so a line copied with its
+    /// newline never runs by itself) and, when the shell asked for bracketed paste with
+    /// `CSI ? 2004 h`, wraps the payload in `CSI 200 ~` … `CSI 201 ~` so a three-line paste
+    /// arrives as one edit instead of three commands.
+    pub(crate) fn paste_terminal_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self
+            .terminal
+            .as_ref()
+            .is_none_or(|session| session.is_exited())
+        {
+            return;
+        }
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.status_message = Some("The clipboard holds no text to paste.".to_string());
+            cx.notify();
+            return;
+        }
+        let bracketed = self
+            .terminal
+            .as_ref()
+            .is_some_and(|session| session.with_screen(Screen::bracketed_paste_enabled));
+        let bytes = terminal_panel::terminal_paste_bytes(&text, bracketed);
+        if bytes.is_empty() {
+            return;
+        }
+        let lines = text.lines().count().max(1);
+        self.write_terminal_input(&bytes, cx);
+        if bracketed && lines > 1 {
+            self.status_message = Some(format!("Pasted {lines} lines."));
+        }
+        self.scroll_terminal_to_bottom(cx);
+        cx.notify();
+    }
+
+    /// Copies the selected cells to the clipboard as text, one `\r\n` separated line per row.
+    pub(crate) fn copy_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.terminal_selection else {
+            return;
+        };
+        let cols = self.terminal_rows_cache.cols;
+        let rows = self.terminal_rows_cache.rows;
+        let Some(session) = self.terminal.as_ref() else {
+            return;
+        };
+        let text = session.with_screen(|screen| {
+            terminal_panel::terminal_selection_text(screen, selection, cols, rows)
+        });
+        if text.is_empty() {
+            self.status_message = Some("Nothing to copy in the selection.".to_string());
+            cx.notify();
+            return;
+        }
+        let lines = text.lines().count().max(1);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(if lines > 1 {
+            format!("Copied {lines} lines to the clipboard.")
+        } else {
+            "Copied the selected text to the clipboard.".to_string()
+        });
+        cx.notify();
+    }
+
+    /// Selects the whole visible screen, the terminal counterpart of Ctrl+A.
+    pub(crate) fn select_terminal_screen(&mut self, cx: &mut Context<Self>) {
+        let cols = self.terminal_rows_cache.cols;
+        let rows = self.terminal_rows_cache.rows;
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.terminal_selection = Some(TerminalSelection::screen(cols, rows));
+        self.terminal_selection_anchor = None;
+        cx.notify();
+    }
+
+    /// Drops the selection, if there is one.
+    pub(crate) fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        self.terminal_selection_anchor = None;
+        if self.terminal_selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Cell under a window position, from the cell origin the last frame painted.
+    #[must_use]
+    pub(crate) fn terminal_pointer_cell(&self, pointer: (f32, f32)) -> Option<TerminalCellPos> {
+        let origin = (*self.terminal_grid_origin.borrow())?;
+        let cols = self.terminal_rows_cache.cols;
+        let rows = self.terminal_rows_cache.rows;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        Some(terminal_panel::terminal_cell_at(
+            pointer,
+            origin,
+            self.terminal_cell_metrics,
+            cols,
+            rows,
+        ))
+    }
+
+    /// Starts a selection: a plain press anchors a drag, a double-click selects the word under
+    /// the pointer and a third press selects the whole row.
+    pub(crate) fn begin_terminal_selection(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_terminal_panel(window, cx);
+        self.close_terminal_context_menu(cx);
+        let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
+        let Some(cell) = self.terminal_pointer_cell(pointer) else {
+            return;
+        };
+        match ev.click_count {
+            0 | 1 => {
+                // The drag that may follow decides what is selected, so a plain click clears.
+                self.terminal_selection = None;
+                self.terminal_selection_anchor = Some(cell);
+            }
+            2 => {
+                self.terminal_selection_anchor = None;
+                self.terminal_selection = self.terminal.as_ref().map(|session| {
+                    session.with_screen(|screen| {
+                        terminal_panel::terminal_word_at(screen.row(cell.row), cell)
+                    })
+                });
+            }
+            _ => {
+                self.terminal_selection_anchor = None;
+                self.terminal_selection = Some(TerminalSelection::row(
+                    cell.row,
+                    self.terminal_rows_cache.cols,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Extends an active drag to `pointer`, clamping to the grid edges.
+    pub(crate) fn update_terminal_selection(
+        &mut self,
+        pointer: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor) = self.terminal_selection_anchor else {
+            return;
+        };
+        let Some(cell) = self.terminal_pointer_cell(pointer) else {
+            return;
+        };
+        let cols = self.terminal_rows_cache.cols.max(1);
+        let rows = self.terminal_rows_cache.rows.max(1);
+        let selection = TerminalSelection::new(anchor, cell).clamped(cols, rows);
+        if self.terminal_selection != Some(selection) {
+            self.terminal_selection = Some(selection);
+            cx.notify();
+        }
+    }
+
+    /// Ends a drag; a press that never moved selects nothing.
+    ///
+    /// Only a drag that actually had an anchor is collapsed, so a double-click on a one-character
+    /// token keeps its selection.
+    pub(crate) fn end_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        let dragged = self.terminal_selection_anchor.take().is_some();
+        if dragged
+            && self
+                .terminal_selection
+                .is_some_and(|selection| selection.is_degenerate())
+        {
+            self.terminal_selection = None;
+            cx.notify();
+        }
+    }
+
+    /// Opens the panel's own context menu at the pointer.
+    pub(crate) fn open_terminal_context_menu(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_terminal_panel(window, cx);
+        let pointer = (f32::from(ev.position.x), f32::from(ev.position.y));
+        self.terminal_menu = Some(TerminalMenuState::new(pointer));
+        cx.notify();
+    }
+
+    /// Closes the panel's own context menu, if it is open.
+    pub(crate) fn close_terminal_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Rows the panel's context menu shows right now.
+    #[must_use]
+    pub(crate) fn terminal_menu_items(&self) -> Vec<terminal_panel::TerminalMenuItem> {
+        terminal_panel::terminal_menu_items(
+            self.terminal_selection.is_some(),
+            self.terminal
+                .as_ref()
+                .is_some_and(|session| !session.is_exited()),
+        )
+    }
+
+    /// Keyboard navigation of the open context menu.
+    ///
+    /// Returns `true` when the keystroke belonged to the menu. Any other key closes the menu and
+    /// returns `false`, so typing dismisses it and still reaches the shell.
+    pub(crate) fn handle_terminal_menu_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut menu) = self.terminal_menu else {
+            return false;
+        };
+        let items = self.terminal_menu_items();
+        match ev.keystroke.key.as_str() {
+            "escape" => self.close_terminal_context_menu(cx),
+            "down" => {
+                menu.move_focus(1, &items);
+                self.terminal_menu = Some(menu);
+                cx.notify();
+            }
+            "up" => {
+                menu.move_focus(-1, &items);
+                self.terminal_menu = Some(menu);
+                cx.notify();
+            }
+            "enter" => {
+                if let Some(action) = menu.focused_action(&items) {
+                    self.execute_terminal_menu_action(action, cx);
+                } else {
+                    self.close_terminal_context_menu(cx);
+                }
+            }
+            _ => {
+                self.close_terminal_context_menu(cx);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Runs one entry of the panel's context menu.
+    pub(crate) fn execute_terminal_menu_action(
+        &mut self,
+        action: TerminalMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_terminal_context_menu(cx);
+        match action {
+            TerminalMenuAction::Copy => self.copy_terminal_selection(cx),
+            TerminalMenuAction::Paste => self.paste_terminal_clipboard(cx),
+            TerminalMenuAction::OpenFolderHere => {
+                // The folder the shell is known to run in; the browsing folder when that is
+                // unknown or no longer local.
+                let target = self
+                    .terminal_cwd
+                    .clone()
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(|| self.active_directory());
+                if target.is_dir() {
+                    self.navigate_to(target, cx);
+                }
+            }
+            TerminalMenuAction::RestartShellHere => self.restart_terminal_shell(cx),
+            TerminalMenuAction::Clear => self.clear_terminal_screen(cx),
+        }
     }
 
     /// Global Ctrl+grave toggle, dispatched in the capture phase from the explorer root so it
@@ -525,6 +862,11 @@ impl OnyxExplorer {
     }
 
     /// Wheel scrolling over the panel moves the screen's scrollback, never the file list.
+    ///
+    /// A selection is dropped whenever the viewport actually moves: selection corners are
+    /// visible rows, and after a scroll those rows hold different text, so keeping the range
+    /// would copy something the user never marked. Anchoring it to absolute scrollback lines
+    /// needs a `Screen` mapping the core crate does not expose yet.
     pub(crate) fn scroll_terminal(
         &mut self,
         ev: &ScrollEvent,
@@ -541,6 +883,8 @@ impl OnyxExplorer {
         };
         if session.scroll_screen(lines) {
             self.terminal_generation = session.generation();
+            self.terminal_selection = None;
+            self.terminal_selection_anchor = None;
             cx.notify();
         }
     }
@@ -563,6 +907,9 @@ impl OnyxExplorer {
         let delta = i32::try_from(remaining).unwrap_or(i32::MAX);
         if session.scroll_screen(delta) {
             self.terminal_generation = session.generation();
+            // Jumping back to the live line changes what the selected rows hold.
+            self.terminal_selection = None;
+            self.terminal_selection_anchor = None;
             cx.notify();
         }
     }
@@ -657,6 +1004,9 @@ impl OnyxExplorer {
         self.terminal_error = None;
         self.terminal_measured_box = None;
         self.terminal_has_focus = false;
+        self.terminal_selection = None;
+        self.terminal_selection_anchor = None;
+        self.terminal_menu = None;
         self.ensure_terminal_session(cx);
         self.terminal_last_output_at = Instant::now();
         self.refresh_terminal_size(cx);

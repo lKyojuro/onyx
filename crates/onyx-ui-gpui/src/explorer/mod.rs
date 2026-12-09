@@ -23,7 +23,9 @@ use crate::components::selection::{
 use crate::components::settings_overlay;
 use crate::components::smooth_scroll::{SmoothScroll, content_height, keep_visible, wheel_pixels};
 use crate::components::splitter::{self, ActiveSplitterDrag, SplitterKind};
-use crate::components::terminal_panel::TerminalCellMetrics;
+use crate::components::terminal_panel::{
+    TerminalCellMetrics, TerminalCellPos, TerminalMenuState, TerminalSelection,
+};
 use crate::components::{
     context_menu, file_pane, nav_bar, preview_pane, sidebar, status_bar, tab_bar, terminal_panel,
     toolbar,
@@ -634,6 +636,17 @@ pub struct OnyxExplorer {
     terminal_measured_box: Option<(f32, f32)>,
     /// Generation poll; only alive while the panel is visible.
     terminal_wake_task: Option<gpui_kit::Task<()>>,
+    /// Cell range selected in the grid, painted as one rect per selected row.
+    pub(crate) terminal_selection: Option<TerminalSelection>,
+    /// Cell a selection drag started on; the drag extends from here.
+    terminal_selection_anchor: Option<TerminalCellPos>,
+    /// Window-space origin of cell `(0, 0)`, recorded by the painted rows each frame.
+    ///
+    /// Shared through an `Rc<RefCell<_>>` because the recorder runs during prepaint, where the
+    /// explorer itself is already borrowed.
+    pub(crate) terminal_grid_origin: std::rc::Rc<std::cell::RefCell<Option<(f32, f32)>>>,
+    /// The panel's own context menu, open at the window position of a right-click.
+    pub(crate) terminal_menu: Option<TerminalMenuState>,
     pub(crate) column_resize: Option<file_pane::ActiveColumnResize>,
     pub(crate) column_reorder: Option<file_pane::ActiveColumnReorder>,
     suppress_next_header_click: bool,
@@ -1036,6 +1049,10 @@ impl OnyxExplorer {
             terminal_cell_metrics: TerminalCellMetrics::default(),
             terminal_measured_box: None,
             terminal_wake_task: None,
+            terminal_selection: None,
+            terminal_selection_anchor: None,
+            terminal_grid_origin: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            terminal_menu: None,
             column_resize: None,
             column_reorder: None,
             suppress_next_header_click: false,

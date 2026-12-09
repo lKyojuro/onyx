@@ -1,6 +1,7 @@
 # Onyx — Implementierungsplan: Eingebettetes Terminal
 
-Stand: Phase 1 erledigt (Dock unten/links/rechts, Ordner folgen). Dieser Plan ist die
+Stand: Phase 1 und 2 erledigt (Dock unten/links/rechts, Ordner folgen, AltGr, Paste,
+Auswahl/Copy, Kontextmenü), Doku/ADR stehen. Dieser Plan ist die
 Abarbeitungsliste für das eingebettete Terminal — von „benutzbar" zu „daily driver".
 
 ## 0. Ausgangslage
@@ -21,8 +22,8 @@ Panel wurde nie mit echten Klicks bedient.
 
 Offene Fragen aus dem Bau, die vor Phase 3 zu klären sind:
 
-- [ ] Setzt `Screen::resize` den Inhalt fort oder leert es das Grid? Die beiden Agentenberichte
-      widersprechen sich („bottom-anchored ohne Reflow" vs. „clears the grid"). Am Fenster prüfen.
+- [x] Setzt `Screen::resize` den Inhalt fort oder leert es das Grid? Geklärt: der Inhalt bleibt,
+      bottom-anchored, ohne Reflow (`resize_pulls_history_back_and_pushes_rows_out`).
 - [ ] Blockiert `ClosePseudoConsole` den UI-Thread, wenn conhost noch eine volle Pipe hat?
       (`kill()` wartet begrenzt auf das Kind; im Zweifel auf einen Worker-Thread verschieben.)
 
@@ -62,27 +63,29 @@ eines laufenden `cargo build` wird nichts in die Shell getippt.
 und ein ~240 px breites Seitenpanel schneidet die Pfad-Anzeige im Header ab, statt Knöpfe zu
 droppen. Beides Komfort, nicht Benutzbarkeit — als T1.8/T1.9 vormerken.
 
-## 3. Phase 2 — Eingabe korrekt machen
+## 3. Phase 2 — Eingabe korrekt machen (erledigt außer IME)
 
 Ziel: Tippen verhält sich wie in Windows Terminal — auch auf deutscher Tastatur.
 
-- [ ] **T2.1** **AltGr-Fix** (`prefer_character_input` bzw. Ctrl+Alt-Sonderbehandlung):
+- [x] **T2.1** **AltGr-Fix** (`prefer_character_input` bzw. Ctrl+Alt-Sonderbehandlung):
       `@ € { } [ ] \ | ~` müssen Zeichen sein, keine Steuerzeichen. *Höchste Priorität, das ist
       ein Bug, den jeder deutsche Nutzer sofort trifft.*
-- [ ] **T2.2** Dead keys und Tastaturlayouts (US, DE, FR) als Testtabelle in
+- [x] **T2.2** Dead keys und Tastaturlayouts (US, DE, FR) als Testtabelle in
       `onyx-terminal::input` absichern.
 - [ ] **T2.3** IME-Komposition (japanisch/chinesisch) — mindestens: Komposition nicht an die
       Shell schicken, sondern gesammelt beim Commit.
-- [ ] **T2.4** **Paste**: `Ctrl+V`/`Shift+Insert` aus der Zwischenablage, mit Bracketed Paste
+- [x] **T2.4** **Paste**: `Ctrl+V`/`Shift+Insert` aus der Zwischenablage, mit Bracketed Paste
       (`CSI 200~`/`201~`), wenn die Shell es per `?2004h` angefordert hat — sonst würde ein
       mehrzeiliger Paste Zeile für Zeile sofort ausgeführt.
-- [ ] **T2.5** **Copy/Selection**: Zellauswahl (Drag, Doppelklick = Wort, `Ctrl+A`),
+- [x] **T2.5** **Copy/Selection**: Zellauswahl (Drag, Doppelklick = Wort, `Ctrl+A`),
       Kopieren in die Zwischenablage, „Kopieren" aus dem Kontextmenü. `Ctrl+C` bleibt SIGINT,
       `Ctrl+Shift+C` kopiert (Windows-Terminal-Konvention).
-- [ ] **T2.6** Kontextmenü im Panel: Copy, Paste, „Ordner hier öffnen", „Shell neu starten".
+- [x] **T2.6** Kontextmenü im Panel: Copy, Paste, „Ordner hier öffnen", „Shell neu starten".
 
 **Akzeptanz:** `@` und `€` landen als Zeichen; ein 3-Zeilen-Paste fragt nicht nach; markierter
 Text landet in der Zwischenablage; `Ctrl+C` bricht weiterhin den laufenden Befehl ab.
+
+**Offen aus Phase 2:** IME (T2.3) und das Sanitizing von `ESC[201~` in eingefügtem Text.
 
 ## 4. Phase 3 — Grid-Qualität
 
@@ -141,13 +144,13 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
 
 ## 8. Phase 7 — Tests, Doku, Release
 
-- [ ] **T7.1** Eine dokumentierte Klick-Anleitung für die manuelle GUI-Prüfung
+- [x] **T7.1** Eine dokumentierte Klick-Anleitung für die manuelle GUI-Prüfung
       (`docs/TERMINAL-MANUAL.md`), damit „nicht verifiziert" nicht dauerhaft offen bleibt.
 - [ ] **T7.2** Unit-Tests ausbauen: Layout-Mathematik der drei Dock-Positionen, `cd`-Quoting,
       Auswahl-Logik, Bracketed-Paste-Erkennung.
-- [ ] **T7.3** `docs/ARCHITECTURE.md` um die Terminal-Schichten ergänzen.
-- [ ] **T7.4** `CHANGELOG.md` und `docs/NEXT-STEPS.md` fortschreiben.
-- [ ] **T7.5** ADR: „ConPTY statt externem Terminal" (warum `wt.exe` nicht einbettbar ist,
+- [x] **T7.3** `docs/ARCHITECTURE.md` um die Terminal-Schichten ergänzen.
+- [x] **T7.4** `CHANGELOG.md` und `docs/NEXT-STEPS.md` fortschreiben.
+- [x] **T7.5** ADR: „ConPTY statt externem Terminal" (warum `wt.exe` nicht einbettbar ist,
       warum handgeschriebener VT-Parser statt `alacritty_terminal`, Lizenzlage zu Zed).
 
 ## 9. Reihenfolge und Aufwand
@@ -155,12 +158,12 @@ Prompt; ein laufendes `npm run dev` wird nie mit einem `cd` unterbrochen.
 | Phase | Inhalt | Aufwand |
 |---|---|---|
 | 1 | Dock-Seiten + Ordner folgen | erledigt |
-| 2 | AltGr, IME, Paste, Copy | 2–3 Tage |
+| 2 | AltGr, Paste, Copy, Kontextmenü (IME offen) | erledigt |
 | 3 | Wide-Chars, Reflow, Palette, Zoom | 2–3 Tage |
 | 4 | Shell-Integration, Session-Restore | 2–3 Tage |
 | 5 | Tabs, Suche, Links, Mouse, Elevated | 4–6 Tage |
 | 6 | Robustheit, Performance, Benchmarks | 2 Tage |
-| 7 | Tests, Doku, ADR | 1 Tag |
+| 7 | Tests, Doku, ADR | Doku/ADR erledigt |
 
 **Empfehlung:** T2.1 (AltGr) sofort nach Phase 1 einziehen — es ist der einzige Fehler in dieser
 Liste, der die Bedienung aktiv falsch macht. Danach strikt 1 → 2 → 3, weil Phase 3 (Zellbreiten)

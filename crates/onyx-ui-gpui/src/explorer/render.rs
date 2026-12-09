@@ -270,6 +270,9 @@ impl Render for OnyxExplorer {
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
+                    // A terminal selection drag can end anywhere in the window, not only over
+                    // the grid, so its anchor is released here too.
+                    explorer.end_terminal_selection(cx);
                 }),
             )
             .on_mouse_up_out(
@@ -281,6 +284,7 @@ impl Render for OnyxExplorer {
                     explorer.end_splitter_drag(cx);
                     explorer.end_marquee(cx);
                     explorer.finish_drag(cx);
+                    explorer.end_terminal_selection(cx);
                 }),
             )
             .on_drop(cx.listener(|explorer, paths: &ExternalPaths, _window, cx| {
@@ -398,6 +402,11 @@ impl Render for OnyxExplorer {
             batch_rename_overlay::render_batch_rename_overlay(self, window, cx)
         {
             root = root.child(batch_rename_element);
+        }
+        // The terminal panel's own menu is mounted here, not in the panel: the dock can be
+        // short, and a deferred overlay is not clipped by the panel's `overflow_hidden`.
+        if let Some(terminal_menu) = terminal_panel::render_terminal_context_menu(self, cx) {
+            root = root.child(terminal_menu);
         }
         if let Some(marquee_box) = selection::render_marquee_overlay(self) {
             root = root.child(marquee_box);

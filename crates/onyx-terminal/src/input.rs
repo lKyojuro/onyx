@@ -1,41 +1,78 @@
-//! Keystroke to VT byte-sequence encoding.
+//! Keystroke to VT byte-sequence encoding, plus model-level paste framing.
 //!
 //! [`encode_key`] is the only bridge between the UI and the shell: the panel reports a
 //! key name, the character the platform resolved for it, and the modifiers held, and gets
-//! back exactly the bytes to write to the pseudo console.
+//! back exactly the bytes to write to the pseudo console. [`encode_paste`] does the same
+//! for a whole clipboard paste, including the markers a shell asks for with `CSI ? 2004 h`.
+//!
+//! # Character input, or why AltGr works
+//!
+//! Windows reports Right Alt (AltGr) as Ctrl+Alt, so a German `AltGr+Q` reaches the panel
+//! as `ctrl: true, alt: true, key_char: Some('@')`. Encoding that as a control chord gives
+//! `ESC NUL` and types nothing useful — the bug every German user hits on the first `@`
+//! of a mail address.
+//!
+//! The platform does tell us which of the two the user meant: GPUI sets
+//! `KeyDownEvent::prefer_character_input` on exactly those keystrokes whose text the
+//! platform produced itself (AltGr layouts, dead keys, IME). The panel copies that flag
+//! into [`KeyMods::character_input`], and this module then sends the character as UTF-8
+//! without a control code and without an ESC prefix, while named keys (arrows,
+//! Home/End, Enter, Tab, Backspace, Delete, F1–F12) keep their sequences either way.
+//!
+//! Setting the flag by hand would be wrong: a real `Ctrl+C` must still reach the shell as
+//! `0x03` (SIGINT), and it does, because the platform reports no character for it.
 //!
 //! # Rules
 //!
 //! - Named keys (arrows, Home, End, Insert, Delete, PageUp/PageDown, F1–F12) are emitted as
 //!   CSI sequences with an xterm modifier parameter (`1;5C` for Ctrl+Right) whenever a
-//!   modifier is held, and in their plain form otherwise.
-//! - `Ctrl` plus a letter or one of `@ [ \ ] ^ _ / ?` becomes the matching C0 control code;
-//!   `Ctrl+Space` is NUL.
-//! - `Alt` is an ESC prefix for everything that is not already a CSI sequence, which is what
-//!   both xterm and Windows Terminal send for `Alt+letter`.
+//!   modifier is held, and in their plain form otherwise. `character_input` does not change
+//!   them.
+//! - With `character_input` cleared, `Ctrl` plus a letter or one of `@ [ \ ] ^ _ / ?`
+//!   becomes the matching C0 control code, `Ctrl+Space` is NUL, and `Alt` prefixes anything
+//!   else with ESC — which is what both xterm and Windows Terminal send for `Alt+letter`.
+//! - With `character_input` set, the produced character is sent as UTF-8 alone: no control
+//!   code, no ESC prefix, `Shift` still honoured.
 //! - Any other character (including multi-byte UTF-8) passes through unchanged.
-//! - `Shift+Tab` is backtab (`CSI Z`); `Shift` never modifies a plain character, because
-//!   the platform already folded it into `key_char`.
 
 /// Modifier state of one keystroke, independent of any UI framework.
+///
+/// Built either field by field or from [`KeyMods::none`] plus a functional update:
+///
+/// ```
+/// use onyx_terminal::KeyMods;
+///
+/// let mods = KeyMods {
+///     ctrl: true,
+///     ..KeyMods::none()
+/// };
+/// assert!(mods.ctrl && !mods.alt && !mods.shift && !mods.character_input);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyMods {
-    /// Control held.
+    /// Control held. Also set for Right Alt (AltGr), which Windows reports as Ctrl+Alt.
     pub ctrl: bool,
-    /// Alt (Option) held.
+    /// Alt (Option) held. Also set for Right Alt (AltGr).
     pub alt: bool,
     /// Shift held.
     pub shift: bool,
+    /// The platform produced `key_char` as text for this keystroke, so `ctrl`/`alt` are
+    /// layout mechanics (AltGr) rather than a control chord.
+    ///
+    /// Feed this from `KeyDownEvent::prefer_character_input`. When it is `true`,
+    /// [`encode_key`] sends the character itself and ignores `ctrl`/`alt` for characters.
+    pub character_input: bool,
 }
 
 impl KeyMods {
-    /// No modifiers held.
+    /// No modifiers held and no character input.
     #[must_use]
     pub const fn none() -> Self {
         Self {
             ctrl: false,
             alt: false,
             shift: false,
+            character_input: false,
         }
     }
 
@@ -52,6 +89,10 @@ impl KeyMods {
 
 /// Encodes one keystroke as bytes for the shell's stdin, or `None` when the key
 /// produces no terminal input.
+///
+/// `key` is the platform key name (`"a"`, `"up"`, `"f5"`, `"space"`, …), `key_char` the
+/// text the platform resolved for this keystroke when it produced any, and `mods` the
+/// modifiers held. See the module documentation for the AltGr rule.
 #[must_use]
 pub fn encode_key(key: &str, key_char: Option<char>, mods: KeyMods) -> Option<Vec<u8>> {
     if let Some(bytes) = encode_named(key, mods) {
@@ -60,8 +101,29 @@ pub fn encode_key(key: &str, key_char: Option<char>, mods: KeyMods) -> Option<Ve
     if let Some(bytes) = encode_control_key(key, mods) {
         return Some(bytes);
     }
-    let ch = key_char.or_else(|| named_char(key))?;
+    let ch = character(key, key_char, mods)?;
+    if mods.character_input {
+        return Some(encode_character(ch));
+    }
     encode_char(ch, mods)
+}
+
+/// The character a keystroke produces, preferring the platform's own resolution.
+///
+/// `key_char` already has `Shift` folded in, so nothing is added to it. Only the fallback
+/// path — no `key_char` at all — applies `Shift`, and then only to ASCII letters.
+fn character(key: &str, key_char: Option<char>, mods: KeyMods) -> Option<char> {
+    match key_char {
+        Some(ch) => Some(ch),
+        None => {
+            let ch = named_char(key)?;
+            Some(if mods.shift {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            })
+        }
+    }
 }
 
 /// Encodes the keys that map to a fixed escape sequence.
@@ -129,6 +191,12 @@ fn named_char(key: &str) -> Option<char> {
     }
 }
 
+/// Encodes a character the platform produced as text, with no control folding at all.
+fn encode_character(ch: char) -> Vec<u8> {
+    let mut buffer = [0u8; 4];
+    ch.encode_utf8(&mut buffer).as_bytes().to_vec()
+}
+
 /// Encodes a printable character, folding Ctrl and Alt into their control forms.
 fn encode_char(ch: char, mods: KeyMods) -> Option<Vec<u8>> {
     if mods.ctrl
@@ -145,8 +213,7 @@ fn encode_char(ch: char, mods: KeyMods) -> Option<Vec<u8>> {
     if mods.alt {
         bytes.push(0x1b);
     }
-    let mut buffer = [0u8; 4];
-    bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+    bytes.extend_from_slice(&encode_character(ch));
     Some(bytes)
 }
 
@@ -167,6 +234,73 @@ fn control_code(ch: char) -> Option<u8> {
         '?' => Some(0x7f),
         _ => None,
     }
+}
+
+/// Marker opening a bracketed paste (xterm's `CSI 200 ~`).
+const PASTE_START: &[u8] = b"\x1b[200~";
+
+/// Marker closing a bracketed paste (xterm's `CSI 201 ~`).
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Encodes clipboard text for the shell's stdin.
+///
+/// Every line break — `\r\n`, `\n` or a lone `\r` — is normalized to the single `\r` a
+/// terminal sends for Enter, and one trailing line break is dropped so that pasting a line
+/// copied with its newline does not execute it immediately. Input that is empty after that
+/// (including a paste consisting only of a line break) produces no bytes at all.
+///
+/// With `bracketed` set, the payload is wrapped in `ESC [ 200 ~` … `ESC [ 201 ~`, which
+/// tells a shell that requested the mode to treat the whole paste as one edit instead of
+/// running it line by line. Pass
+/// [`Screen::bracketed_paste_enabled`](crate::grid::Screen::bracketed_paste_enabled) here;
+/// sending the markers to a shell that never asked for them would print `200~` on the
+/// command line.
+///
+/// ```
+/// use onyx_terminal::encode_paste;
+///
+/// assert_eq!(encode_paste("dir\n", false), b"dir");
+/// assert_eq!(encode_paste("a\r\nb\r\n", false), b"a\rb");
+/// assert_eq!(
+///     encode_paste("a\nb", true),
+///     b"\x1b[200~a\rb\x1b[201~".to_vec()
+/// );
+/// ```
+#[must_use]
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                // A CRLF pair is one line break, not two.
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                payload.push(b'\r');
+            }
+            '\n' => payload.push(b'\r'),
+            _ => {
+                let mut buffer = [0u8; 4];
+                payload.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    // One break only: a paste should never run itself.
+    if payload.last() == Some(&b'\r') {
+        payload.pop();
+    }
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    if !bracketed {
+        return payload;
+    }
+    let mut bytes = Vec::with_capacity(payload.len() + PASTE_START.len() + PASTE_END.len());
+    bytes.extend_from_slice(PASTE_START);
+    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(PASTE_END);
+    bytes
 }
 
 /// The shape of a CSI sequence, so the modifier parameter can be inserted uniformly.
@@ -238,35 +372,237 @@ fn push_number(bytes: &mut Vec<u8>, value: u8) {
 mod tests {
     use super::*;
 
-    const CTRL: KeyMods = KeyMods {
-        ctrl: true,
-        alt: false,
-        shift: false,
-    };
-    const ALT: KeyMods = KeyMods {
-        ctrl: false,
-        alt: true,
-        shift: false,
-    };
-    const SHIFT: KeyMods = KeyMods {
-        ctrl: false,
-        alt: false,
-        shift: true,
-    };
-    const CTRL_SHIFT: KeyMods = KeyMods {
-        ctrl: true,
-        alt: false,
-        shift: true,
-    };
+    /// Builds a [`KeyMods`] tersely; the field order is ctrl, alt, shift, character_input.
+    const fn mods(ctrl: bool, alt: bool, shift: bool, character_input: bool) -> KeyMods {
+        KeyMods {
+            ctrl,
+            alt,
+            shift,
+            character_input,
+        }
+    }
+
+    const NONE: KeyMods = mods(false, false, false, false);
+    const CTRL: KeyMods = mods(true, false, false, false);
+    const ALT: KeyMods = mods(false, true, false, false);
+    const SHIFT: KeyMods = mods(false, false, true, false);
+    const CTRL_SHIFT: KeyMods = mods(true, false, true, false);
+    /// What the UI must pass for a keystroke the platform resolved as text: a real Ctrl+C
+    /// still arrives with `character_input` cleared, an AltGr chord does not.
+    const TEXT: KeyMods = mods(false, false, false, true);
+    /// AltGr as Windows reports it — Ctrl+Alt plus the character the layout produced.
+    const ALTGR: KeyMods = mods(true, true, false, true);
+    /// AltGr with Shift on a layout that has a shifted AltGr layer.
+    const ALTGR_SHIFT: KeyMods = mods(true, true, true, true);
 
     #[test]
-    fn ctrl_letters_become_control_codes() {
+    fn no_modifier_constant_matches_default() {
+        assert_eq!(KeyMods::none(), KeyMods::default());
+        assert_eq!(KeyMods::none(), NONE);
+        assert!(!KeyMods::default().ctrl);
+        assert!(!KeyMods::default().alt);
+        assert!(!KeyMods::default().shift);
+        assert!(!KeyMods::default().character_input);
+        // The functional-update form the UI uses keeps the untouched fields false.
+        let built = KeyMods {
+            ctrl: true,
+            ..KeyMods::none()
+        };
+        assert_eq!(built, CTRL);
+    }
+
+    /// German QWERTZ AltGr layer. `key` is what the platform reports as the key name,
+    /// `ch` the character the layout produced for it.
+    ///
+    /// Column 3 is what Onyx sends now; column 4 is what it sent while AltGr was mistaken
+    /// for a control chord — a control code, an ESC prefix, or an ESC sequence such as
+    /// `ESC 7` (DECSC) for `{`.
+    #[rustfmt::skip]
+    const GERMAN_ALTGR: &[(&str, char, &[u8], &[u8])] = &[
+        ("q", '@',  b"@",            b"\x1b\x00"),
+        ("e", '€',  "€".as_bytes(),  b"\x1b\xe2\x82\xac"),
+        ("7", '{',  b"{",            b"\x1b{"),
+        ("8", '[',  b"[",            b"\x1b\x1b"),
+        ("9", ']',  b"]",            b"\x1b\x1d"),
+        ("0", '}',  b"}",            b"\x1b}"),
+        ("ß", '\\', b"\\",           b"\x1b\x1c"),
+        ("<", '|',  b"|",            b"\x1b|"),
+        ("+", '~',  b"~",            b"\x1b~"),
+        ("2", '²',  "²".as_bytes(),  b"\x1b\xc2\xb2"),
+        ("^", '°',  "°".as_bytes(),  b"\x1b\xc2\xb0"),
+    ];
+
+    #[test]
+    fn german_altgr_produces_characters() {
+        for (key, ch, expected, _) in GERMAN_ALTGR {
+            assert_eq!(
+                encode_key(key, Some(*ch), ALTGR).as_deref(),
+                Some(*expected),
+                "AltGr+{key} must type {:?}, not a control sequence",
+                ch
+            );
+            // Shift on the AltGr layer does not change a produced character.
+            assert_eq!(
+                encode_key(key, Some(*ch), ALTGR_SHIFT).as_deref(),
+                Some(*expected),
+                "AltGr+Shift+{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn german_altgr_without_character_input_is_the_old_broken_encoding() {
+        // The regression this module exists for: with `character_input` cleared, the very
+        // same keystrokes still fold into control codes and ESC prefixes.
+        for (key, ch, plain, broken) in GERMAN_ALTGR {
+            assert_ne!(
+                encode_key(key, Some(*ch), ALTGR).as_deref(),
+                Some(*broken),
+                "AltGr+{key} must not encode like a control chord"
+            );
+            assert_ne!(*plain, *broken, "the table must show a difference");
+        }
+        // Spot-check the mechanism itself: Ctrl+Alt is a control chord when the platform
+        // says the keystroke is not text.
+        assert_eq!(
+            encode_key("q", Some('@'), mods(true, true, false, false)),
+            Some(vec![0x1b, 0x00])
+        );
+        assert_eq!(
+            encode_key("e", Some('€'), mods(true, true, false, false)),
+            Some(b"\x1b\xe2\x82\xac".to_vec())
+        );
+    }
+
+    /// US layout: plain typing, Shift pairs, and the AltGr-free characters that have to
+    /// keep working. Every row encodes identically with and without `character_input`,
+    /// because the platform already folded Shift into the character.
+    #[rustfmt::skip]
+    const US_LAYOUT: &[(&str, char, KeyMods, &[u8])] = &[
+        ("a", 'a', NONE,  b"a"),
+        ("a", 'A', SHIFT, b"A"),
+        ("z", 'Z', SHIFT, b"Z"),
+        ("1", '!', SHIFT, b"!"),
+        ("2", '@', SHIFT, b"@"),
+        ("7", '&', SHIFT, b"&"),
+        ("-", '_', SHIFT, b"_"),
+        ("/", '?', SHIFT, b"?"),
+        ("space", ' ', NONE, b" "),
+        ("space", ' ', SHIFT, b" "),
+        ("ä", 'ä', NONE, "ä".as_bytes()),
+        ("🦀", '🦀', NONE, "🦀".as_bytes()),
+    ];
+
+    #[test]
+    fn us_layout_types_the_same_in_both_modes() {
+        for (key, ch, modifiers, expected) in US_LAYOUT {
+            assert_eq!(
+                encode_key(key, Some(*ch), *modifiers).as_deref(),
+                Some(*expected),
+                "key {key:?} mods {modifiers:?}"
+            );
+            let with_text = KeyMods {
+                character_input: true,
+                ..*modifiers
+            };
+            assert_eq!(
+                encode_key(key, Some(*ch), with_text).as_deref(),
+                Some(*expected),
+                "key {key:?} mods {with_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_letters_stay_control_codes_without_character_input() {
+        for (offset, letter) in ('a'..='z').enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let code = vec![u8::try_from(offset).unwrap_or(0) + 1];
+            assert_eq!(
+                encode_key(&letter.to_string(), Some(letter), CTRL),
+                Some(code.clone()),
+                "Ctrl+{letter}"
+            );
+            // Shift does not change the control code, and neither does the uppercase char.
+            assert_eq!(
+                encode_key(
+                    &letter.to_string(),
+                    Some(letter.to_ascii_uppercase()),
+                    CTRL_SHIFT
+                ),
+                Some(code),
+                "Ctrl+Shift+{letter}"
+            );
+        }
+    }
+
+    #[test]
+    fn character_input_sends_text_instead_of_a_control_code() {
+        // Documents the contract the UI relies on: only `prefer_character_input` may set
+        // this flag, because a real Ctrl+C must stay SIGINT (see the table above).
+        assert_eq!(encode_key("c", Some('c'), TEXT), Some(b"c".to_vec()));
         assert_eq!(encode_key("c", Some('c'), CTRL), Some(vec![0x03]));
-        assert_eq!(encode_key("d", Some('d'), CTRL), Some(vec![0x04]));
-        assert_eq!(encode_key("a", Some('a'), CTRL), Some(vec![0x01]));
-        assert_eq!(encode_key("z", Some('z'), CTRL), Some(vec![0x1a]));
-        // Shift does not change the control code.
-        assert_eq!(encode_key("c", Some('C'), CTRL_SHIFT), Some(vec![0x03]));
+        // A Ctrl+Space reported as text is a space, not NUL.
+        assert_eq!(
+            encode_key("space", Some(' '), mods(true, false, false, true)),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(encode_key("space", Some(' '), CTRL), Some(vec![0x00]));
+    }
+
+    #[test]
+    fn named_keys_ignore_character_input() {
+        let keys = [
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "insert",
+            "delete",
+            "pageup",
+            "pagedown",
+            "f1",
+            "f4",
+            "f5",
+            "f12",
+            "enter",
+            "tab",
+            "backspace",
+            "escape",
+        ];
+        for key in keys {
+            for base in [NONE, CTRL, ALT, SHIFT, CTRL_SHIFT] {
+                let with_text = KeyMods {
+                    character_input: true,
+                    ..base
+                };
+                assert_eq!(
+                    encode_key(key, None, base),
+                    encode_key(key, None, with_text),
+                    "key {key:?} must not change with character_input, mods {base:?}"
+                );
+            }
+        }
+        // Shift+Tab is still backtab when the keystroke is text.
+        assert_eq!(
+            encode_key("tab", None, mods(false, false, true, true)),
+            Some(b"\x1b[Z".to_vec())
+        );
+    }
+
+    #[test]
+    fn character_input_without_key_char_falls_back_to_the_key_name() {
+        // Defensive path: no platform character, so the key name is used, with Shift
+        // applied to ASCII letters only.
+        assert_eq!(encode_key("q", None, TEXT), Some(b"q".to_vec()));
+        assert_eq!(
+            encode_key("q", None, mods(false, false, true, true)),
+            Some(b"Q".to_vec())
+        );
+        assert_eq!(encode_key("enter", None, TEXT), Some(b"\r".to_vec()));
+        assert_eq!(encode_key("mediaplay", None, TEXT), None);
     }
 
     #[test]
@@ -349,15 +685,7 @@ mod tests {
         );
         // Alt and Shift fold into the same parameter: 1 + 1 (shift) + 2 (alt) + 4 (ctrl).
         assert_eq!(
-            encode_key(
-                "right",
-                None,
-                KeyMods {
-                    ctrl: true,
-                    alt: true,
-                    shift: true
-                }
-            ),
+            encode_key("right", None, mods(true, true, true, false)),
             Some(b"\x1b[1;8C".to_vec())
         );
     }
@@ -402,15 +730,7 @@ mod tests {
             Some(b"\x1b\x7f".to_vec())
         );
         assert_eq!(
-            encode_key(
-                "c",
-                Some('c'),
-                KeyMods {
-                    ctrl: true,
-                    alt: true,
-                    shift: false
-                }
-            ),
+            encode_key("c", Some('c'), mods(true, true, false, false)),
             Some(vec![0x1b, 0x03])
         );
         // Special keys use the modifier parameter instead of an ESC prefix.
@@ -494,6 +814,11 @@ mod tests {
             ("/", Some('/'), CTRL, b"\x1f"),
             ("ä", Some('ä'), none, "ä".as_bytes()),
             ("ü", Some('ü'), ALT, b"\x1b\xc3\xbc"),
+            ("q", Some('@'), ALTGR, b"@"),
+            ("q", Some('@'), mods(true, true, false, false), b"\x1b\x00"),
+            ("e", Some('€'), ALTGR, "€".as_bytes()),
+            ("c", Some('c'), CTRL, b"\x03"),
+            ("c", Some('c'), TEXT, b"c"),
         ];
         for (key, ch, mods, expected) in cases {
             assert_eq!(
@@ -510,15 +835,10 @@ mod tests {
         assert_eq!(SHIFT.parameter(), Some(2));
         assert_eq!(ALT.parameter(), Some(3));
         assert_eq!(CTRL.parameter(), Some(5));
-        assert_eq!(
-            KeyMods {
-                ctrl: true,
-                alt: true,
-                shift: false
-            }
-            .parameter(),
-            Some(7)
-        );
+        assert_eq!(mods(true, true, false, false).parameter(), Some(7));
+        // The xterm parameter never contains `character_input`, which is not a modifier.
+        assert_eq!(TEXT.parameter(), None);
+        assert_eq!(ALTGR.parameter(), Some(7));
     }
 
     #[test]
@@ -535,5 +855,74 @@ mod tests {
         let mut bytes = Vec::new();
         push_number(&mut bytes, 255);
         assert_eq!(bytes, b"255");
+    }
+
+    #[test]
+    fn paste_of_one_line_sends_no_line_break() {
+        assert_eq!(encode_paste("dir", false), b"dir");
+        assert_eq!(encode_paste("dir", true), b"\x1b[200~dir\x1b[201~");
+        // A single line is still wrapped when the shell asked for bracketed paste.
+        assert_eq!(
+            encode_paste("git status", true),
+            b"\x1b[200~git status\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn paste_normalizes_every_line_break_to_cr() {
+        assert_eq!(encode_paste("a\nb", false), b"a\rb");
+        assert_eq!(encode_paste("a\r\nb", false), b"a\rb");
+        assert_eq!(encode_paste("a\rb", false), b"a\rb");
+        assert_eq!(encode_paste("a\nb\nc", false), b"a\rb\rc");
+        // A CRLF pair is one break, so it must not leave an empty line behind.
+        assert_eq!(encode_paste("a\r\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(encode_paste("a\r\n\nb", false), b"a\r\rb");
+    }
+
+    #[test]
+    fn paste_drops_exactly_one_trailing_line_break() {
+        assert_eq!(encode_paste("ls\n", false), b"ls");
+        assert_eq!(encode_paste("ls\r\n", false), b"ls");
+        assert_eq!(encode_paste("ls\r", false), b"ls");
+        // Only one: a deliberately empty last line survives.
+        assert_eq!(encode_paste("a\n\n", false), b"a\r");
+        assert_eq!(encode_paste("a\n\n\n", false), b"a\r\r");
+        assert_eq!(encode_paste("a\n\r\n", false), b"a\r");
+    }
+
+    #[test]
+    fn paste_crlf_inside_bracketed_mode() {
+        assert_eq!(
+            encode_paste("cargo build\r\ncargo test\r\n", true),
+            b"\x1b[200~cargo build\rcargo test\x1b[201~".to_vec()
+        );
+        // The markers are not nested and appear exactly once.
+        let bytes = encode_paste("a\nb\nc", true);
+        let markers = bytes
+            .windows(PASTE_START.len())
+            .filter(|window| *window == PASTE_START)
+            .count();
+        assert_eq!(markers, 1);
+        assert!(bytes.ends_with(PASTE_END));
+        assert!(bytes.starts_with(PASTE_START));
+    }
+
+    #[test]
+    fn paste_of_an_empty_buffer_sends_nothing() {
+        assert!(encode_paste("", false).is_empty());
+        assert!(encode_paste("", true).is_empty());
+        // A bare line break is an empty paste too: it must not press Enter.
+        assert!(encode_paste("\n", false).is_empty());
+        assert!(encode_paste("\r\n", true).is_empty());
+    }
+
+    #[test]
+    fn paste_keeps_utf8_and_tabs() {
+        assert_eq!(encode_paste("ä € 🦀", false), "ä € 🦀".as_bytes().to_vec());
+        assert_eq!(encode_paste("a\tb", false), b"a\tb");
+        assert_eq!(
+            encode_paste("Grüße\n€", true),
+            "\u{1b}[200~Grüße\r€\u{1b}[201~".as_bytes().to_vec()
+        );
     }
 }
