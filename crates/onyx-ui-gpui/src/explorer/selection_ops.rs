@@ -224,7 +224,7 @@ impl OnyxExplorer {
                 let cancel = CancellationToken::new();
                 let (tx, rx) = oneshot::channel::<OnyxResult<()>>();
                 runtime.spawn(async move {
-                    let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                    let temp_root = archive_preview_temp_root();
                     let res = match extract_archive_member_to_temp(
                         vpath.archive_path,
                         vpath.inner_path,

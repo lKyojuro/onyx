@@ -10,7 +10,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 const RECYCLE_BIN_CLSID: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 const THIS_PC_CLSID: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
@@ -98,38 +98,73 @@ fn sibling_onyx_exe(current_exe: &Path) -> Option<PathBuf> {
     Some(dir.join("onyx.exe"))
 }
 
-fn spawn_onyx(raw_args: &[OsString]) {
-    let Ok(current_exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(onyx_exe) = sibling_onyx_exe(&current_exe) else {
-        return;
-    };
-    let _ = Command::new(onyx_exe).args(raw_args).spawn();
+/// Spawns the sibling `onyx.exe` with `raw_args`, reporting why it could not start.
+fn spawn_onyx(raw_args: &[OsString]) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|err| format!("could not locate onyx-launch.exe: {err}"))?;
+    spawn_sibling_onyx(&current_exe, raw_args)
 }
 
-fn main() {
+/// Spawns `onyx.exe` next to `current_exe`; a caller whose stub is missing from disk
+/// (or whose sibling is absent) gets an error instead of a silent success.
+fn spawn_sibling_onyx(current_exe: &Path, raw_args: &[OsString]) -> Result<(), String> {
+    let onyx_exe = sibling_onyx_exe(current_exe).ok_or_else(|| {
+        format!(
+            "onyx-launch.exe has no parent directory to find onyx.exe in: {}",
+            current_exe.display()
+        )
+    })?;
+    Command::new(&onyx_exe)
+        .args(raw_args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("could not start {}: {err}", onyx_exe.display()))
+}
+
+fn main() -> ExitCode {
+    let result = run();
+    if let Err(message) = &result {
+        eprintln!("onyx-launch: {message}");
+    }
+    exit_code(result)
+}
+
+/// Maps the launch result onto the process exit code: any failure to hand the launch
+/// over or spawn `onyx.exe` must be visible to launchers and scripts.
+fn exit_code(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run() -> Result<(), String> {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match classify_args(&raw_args) {
         StubAction::ForwardOrSpawn { path } => {
             if onyx_windows::try_send_to_existing_instance(path.as_deref()) {
-                return;
+                return Ok(());
             }
-            spawn_onyx(&raw_args);
+            spawn_onyx(&raw_args)?;
         }
         StubAction::Background => {
             if onyx_windows::is_existing_instance_running() {
-                return;
+                return Ok(());
             }
-            spawn_onyx(&raw_args);
+            spawn_onyx(&raw_args)?;
         }
         StubAction::ShellPassthrough(target) => {
-            let _ = Command::new("explorer.exe").arg(target).spawn();
+            Command::new("explorer.exe")
+                .arg(target)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("could not start explorer.exe: {err}"))?;
         }
         StubAction::SpawnDirect => {
-            spawn_onyx(&raw_args);
+            spawn_onyx(&raw_args)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -183,5 +218,23 @@ mod tests {
             sibling_onyx_exe(stub),
             Some(PathBuf::from(r"C:\Tools\Onyx\onyx.exe"))
         );
+    }
+
+    #[test]
+    fn missing_onyx_exe_fails_instead_of_exiting_zero() {
+        // A stub whose sibling was removed must report the failure, so the exit code
+        // tells a launcher that nothing was started.
+        let stub = Path::new(r"C:\Tools\Onyx\gone\onyx-launch.exe");
+        let err = match spawn_sibling_onyx(stub, &[]) {
+            Ok(()) => panic!("a missing onyx.exe must not report success"),
+            Err(err) => err,
+        };
+        assert!(err.contains("onyx.exe"), "unexpected error: {err}");
+        assert_eq!(exit_code(Err(err)), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn successful_launch_reports_success() {
+        assert_eq!(exit_code(Ok(())), ExitCode::SUCCESS);
     }
 }

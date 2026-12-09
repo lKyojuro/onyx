@@ -18,6 +18,13 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   - Redesigned tab bar, address bar (`Home` & `Edit path` buttons, pill geometry), sidebar navigation pills, `2px` drive capacity bars, status bar pills, and floating operation progress/transfer card styling.
   - Added wall-clock-eased `ease_plasma` / `ease_in_out_quad` motion curves and entrance/transition animations for inline tree disclosure chevrons, tree child slides, newly landed rows, drop-target absorb pulses, sidebar collapse/expand, and drag/drop-tuck feedback.
 
+### Fixed
+- **Archive Preview, Launcher & Single-Instance Robustness** (`onyx-operations`, `onyx-launch`, `onyx-windows`, `onyx-ui-gpui`):
+  - The archive-preview cache in `%TEMP%\onyx-archive-preview` is wiped on startup, shutdown, and `--uninstall-cleanup` instead of growing forever; the shared root comes from `archive_preview_temp_root`.
+  - `onyx-launch.exe` now exits non-zero and reports the reason when it cannot spawn `onyx.exe`, instead of reporting success.
+  - The single-instance listener bounds every request read with a timeout and no longer blocks on `FlushFileBuffers`, so a silent IPC client cannot stall the listener.
+  - RAR/ISO extractions of more than 64 selected members no longer stage the whole archive: the bsdtar member patterns are batched across runs, so staging stays limited to the selection.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

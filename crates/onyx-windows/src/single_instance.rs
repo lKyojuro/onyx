@@ -20,18 +20,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
     GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
     WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -65,6 +65,16 @@ const MAX_USER_FRAGMENT: usize = 64;
 /// Number of connect attempts `SingleInstanceServer::drop` makes to unblock
 /// `ConnectNamedPipe` on the listener thread.
 const SHUTDOWN_WAKE_ATTEMPTS: usize = 64;
+
+/// Longest a connected client may stay silent before the listener drops it.
+///
+/// An Onyx client writes its line immediately after connecting, so the timeout only
+/// fires for foreign or hung peers; it is generous enough that a busy machine never
+/// costs a legitimate handoff.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval used while waiting for a client's request line.
+const REQUEST_READ_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// A command forwarded from a secondary launch to the running instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,7 +450,15 @@ fn listen(
 }
 
 /// Reads one request line off a connected pipe instance.
+///
+/// A well-behaved client writes its line right after connecting, but a foreign or hung
+/// client could hold the connection open without sending anything and stall the listener
+/// thread forever. The wait below bounds that to [`REQUEST_READ_TIMEOUT`] and then drops
+/// the connection.
 fn read_request(pipe: HANDLE) -> Option<IpcCommand> {
+    if !wait_for_request_data(pipe, REQUEST_READ_TIMEOUT) {
+        return None;
+    }
     let mut buffer = [0u8; MAX_REQUEST_BYTES];
     let mut read = 0u32;
     // SAFETY: reading into a live stack buffer bounded by `MAX_REQUEST_BYTES`.
@@ -452,14 +470,40 @@ fn read_request(pipe: HANDLE) -> Option<IpcCommand> {
     IpcCommand::from_wire_line(&text)
 }
 
+/// Waits until `pipe` has at least one byte to read, or `timeout` elapses.
+///
+/// Win32 offers no read timeout for synchronous named pipes, so the listener polls the
+/// buffered byte count instead of blocking inside `ReadFile`. Returns `false` when the
+/// client sent nothing in time (or the peek failed), which makes the caller disconnect it.
+fn wait_for_request_data(pipe: HANDLE, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut available = 0u32;
+        // SAFETY: peeking the connected instance we own; the output buffer is unused, so
+        // only the available-byte count is written.
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&raw mut available), None) }.is_err() {
+            return false;
+        }
+        if available > 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(REQUEST_READ_POLL_INTERVAL);
+    }
+}
+
 /// Writes the server process ID as the four-byte reply the client waits for.
+///
+/// The write lands in the pipe's buffer, which is where a waiting client reads it, so no
+/// `FlushFileBuffers` follows: flushing a pipe blocks until the client consumed the bytes,
+/// which would hang the listener on a client that never reads.
 fn write_server_pid(pipe: HANDLE) -> bool {
     // SAFETY: `GetCurrentProcessId` has no preconditions.
     let bytes = unsafe { GetCurrentProcessId() }.to_le_bytes();
     // SAFETY: writing four bytes to the connected instance we own.
-    let written = unsafe { WriteFile(pipe, Some(&bytes), None, None) }.is_ok();
-    // SAFETY: flushing the same instance so the client's read completes.
-    written && unsafe { FlushFileBuffers(pipe) }.is_ok()
+    unsafe { WriteFile(pipe, Some(&bytes), None, None) }.is_ok()
 }
 
 /// Brings an Onyx window to the foreground, restoring it when hidden or minimized.
@@ -620,6 +664,50 @@ mod tests {
 
         drop(server);
         assert!(!is_pipe_running(&pipe_name));
+    }
+
+    #[test]
+    fn silent_client_is_dropped_after_the_read_timeout() {
+        let pipe_name = unique_pipe_name("hung");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let server = start_single_instance_server_at(&pipe_name, move |command| {
+            sink.lock().unwrap().push(command);
+        })
+        .unwrap();
+
+        // Connect without ever writing, the way a foreign or frozen client would.
+        let pipe_name_w = to_wide_null(OsStr::new(&pipe_name));
+        let hung = connect_client(&pipe_name_w).expect("the silent client connects");
+
+        // The listener must give the silent connection up and serve the next launch
+        // instead of blocking in `ReadFile` forever.
+        let started = Instant::now();
+        let mut forwarded = false;
+        while started.elapsed() < REQUEST_READ_TIMEOUT + Duration::from_secs(3) {
+            if try_send_to_pipe(&pipe_name, None) {
+                forwarded = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(hung);
+        assert!(
+            forwarded,
+            "listener stayed stuck on the silent client for {:?}",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the forwarded command never reached the listener"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*received.lock().unwrap(), vec![IpcCommand::ShowWindow]);
+        drop(server);
     }
 
     #[test]

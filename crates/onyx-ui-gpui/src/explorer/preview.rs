@@ -80,7 +80,7 @@ impl OnyxExplorer {
         if let Some(vpath) = ArchiveVirtualPath::parse(&path) {
             let cancel = CancellationToken::new();
             runtime.spawn(async move {
-                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                let temp_root = archive_preview_temp_root();
                 let res = match extract_archive_member_to_temp(
                     vpath.archive_path,
                     vpath.inner_path,
@@ -378,7 +378,7 @@ impl OnyxExplorer {
                     }
                 }
             } else if let Some(vpath) = virtual_archive {
-                let temp_root = std::env::temp_dir().join("onyx-archive-preview");
+                let temp_root = archive_preview_temp_root();
                 match extract_archive_member_to_temp(
                     vpath.archive_path,
                     vpath.inner_path,

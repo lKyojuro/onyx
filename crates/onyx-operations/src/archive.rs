@@ -477,6 +477,58 @@ pub async fn extract_archive_member_to_temp(
     })?
 }
 
+/// Folder inside the user's temp directory that caches extracted archive members.
+const ARCHIVE_PREVIEW_TEMP_DIR: &str = "onyx-archive-preview";
+
+/// Root of the archive-preview cache that [`extract_archive_member_to_temp`] fills.
+///
+/// The cache lives under `%TEMP%` and is wiped by [`cleanup_archive_preview_temp_root`]
+/// on start and exit, so extracted members never outlive the app.
+#[must_use]
+pub fn archive_preview_temp_root() -> PathBuf {
+    std::env::temp_dir().join(ARCHIVE_PREVIEW_TEMP_DIR)
+}
+
+/// Deletes the archive-preview cache below `root`.
+///
+/// Best effort by design: a member still open in an external viewer keeps its file
+/// locked, so cleanup removes what it can and reports whether anything is left behind
+/// (`Ok(false)`) instead of failing startup or shutdown. A missing `root` counts as
+/// already clean.
+pub fn cleanup_archive_preview_temp_root(root: &Path) -> OnyxResult<bool> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(OnyxError::Io(err)),
+    };
+
+    let mut cleaned = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            cleaned = false;
+            continue;
+        };
+        let path = entry.path();
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        let removed = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        cleaned &= removed.is_ok();
+    }
+
+    if cleaned {
+        match fs::remove_dir(root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => cleaned = false,
+            Err(err) => return Err(OnyxError::Io(err)),
+        }
+    }
+    Ok(cleaned)
+}
+
 fn fnv1a_64_key(archive_path: &Path, len: u64, mtime: u64, inner: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |h: &mut u64, bytes: &[u8]| {
@@ -1532,6 +1584,42 @@ fn escape_bsdtar_pattern(raw: &str) -> String {
     out
 }
 
+/// Longest command line Onyx hands to bsdtar, in bytes of member patterns.
+///
+/// `CreateProcessW` rejects command lines above 32767 UTF-16 characters; this budget
+/// keeps room for the executable path, the fixed flags, and the per-argument quoting.
+const BSDTAR_SELECTION_ARG_BUDGET: usize = 24_000;
+
+/// Splits the selected archive members into bsdtar pattern batches that each fit one
+/// Windows command line, keeping the extraction limited to those members however many
+/// of them were selected.
+fn bsdtar_selection_batches(entries: &[(ArchiveEntry, String, PathBuf)]) -> Vec<Vec<OsString>> {
+    let mut batches: Vec<Vec<OsString>> = Vec::new();
+    let mut batch: Vec<OsString> = Vec::new();
+    let mut batch_bytes = 0usize;
+
+    for (entry, raw_verbatim, _) in entries {
+        let mut raw = raw_verbatim.replace('\\', "/");
+        if entry.is_dir && !raw.ends_with('/') {
+            raw.push('/');
+        }
+        let pattern = escape_bsdtar_pattern(&raw);
+        // Windows wraps each argument in quotes and separates them with one space.
+        let cost = pattern.len() + 3;
+        if !batch.is_empty() && batch_bytes + cost > BSDTAR_SELECTION_ARG_BUDGET {
+            batch_bytes = 0;
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch_bytes += cost;
+        batch.push(OsString::from(pattern));
+    }
+
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 fn list_rar_entries_blocking(
     archive_path: &Path,
     limits: ArchiveLimits,
@@ -1701,33 +1789,37 @@ fn extract_rar_archive_blocking(
         .tempdir_in(dest_dir)?;
     let stage_root = stage_dir.path();
 
-    let mut args = vec![
-        OsString::from("-xf"),
-        OsString::from(normalize_display_path(archive_path)),
-        OsString::from("-C"),
-        OsString::from(normalize_display_path(stage_root)),
-    ];
-    if filter.is_some() && selected_entries.len() <= 64 {
-        args.push(OsString::from("--"));
-        for (entry, raw_verbatim, _) in &selected_entries {
-            let mut raw = raw_verbatim.replace('\\', "/");
-            if entry.is_dir && !raw.ends_with('/') {
-                raw.push('/');
-            }
-            args.push(OsString::from(escape_bsdtar_pattern(&raw)));
+    // A selective extraction names its members on the bsdtar command line, which Windows
+    // caps at 32k characters. Batches keep a large selection selective instead of falling
+    // back to staging the whole archive, which would need the disk space of every member.
+    let selection_batches = if filter.is_some() {
+        bsdtar_selection_batches(&selected_entries)
+    } else {
+        vec![Vec::new()]
+    };
+    for patterns in selection_batches {
+        let mut args = vec![
+            OsString::from("-xf"),
+            OsString::from(normalize_display_path(archive_path)),
+            OsString::from("-C"),
+            OsString::from(normalize_display_path(stage_root)),
+        ];
+        if !patterns.is_empty() {
+            args.push(OsString::from("--"));
+            args.extend(patterns);
         }
-    }
 
-    let output = run_bsdtar_with_cancel(&args, cancel)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(OnyxError::OperationFailed {
-            message: format!(
-                "Failed to extract .rar archive '{}': {}",
-                archive_path.display(),
-                stderr.trim()
-            ),
-        });
+        let output = run_bsdtar_with_cancel(&args, cancel)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(OnyxError::OperationFailed {
+                message: format!(
+                    "Failed to extract .rar archive '{}': {}",
+                    archive_path.display(),
+                    stderr.trim()
+                ),
+            });
+        }
     }
 
     let total_items = selected_entries.len();
@@ -7188,6 +7280,165 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read_to_string(&temp_file).unwrap(), "deep rar");
+    }
+
+    fn stored_rar_member(name: &str) -> (ArchiveEntry, String, PathBuf) {
+        (
+            ArchiveEntry {
+                name: name.to_string(),
+                relative_path: PathBuf::from(name),
+                size: 8,
+                compressed_size: 8,
+                is_dir: false,
+                modified: None,
+            },
+            name.to_string(),
+            PathBuf::from(name),
+        )
+    }
+
+    #[test]
+    fn bsdtar_selection_batches_keep_small_selections_in_one_run() {
+        let mut entries = vec![stored_rar_member("docs/readme.txt")];
+        entries.push((
+            ArchiveEntry {
+                name: "docs".to_string(),
+                relative_path: PathBuf::from("docs"),
+                size: 0,
+                compressed_size: 0,
+                is_dir: true,
+                modified: None,
+            },
+            "docs".to_string(),
+            PathBuf::from("docs"),
+        ));
+        entries.push(stored_rar_member("glob[1]*.txt"));
+
+        let batches = bsdtar_selection_batches(&entries);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![
+                OsString::from("docs/readme.txt"),
+                // A directory keeps a trailing slash so bsdtar takes its whole subtree.
+                OsString::from("docs/"),
+                // bsdtar's own wildcards are escaped so the literal member matches.
+                OsString::from("glob\\[1\\]\\*.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bsdtar_selection_batches_split_large_selections_without_losing_members() {
+        let entries: Vec<(ArchiveEntry, String, PathBuf)> = (0..5_000)
+            .map(|idx| stored_rar_member(&format!("bulk/member_{idx:05}.bin")))
+            .collect();
+
+        let batches = bsdtar_selection_batches(&entries);
+        assert!(
+            batches.len() > 1,
+            "a selection larger than one command line must be split"
+        );
+        assert!(batches.iter().all(|batch| !batch.is_empty()));
+        for batch in &batches {
+            let bytes: usize = batch.iter().map(|pattern| pattern.len() + 3).sum();
+            assert!(
+                bytes <= BSDTAR_SELECTION_ARG_BUDGET,
+                "batch of {bytes} bytes exceeds the command-line budget"
+            );
+        }
+
+        let mut patterns: Vec<&OsString> = batches.iter().flatten().collect();
+        let total = patterns.len();
+        patterns.sort();
+        patterns.dedup();
+        assert_eq!(total, entries.len());
+        assert_eq!(
+            patterns.len(),
+            entries.len(),
+            "batching must not drop or repeat a member"
+        );
+    }
+
+    #[tokio::test]
+    async fn rar_selective_extract_above_64_members_stays_selective() {
+        // Enough members that their patterns no longer fit one Windows command line, so the
+        // extraction has to run as several bsdtar invocations instead of staging everything.
+        const MEMBERS: usize = 1_120;
+        const SELECTED: usize = 1_100;
+        let temp = TempDir::new().unwrap();
+
+        let members: Vec<(String, bool, Vec<u8>)> = (0..MEMBERS)
+            .map(|idx| {
+                (
+                    format!("bulk/member_{idx:04}.bin"),
+                    false,
+                    format!("payload-{idx:04}").into_bytes(),
+                )
+            })
+            .collect();
+        let fixture: Vec<(&str, bool, &[u8])> = members
+            .iter()
+            .map(|(name, is_dir, body)| (name.as_str(), *is_dir, body.as_slice()))
+            .collect();
+        let rar_path = temp.path().join("bulk.rar");
+        fs::write(&rar_path, build_minimal_rar5_stored_archive(&fixture)).unwrap();
+
+        let selected: Vec<String> = (0..SELECTED)
+            .map(|idx| format!("bulk/member_{idx:04}.bin"))
+            .collect();
+        let out_dir = temp.path().join("bulk_out");
+        extract_archive_members(
+            rar_path,
+            selected,
+            out_dir.clone(),
+            ConflictPolicy::Fail,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        for idx in 0..SELECTED {
+            let name = format!("member_{idx:04}.bin");
+            assert_eq!(
+                fs::read_to_string(out_dir.join(&name)).unwrap(),
+                format!("payload-{idx:04}"),
+                "selected member {name} must be extracted"
+            );
+        }
+        for idx in SELECTED..MEMBERS {
+            let name = format!("member_{idx:04}.bin");
+            assert!(
+                !out_dir.join(&name).exists(),
+                "unselected member {name} must stay inside the archive"
+            );
+        }
+        // The staging folder lives next to the destination and is gone once extraction ends.
+        assert!(
+            fs::read_dir(&out_dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".onyx_")),
+            "staging folder must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn archive_preview_temp_cleanup_removes_every_cache_entry() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("onyx-archive-preview");
+        let cached = root.join("0123456789abcdef");
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("member.txt"), b"cached member").unwrap();
+        fs::write(root.join("stray.bin"), b"stray").unwrap();
+
+        assert!(cleanup_archive_preview_temp_root(&root).unwrap());
+        assert!(!root.exists());
+        // A folder that is already gone counts as clean, so start/exit cleanup is idempotent.
+        assert!(cleanup_archive_preview_temp_root(&root).unwrap());
+        assert!(archive_preview_temp_root().ends_with("onyx-archive-preview"));
     }
 
     #[tokio::test]

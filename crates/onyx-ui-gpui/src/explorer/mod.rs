@@ -96,10 +96,10 @@ use onyx_operations::{
     ArchiveEntry, ArchiveFormat, BatchRenameRule, CaseTransform, ConflictDecision, ConflictInfo,
     ConflictPolicy, ConflictResolution, FileOperationsEngine, OperationKind, OperationProgress,
     OperationReport, PauseGate, PermanentDeleteRequest, TransferOptions, UndoAction,
-    UndoHistorySnapshot, add_to_zip, create_archive, extract_archive_member_to_temp,
-    extract_archive_members, extract_archive_with_password, is_supported_archive_path,
-    list_archive_entries_with_password, list_archive_folder_entries, preview_batch_rename,
-    remove_from_zip, rename_in_zip,
+    UndoHistorySnapshot, add_to_zip, archive_preview_temp_root, create_archive,
+    extract_archive_member_to_temp, extract_archive_members, extract_archive_with_password,
+    is_supported_archive_path, list_archive_entries_with_password, list_archive_folder_entries,
+    preview_batch_rename, remove_from_zip, rename_in_zip,
 };
 use onyx_preview::{
     PreviewEngine, ThumbnailEngine, is_audio_extension, is_shell_thumbnail_supported,

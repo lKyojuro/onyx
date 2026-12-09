@@ -150,6 +150,9 @@ fn main() -> AppResult<()> {
         Launch::UninstallCleanup => {
             let _ = onyx_windows::restore_windows_explorer_defaults();
             let _ = onyx_windows::set_launch_at_startup(false);
+            let _ = onyx_operations::cleanup_archive_preview_temp_root(
+                &onyx_operations::archive_preview_temp_root(),
+            );
             Ok(())
         }
         Launch::ShellPassthrough(target) => {
@@ -176,6 +179,13 @@ fn main() -> AppResult<()> {
 
             let is_primary_window =
                 !launch.new_window || !onyx_windows::is_existing_instance_running();
+            // Cache hygiene: only the primary window owns the archive-preview cache, so a
+            // `--new-window` sibling never clears members the owning window is showing.
+            if is_primary_window {
+                let _ = onyx_operations::cleanup_archive_preview_temp_root(
+                    &onyx_operations::archive_preview_temp_root(),
+                );
+            }
             let runtime = build_runtime()?;
             let initial_path = default_initial_path(launch.explicit_path);
 
@@ -198,6 +208,11 @@ fn main() -> AppResult<()> {
                 is_primary_window,
             };
             run_window(runtime, initial_path, bootstrap);
+            if is_primary_window {
+                let _ = onyx_operations::cleanup_archive_preview_temp_root(
+                    &onyx_operations::archive_preview_temp_root(),
+                );
+            }
             Ok(())
         }
     }
