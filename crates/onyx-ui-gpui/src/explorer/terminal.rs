@@ -22,8 +22,10 @@
 //!   keeps the folder it sent the shell to ([`OnyxExplorer::terminal_cwd`]) and types a `cd`
 //!   when the user browses elsewhere - only when that cannot disturb anything: never while the
 //!   panel holds the keyboard, never while the shell says it runs a command
-//!   ([`PromptState::Running`]), and in [`PromptState::Unknown`] only once the shell has been
-//!   quiet for [`TERMINAL_IDLE_BEFORE_CD`] ([`OnyxExplorer::try_apply_terminal_cwd`]).
+//!   ([`PromptState::Running`]), and otherwise only once the shell has been quiet for
+//!   [`TERMINAL_IDLE_BEFORE_CD`] ([`OnyxExplorer::try_apply_terminal_cwd`]). A prompt marker
+//!   does not shorten that window: the hook emits `133;A` but no `133;C`, so a running command
+//!   also reads as [`PromptState::Ready`].
 //!
 //! Restarting the shell in the active folder ([`OnyxExplorer::restart_terminal_shell`]) stays the
 //! escape hatch for a shell that reports nothing at all.
@@ -1476,10 +1478,11 @@ impl OnyxExplorer {
     /// Writes the pending `cd` once the shell may take one and the panel is not focused.
     ///
     /// Runs from the navigation hook and from the 25 ms wake loop, so a folder queued up while
-    /// the shell was busy lands as soon as it is free, without any timer of its own. Whether it
-    /// is free comes from the shell itself when it has the integration hook
-    /// ([`PromptState::Ready`]: at a prompt, so the line runs as a command) and from the quiet
-    /// window otherwise ([`terminal_cd_is_safe`]).
+    /// the shell was busy lands as soon as it is free, without any timer of its own. "Free"
+    /// always means quiet output: with the integration hook the marker sharpens which folder is
+    /// current, but it cannot prove the shell sits at a prompt, so [`PromptState::Ready`] and
+    /// [`PromptState::Unknown`] both wait for the quiet window and [`PromptState::Running`]
+    /// never writes ([`terminal_cd_is_safe`]).
     pub(super) fn try_apply_terminal_cwd(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.terminal_pending_cwd.clone() else {
             return;

@@ -163,15 +163,16 @@ the keyboard. Settings (`Ctrl+,`) → Browsing → "Terminal follows the folder"
 
 - [ ] **P — Follow on, busy shell.** Run a long, chatty command (for example `cargo build`, or
       `Get-ChildItem C:\ -Recurse` in PowerShell), and navigate folders while it prints.
-      *Expected in PowerShell:* the `cd` is typed **immediately**, even mid-command — the shell's
-      prompt marker says "at a prompt", and no pre-exec marker exists yet, so a running command
-      looks ready. Record what the running command did with the injected line; this is the known
-      gap listed under [Known gaps](#known-gaps).
-      *Expected in `cmd.exe`:* no `cd` appears until the output has been quiet for about 700 ms;
-      the folder then follows. Nothing is ever typed into a stream of output there.
-      *Failure:* with `cmd.exe`, a `cd` inside the output stream; with PowerShell, a `cd` that
-      garbles the command's own output badly enough to lose it, rather than just feeding one
-      harmless line to its stdin.
+      *Expected in both shells:* no `cd` appears inside the output. The folder change is remembered
+      and typed only once the output has been quiet for about 700 ms **and** the panel does not hold
+      the keyboard — with PowerShell the prompt marker does not shorten that wait, because the hook
+      never announces that a command started, so a busy shell still looks ready. Press `Esc` (or
+      click into a file pane) if the panel has the keyboard, then wait for the command to go silent:
+      the `cd` arrives at the first prompt after that.
+      *Failure:* a `cd` spliced into the output of the running command, or a queued folder that never
+      lands after the shell has fallen silent. The report follows this step: a change that is
+      visibly delayed is the known cost listed as the "Prompt marker" row under
+      [Known gaps](#known-gaps); a change that arrives mid-command is a bug.
 
 - [ ] **Q — Follow off.** Turn "Terminal follows the folder" off and navigate again.
       *Expected:* nothing is typed, the shell stays where it was, and the header badge keeps showing
@@ -427,7 +428,7 @@ bugs; record them so the status stays honest. The phases refer to
 
 | Area | Gap | Reference |
 |---|---|---|
-| Prompt marker | The PowerShell hook emits `133;A` only — there is no pre-exec marker, so a running command still looks like a prompt and the follow-`cd` can be typed into it (step P). | phase 4 follow-up (pre-exec `133;C`) |
+| Prompt marker | The PowerShell hook emits `133;A` only — there is no pre-exec marker, so a *running* command still looks like a prompt. The panel therefore cannot trust the marker on its own and keeps the 700 ms quiet window for PowerShell too: the follow-`cd` waits for silence rather than for the prompt, and a command that never stops printing never gets one (step P). | phase 4 follow-up (pre-exec `133;C`) |
 | IME | No composition path in the panel: Japanese/Chinese input is not composed before it reaches the shell (`AltGr`/dead keys are fine, they arrive as finished characters). | phase 2 (IME composition) |
 | Selection | A selection is dropped as soon as the viewport scrolls: the corners are *visible* rows, and keeping them would copy text nobody marked. Anchoring to absolute scrollback lines needs a `Screen` mapping the core crate does not expose yet. | documented limitation |
 | Combining marks | A combining mark (`e` + U+0301), a zero-width character or an emoji ZWJ sequence each get cells of their own instead of fusing, so they only *look* right in a monospace face; columns stay exact either way. | phase 3 follow-up (grapheme clustering) |

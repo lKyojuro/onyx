@@ -41,8 +41,10 @@
 //! - [`Screen::reported_cwd`] is the directory the shell reported through OSC 7, in Windows
 //!   form (drive letter, backslash separators). It is `None` until the shell says something,
 //!   and a reported value survives because it describes the shell, not the grid.
-//! - [`Screen::prompt_state`] is what OSC 133 last said about the prompt; `cd` may only be
-//!   written while it is [`PromptState::Ready`].
+//! - [`Screen::prompt_state`] is what OSC 133 last said about the prompt. A caller that writes
+//!   a line must treat it as a hint only: a marker cannot distinguish "at a prompt" from
+//!   "running a command" unless the shell sends `133;C`, so the UI combines it with a quiet
+//!   output window.
 //!
 //! ## What is deliberately not modelled
 //!
@@ -609,8 +611,9 @@ impl Screen {
 
     /// Where the shell says it is, from the OSC 133 prompt markers.
     ///
-    /// [`PromptState::Ready`] is the only state in which the UI may write a `cd` into the
-    /// session; see [`PromptState`] for why the other two are not safe for that.
+    /// A hint, not a permission: [`PromptState::Ready`] additionally needs quiet output before
+    /// a caller may write a line, because a running command also reports `Ready` until the
+    /// shell sends `133;C`. [`PromptState::Running`] never authorises a write.
     #[must_use]
     pub fn prompt_state(&self) -> PromptState {
         self.prompt_state
