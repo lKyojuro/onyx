@@ -570,8 +570,12 @@ mod tests {
         indexer.watch_root(root.clone()).unwrap();
         assert_eq!(indexer.watched_roots().len(), 1);
 
+        // The deadline bounds a hanging test, not the indexer's latency: on a loaded CI runner
+        // the watcher's debounce window plus the batch upsert can take seconds, and a tighter
+        // wait turns a slow machine into a failure of the indexer it is measuring.
+        const INDEXER_WAIT: Duration = Duration::from_secs(15);
         let wait_for_hit = |query_text: &str, expected_count: usize| -> bool {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + INDEXER_WAIT;
             while Instant::now() < deadline {
                 let guard = shared.as_ref();
                 {
