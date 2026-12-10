@@ -1212,11 +1212,15 @@ mod tests {
         }
     }
 
-    /// Compares directories through their OSC 7 URLs, so separator style, verbatim prefixes and
-    /// the drive letter's case cannot make an equal directory look different.
+    /// Resolves both directory paths before comparing them so Windows 8.3 aliases match long names.
     fn same_directory(reported: &Path, expected: &Path) -> bool {
-        TerminalSession::osc7_file_url(reported)
-            .eq_ignore_ascii_case(&TerminalSession::osc7_file_url(expected))
+        let (Ok(reported), Ok(expected)) = (
+            std::fs::canonicalize(reported),
+            std::fs::canonicalize(expected),
+        ) else {
+            return false;
+        };
+        reported == expected
     }
 
     /// Renders the visible screen as text, for failure messages.
