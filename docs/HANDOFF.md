@@ -5,10 +5,12 @@ Sie beschreibt nur, was im Repo belegbar ist.
 
 ## Wo der Stand steht
 
-- Branch `main`, Arbeitsbaum sauber, **alles gepusht** (kein Force).
+- Branch `main`, Arbeitsbaum sauber (kein Force).
 - Zwei Pushes in dieser Sitzung:
   - `27fe4a6..26c7536` — die 30 übernommenen Commits aus dem Fix-Plan, die CI nie gesehen hatte.
   - `26c7536..c60b158` — die vier Commits dieser Sitzung (siehe unten).
+- **Zwei Fix-Commits liegen lokal und sind noch nicht gepusht** (`c60b158..HEAD`, Stand
+  `efe501e`). Die CI hat sie nicht gesehen; sie ist weiterhin rot auf `c60b158`.
 - Commits dieser Sitzung, chronologisch:
   - `d281656` — `all_entries` (und `secondary.all_entries`) ist `Arc<[FileEntry]>`; der Refresh-Job
     teilt die Liste, statt pro Burst jeden Eintrag zu klonen. Schreiber über `Arc::from`,
@@ -21,6 +23,17 @@ Sie beschreibt nur, was im Repo belegbar ist.
     Vertragstest `index_groups_describe_the_same_sections_as_entry_groups`.
   - `c60b158` — Wartefrist des Watcher-Tests `incremental_indexer_detects_create_rename_delete_and_concurrent_queries`
     von 4 s auf 15 s (Details unter „CI").
+- Die beiden Fix-Commits nach dem zweiten roten Lauf, noch ungepusht:
+  - `c1a59bb` — `sync_notify_watcher` hängt den `notify`-Watcher nicht mehr ab, während der
+    USN-Journal die Volume abdeckt. Beide Quellen füttern dieselbe `pending_paths`-Map, die
+    zusammenfasst; der Journal bleibt Sicherheitsnetz. Hypothese dahinter: unter CI-Bedingungen
+    hing der beobachtete Root nur am pollenden Journal. Zusammen mit dieser Änderung wurde diese
+    Datei committet.
+  - `efe501e` — `forward_notify_event` reicht ein pfadloses `need_rescan()`-Signal als
+    `IndexerCommand::ReconcileWatchedRoots` an den Worker weiter, der die registrierten Roots
+    abgleicht (vorher wurde ein Event ohne Pfade verworfen). Dazu der Regressionstest
+    `pathless_notify_rescan_recovers_missed_rename` in `updater.rs`. Der ursprüngliche
+    Rename-Test und seine 15-s-Frist blieben unverändert.
 - Frühere Commits dieser Kette (`7ac57ea` … `18e84bc`) stehen in der Vorgängerfassung dieser Datei.
 
 ## CI
@@ -31,25 +44,34 @@ Sie beschreibt nur, was im Repo belegbar ist.
   mit `IncrementalIndexer did not index sentinel file` (Panik in `crates/onyx-search/src/lib.rs:609`).
   Formatierung, Clippy und alle anderen Suiten waren grün; die ignorierten ConPTY-Schritte und der
   Release-Build wurden wegen des Fehlers gar nicht mehr gestartet.
-- Ursache, so weit belegbar: der Test pollte 4 s auf einen Sentinel, den der Watcher nach seinem
-  Debounce-Fenster indiziert. Dieselbe Binärdatei lief in diesem Lauf in 4,2 s durch, und der Test
-  besteht lokal 12/12 seriell und 30/30 bei sechs parallelen Instanzen — die 4 s haben den Runner
-  gemessen, nicht den Indexer. Die Frist ist jetzt 15 s und begrenzt weiterhin einen echten Hänger.
-  **Nicht bewiesen** ist, ob zusätzlich ein `notify`-Event unter Last verloren geht; das bleibt ein
-  Verdacht, kein Befund.
-- `48441127240` (Push des Fixes) — Ergebnis siehe unten.
+- Erste Deutung (in `c60b158` umgesetzt): der Test pollte 4 s auf einen Sentinel, die 4 s hätten den
+  Runner gemessen. **Diese Deutung ist widerlegt** — siehe den zweiten Lauf.
+- `48441127240` (Push von `c60b158`) — **wieder rot an derselben Stelle, aber an einer anderen
+  Zusicherung**: `IncrementalIndexer did not index renamed file` (Panik in `lib.rs:634`), nach dem
+  vollen 15-Sekunden-Fenster (Suite 15,17 s, 29 passed / 1 failed). Formatierung und Clippy grün,
+  ConPTY-Schritte, Release-Build und Smoke-Test wurden übersprungen. Hätte nur die Frist gefehlt,
+  wäre dieselbe Zusicherung später erneut gescheitert; so erreicht der Test den Rename-Schritt und
+  sieht dort dauerhaft keinen Treffer. Es geht also ein Rename-Event verloren — die Frist zu
+  erhöhen ist keine Lösung.
+- `main` (Stand `c60b158`) ist damit **rot**. Die beiden Fix-Commits darüber sind ungeprüft.
+- Offen bleibt, ob einer der beiden Fixes den CI-Ausfall behebt. Die zwei roten Läufe scheiterten an
+  unterschiedlichen Zusicherungen, ein zweiter, noch unbekannter Mechanismus ist nicht
+  ausgeschlossen. Belegbar ist nur: ein Event ohne Pfade wurde verworfen (`efe501e`), und der
+  `notify`-Watcher konnte durch den Journal ersetzt werden (`c1a59bb`).
 
 ## Verifikationsstand (lokal, nach dem letzten Commit)
 
-- Grün: `cargo fmt --all -- --check`, `cargo check --workspace`,
-  `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` (23 Suiten, 813 Tests, 0 fehlgeschlagen, 6 ignoriert),
+- Grün auf `efe501e`: `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` und `cargo test --workspace` — alle Suiten
+  0 fehlgeschlagen, `onyx-search` lib 31/31 inklusive des neuen Regressionstests. Zusätzlich waren
   `cargo test -p onyx-terminal -- --ignored` (4 Tests) und
-  `cargo test -p onyx-windows -- --ignored` (1 Test) — zusammen die 5 echten ConPTY-/Shell-Hook-Tests.
+  `cargo test -p onyx-windows -- --ignored` (1 Test) grün, also die 5 echten
+  ConPTY-/Shell-Hook-Tests.
+- Die beiden Fix-Commits sind **nicht** von der CI gesehen worden; dieser Stand ist rein lokal belegt.
 - `cargo build --release` ist **am Linken gescheitert**: `error: failed to remove
   D:\Onyx\target\release\onyx.exe — Zugriff verweigert (os error 5)`, weil die laufende `onyx.exe`
-  (PID beim Bau 16224) die Datei sperrt. Die App wurde nicht beendet. Statt dessen liegt eine
-  aktuelle Debug-Binary: `target/debug/onyx.exe`, `--version` meldet `onyx 0.3.0`.
+  (PID 6300, `D:\Onyx\target\release\onyx.exe`) die Datei sperrt. Die App wurde nicht beendet. Statt
+  dessen liegt eine aktuelle Debug-Binary: `target/debug/onyx.exe`, `--version` meldet `onyx 0.3.0`.
   `target/release/onyx.exe` ist damit **älter als der Stand dieses Commits**.
 - **Nicht** verifiziert: jede GUI-Interaktion. Kein Klickpfad wurde von einem Menschen geprüft —
   weder Panel-Öffnen, Dock-Seiten, Drag-Auswahl, Esc in `vim`, noch der 240-px-Header. Prüfskript:
@@ -81,6 +103,12 @@ Bewusst offen:
 
 ## Was als Nächstes ansteht
 
+0. **Zuerst den CI-Lauf des ausstehenden Push auswerten** (`push origin main` von `c60b158` auf
+   `efe501e`). Rot an `onyx-search`: dann ist eine der beiden Hypothesen falsch, und der Rename-Pfad
+   braucht eine dritte Untersuchung — `notify`-Events auf einem überlasteten Windows-Runner direkt
+   mitschneiden (Pfad + `EventKind` + Flags), statt weiter zu raten. Grün: die Frist-Erhöhung aus
+   `c60b158` auf 15 s wieder auf einen knappen Wert zurücknehmen, damit ein echter Hänger schnell
+   auffällt.
 1. **GUI-Durchlauf** nach `docs/TERMINAL-MANUAL.md`, Befunde als Commits/Issues festhalten.
 2. Features aus `docs/TERMINAL-PLAN.md` Phase 5: Tabs (T5.1), Scrollback-Suche (T5.2), klickbare
    Pfade/URLs (T5.3), BEL-Hinweis (T5.4), Drag & Drop in das Panel (T5.5), Elevated Shell (T5.6),
