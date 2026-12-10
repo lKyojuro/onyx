@@ -48,7 +48,7 @@ impl OnyxExplorer {
 
     pub(super) fn folder_size_snapshot(&self) -> HashMap<PathBuf, u64> {
         let mut sizes = HashMap::new();
-        for entry in &self.all_entries {
+        for entry in self.all_entries.iter() {
             if entry.is_dir()
                 && let Some(cached) = self.folder_sizes.get(&entry.path)
             {
@@ -62,7 +62,7 @@ impl OnyxExplorer {
                 sizes.insert(row.entry.path.clone(), cached.total_bytes);
             }
         }
-        for entry in &self.secondary.all_entries {
+        for entry in self.secondary.all_entries.iter() {
             if entry.is_dir()
                 && let Some(cached) = self.folder_sizes.get(&entry.path)
             {
@@ -131,7 +131,7 @@ impl OnyxExplorer {
         match pane {
             PaneId::Primary => {
                 let cached_sizes = &self.folder_sizes;
-                for entry in &mut self.all_entries {
+                for entry in Arc::make_mut(&mut self.all_entries) {
                     if !entry.is_dir() || entry.is_symlink || entry.attributes.reparse_point {
                         continue;
                     }
@@ -147,7 +147,7 @@ impl OnyxExplorer {
             }
             PaneId::Secondary => {
                 let cached_sizes = &self.folder_sizes;
-                for entry in &mut self.secondary.all_entries {
+                for entry in Arc::make_mut(&mut self.secondary.all_entries) {
                     if !entry.is_dir() || entry.is_symlink || entry.attributes.reparse_point {
                         continue;
                     }
@@ -221,8 +221,8 @@ impl OnyxExplorer {
                         return;
                     }
                     let all_entries = match pane {
-                        PaneId::Primary => &mut explorer.all_entries,
-                        PaneId::Secondary => &mut explorer.secondary.all_entries,
+                        PaneId::Primary => Arc::make_mut(&mut explorer.all_entries),
+                        PaneId::Secondary => Arc::make_mut(&mut explorer.secondary.all_entries),
                     };
                     for (path, cached) in hits {
                         for entry in all_entries.iter_mut() {
@@ -400,8 +400,8 @@ impl OnyxExplorer {
                         );
                         explorer.folder_sizes.put(&path, cached);
                         let all_entries = match pane {
-                            PaneId::Primary => &mut explorer.all_entries,
-                            PaneId::Secondary => &mut explorer.secondary.all_entries,
+                            PaneId::Primary => Arc::make_mut(&mut explorer.all_entries),
+                            PaneId::Secondary => Arc::make_mut(&mut explorer.secondary.all_entries),
                         };
                         for entry in all_entries {
                             if same_path(&entry.path, &path) {

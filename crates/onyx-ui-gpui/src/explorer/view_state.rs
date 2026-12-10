@@ -350,8 +350,9 @@ struct ViewRefreshJob {
     inputs: ViewRefreshInputs,
     /// Copy of the cached folder sizes the two sources can use, for the size overlay.
     folder_sizes: FolderSizeCache,
-    primary_source: Vec<FileEntry>,
-    secondary_source: Vec<FileEntry>,
+    /// The panes' listings, shared with the panes rather than copied for the job.
+    primary_source: Arc<[FileEntry]>,
+    secondary_source: Arc<[FileEntry]>,
     selection: ViewRefreshSelection,
     follow: ViewRefreshFollow,
 }
@@ -666,8 +667,10 @@ impl OnyxExplorer {
     /// Captures the inputs of one refresh on the UI thread, or `None` when it is stale.
     ///
     /// The result is the whole job: both panes' entries, the folder sizes they can use and the
-    /// state the lists are built for. The entry copies here are the only work a refresh does on
-    /// the UI thread, once per keystroke burst.
+    /// state the lists are built for. The listings are shared through their `Arc`, so the only
+    /// work a refresh does on the UI thread is the folder-size snapshot, once per keystroke burst.
+    /// A folder-size result that lands while a job still holds the listing pays one copy-on-write
+    /// clone of the slice in [`OnyxExplorer`]'s own update path.
     fn start_view_refresh_job(
         &mut self,
         generation: GenerationId,
@@ -683,8 +686,8 @@ impl OnyxExplorer {
             primary: self.capture_pane_selection_paths(PaneId::Primary),
             secondary: self.capture_pane_selection_paths(PaneId::Secondary),
         };
-        let primary_source = self.all_entries.clone();
-        let secondary_source = self.secondary.all_entries.clone();
+        let primary_source = Arc::clone(&self.all_entries);
+        let secondary_source = Arc::clone(&self.secondary.all_entries);
         let folder_sizes =
             folder_sizes_for(&[&primary_source, &secondary_source], &self.folder_sizes);
         Some(ViewRefreshJob {
@@ -1400,8 +1403,8 @@ mod tests {
             generation,
             inputs,
             folder_sizes: FolderSizeCache::new(16),
-            primary_source: source,
-            secondary_source: Vec::new(),
+            primary_source: source.into(),
+            secondary_source: Arc::default(),
             selection,
             follow,
         }

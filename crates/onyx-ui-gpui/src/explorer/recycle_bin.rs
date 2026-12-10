@@ -210,7 +210,7 @@ impl OnyxExplorer {
         self.list_mode = ListMode::RecycleBin;
         self.search_hits.clear();
         self.recycle_items.clear();
-        self.all_entries.clear();
+        self.all_entries = Arc::default();
         self.entries.clear();
         self.clear_pane_selection(PaneId::Primary);
         self.inline_rename = None;
@@ -253,7 +253,12 @@ impl OnyxExplorer {
             Ok(items) => {
                 self.recycle_items = items;
                 self.recycle_bin_has_items = !self.recycle_items.is_empty();
-                self.all_entries = self.recycle_items.iter().map(recycle_bin_row).collect();
+                self.all_entries = self
+                    .recycle_items
+                    .iter()
+                    .map(recycle_bin_row)
+                    .collect::<Vec<_>>()
+                    .into();
                 self.error_message = None;
                 // The rows are built on a worker; the Shell's own row icons, the first-row
                 // selection and the preview follow once they are installed.
@@ -264,7 +269,7 @@ impl OnyxExplorer {
             }
             Err(err) => {
                 self.recycle_items.clear();
-                self.all_entries.clear();
+                self.all_entries = Arc::default();
                 self.entries.clear();
                 self.clear_pane_selection(PaneId::Primary);
                 self.error_message = Some(err.to_string());

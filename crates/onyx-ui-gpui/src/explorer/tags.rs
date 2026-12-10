@@ -286,7 +286,7 @@ impl OnyxExplorer {
                         explorer.tag_counts = counts;
                         sort_entries(&mut entries, explorer.sort_spec);
                         let total = entries.len();
-                        explorer.all_entries = entries;
+                        explorer.all_entries = Arc::from(entries);
                         // The tagged rows are ordered on a worker; their icons, thumbnails and
                         // tags follow once they are installed.
                         explorer.request_view_refresh_now_with(
@@ -297,13 +297,13 @@ impl OnyxExplorer {
                             Some(format!("Showing {total} item(s) tagged {}.", tag.label()));
                     }
                     Ok(Err(err)) => {
-                        explorer.all_entries.clear();
+                        explorer.all_entries = Arc::default();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
                         explorer.error_message = Some(err.to_string());
                     }
                     Err(_) => {
-                        explorer.all_entries.clear();
+                        explorer.all_entries = Arc::default();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
                         explorer.error_message =

@@ -246,7 +246,8 @@ struct SecondaryPane {
     path: PathBuf,
     history: NavHistory,
     tabs: TabManager,
-    all_entries: Vec<FileEntry>,
+    /// The full, sorted listing. Shared with the refresh job instead of copied per burst.
+    all_entries: Arc<[FileEntry]>,
     entries: Vec<FileEntry>,
     selected_index: Option<usize>,
     selection: PaneSelection,
@@ -279,7 +280,7 @@ impl SecondaryPane {
             history: NavHistory::with_initial(path.clone()),
             tabs: TabManager::new(path.clone()),
             path,
-            all_entries: Vec::new(),
+            all_entries: Arc::default(),
             entries: Vec::new(),
             selected_index: None,
             selection: PaneSelection::default(),
@@ -487,7 +488,10 @@ pub struct OnyxExplorer {
     pub(crate) show_hidden: bool,
     pub(crate) folder_size_mode: FolderSizeMode,
     pub(crate) sort_spec: SortSpec,
-    pub(crate) all_entries: Vec<FileEntry>,
+    /// The full, sorted listing of the primary pane. Shared with the refresh job instead of
+    /// copied once per refresh burst, which was the last full `Vec<FileEntry>` clone on the UI
+    /// thread.
+    pub(crate) all_entries: Arc<[FileEntry]>,
     pub(crate) entries: Vec<FileEntry>,
     pub(crate) tree_state: TreeState,
     pub(crate) tree_rows: Vec<TreeRow>,
@@ -958,7 +962,7 @@ impl OnyxExplorer {
             show_hidden: initial_config.show_hidden,
             folder_size_mode: initial_config.effective_folder_size_mode(),
             sort_spec: initial_sort,
-            all_entries: Vec::new(),
+            all_entries: Arc::default(),
             entries: Vec::new(),
             tree_state: TreeState::new(),
             tree_rows: Vec::new(),
@@ -1206,7 +1210,7 @@ impl OnyxExplorer {
                 sort_entries(&mut entries, self.sort_spec);
                 self.directories.put(initial_path.clone(), entries.clone());
                 self.tree_state.set_root(initial_path, entries.clone());
-                self.all_entries = entries;
+                self.all_entries = Arc::from(entries);
                 self.error_message = None;
                 self.is_loading = false;
                 // The rows are filtered and ordered on a worker; their icons and thumbnails
@@ -1240,7 +1244,7 @@ impl OnyxExplorer {
                                     .directories
                                     .put(initial_path.clone(), entries.clone());
                                 explorer.tree_state.set_root(initial_path, entries.clone());
-                                explorer.all_entries = entries;
+                                explorer.all_entries = Arc::from(entries);
                                 explorer.error_message = None;
                                 // The first listing of the window: the worker installs the rows
                                 // and the completion runs the pending selection, the folder-size
@@ -1251,7 +1255,7 @@ impl OnyxExplorer {
                                 );
                             }
                             Err(err) => {
-                                explorer.all_entries.clear();
+                                explorer.all_entries = Arc::default();
                                 explorer.entries.clear();
                                 explorer.tree_rows.clear();
                                 explorer.error_message = Some(err.to_string());

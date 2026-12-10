@@ -646,7 +646,7 @@ impl OnyxExplorer {
             } else {
                 self.tree_state.set_root(path.clone(), cached.clone());
             }
-            self.all_entries = cached;
+            self.all_entries = Arc::from(cached);
             // The cached rows are filtered and ordered on a worker now; the pending selection,
             // the icons and the thumbnails come from the completion below.
             self.request_view_refresh_now_with(
@@ -657,7 +657,7 @@ impl OnyxExplorer {
             if !same_root {
                 self.tree_state.set_root(path.clone(), Vec::new());
             }
-            self.all_entries.clear();
+            self.all_entries = Arc::default();
             self.entries.clear();
             self.tree_rows.clear();
         }
@@ -764,7 +764,7 @@ impl OnyxExplorer {
                         } else {
                             explorer.tree_state.set_root(path, entries.clone());
                         }
-                        explorer.all_entries = entries;
+                        explorer.all_entries = Arc::from(entries);
                         explorer.error_message = None;
                         if flatten_active {
                             let total = explorer.all_entries.len();
@@ -795,7 +795,7 @@ impl OnyxExplorer {
                                 Some((arch_path.clone(), None));
                         }
                         explorer.flatten_truncated = false;
-                        explorer.all_entries.clear();
+                        explorer.all_entries = Arc::default();
                         explorer.entries.clear();
                         explorer.tree_rows.clear();
                         explorer.clear_pane_selection(PaneId::Primary);
@@ -1070,7 +1070,7 @@ impl OnyxExplorer {
                     .tree_state
                     .set_root(path.clone(), cached.clone());
             }
-            self.secondary.all_entries = cached;
+            self.secondary.all_entries = Arc::from(cached);
             self.request_view_refresh_now_with(
                 view_state::ViewRefreshFollow::installed_listing(),
                 cx,
@@ -1079,7 +1079,7 @@ impl OnyxExplorer {
             if !same_root {
                 self.secondary.tree_state.set_root(path.clone(), Vec::new());
             }
-            self.secondary.all_entries.clear();
+            self.secondary.all_entries = Arc::default();
             self.secondary.entries.clear();
             self.secondary.tree_rows.clear();
         }
@@ -1169,7 +1169,7 @@ impl OnyxExplorer {
                                 .tree_state
                                 .set_root(path, entries.clone());
                         }
-                        explorer.secondary.all_entries = entries;
+                        explorer.secondary.all_entries = Arc::from(entries);
                         explorer.secondary.error_message = None;
                         explorer.request_view_refresh_now_with(
                             view_state::ViewRefreshFollow::folder_listing(PaneId::Secondary),
@@ -1188,7 +1188,7 @@ impl OnyxExplorer {
                             explorer.pending_archive_password_prompt =
                                 Some((arch_path.clone(), None));
                         }
-                        explorer.secondary.all_entries.clear();
+                        explorer.secondary.all_entries = Arc::default();
                         explorer.secondary.entries.clear();
                         explorer.secondary.tree_rows.clear();
                         explorer.clear_pane_selection(PaneId::Secondary);

@@ -394,7 +394,7 @@ impl OnyxExplorer {
             PaneId::Secondary => &self.secondary.all_entries,
         };
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for entry in source {
+        for entry in source.iter() {
             if entry.is_dir() {
                 continue;
             }
