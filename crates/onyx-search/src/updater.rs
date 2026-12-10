@@ -40,6 +40,7 @@ enum IndexerCommand {
     },
     RootsChanged,
     Reconcile(PathBuf),
+    ReconcileWatchedRoots,
     Shutdown,
 }
 
@@ -98,19 +99,7 @@ impl IncrementalIndexer {
         let cancel = CancellationToken::new();
 
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
-            Ok(event) => {
-                // Ignore pure read/access notifications that do not mutate metadata or content.
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                if !event.paths.is_empty() {
-                    let action = classify_event_kind(&event.kind);
-                    let _ = event_tx.send(IndexerCommand::FsEvents {
-                        paths: event.paths,
-                        action,
-                    });
-                }
-            }
+            Ok(event) => forward_notify_event(event, &event_tx),
             Err(err) => {
                 tracing::warn!(error = %err, "IncrementalIndexer filesystem watcher error");
             }
@@ -347,6 +336,19 @@ impl Drop for IncrementalIndexer {
     }
 }
 
+fn forward_notify_event(event: Event, tx: &std_mpsc::Sender<IndexerCommand>) {
+    // Windows reports lost change details with a rescan flag and no paths.
+    if event.need_rescan() {
+        let _ = tx.send(IndexerCommand::ReconcileWatchedRoots);
+    } else if !matches!(event.kind, EventKind::Access(_)) && !event.paths.is_empty() {
+        let action = classify_event_kind(&event.kind);
+        let _ = tx.send(IndexerCommand::FsEvents {
+            paths: event.paths,
+            action,
+        });
+    }
+}
+
 fn classify_event_kind(kind: &EventKind) -> PathAction {
     match kind {
         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) => PathAction::CreateOrRename,
@@ -459,6 +461,7 @@ fn run_indexer_loop(
     let mut pending_checkpoints: Vec<(String, u64, i64)> = Vec::new();
     let mut usn_pool = UsnVolumePool::default();
     let mut need_usn_sync = false;
+    let mut rescan_watched_roots = false;
 
     while !cancel.is_cancelled() {
         let mut received_any_cmd = false;
@@ -474,6 +477,9 @@ fn run_indexer_loop(
                         }
                         IndexerCommand::RootsChanged => {
                             need_usn_sync = true;
+                        }
+                        IndexerCommand::ReconcileWatchedRoots => {
+                            rescan_watched_roots = true;
                         }
                         IndexerCommand::Reconcile(root) => {
                             if !pending_reconciles.contains(&root) {
@@ -498,6 +504,9 @@ fn run_indexer_loop(
                         }
                         IndexerCommand::RootsChanged => {
                             need_usn_sync = true;
+                        }
+                        IndexerCommand::ReconcileWatchedRoots => {
+                            rescan_watched_roots = true;
                         }
                         IndexerCommand::Reconcile(root) => {
                             if !pending_reconciles.contains(&root) {
@@ -527,6 +536,9 @@ fn run_indexer_loop(
                     Ok(IndexerCommand::RootsChanged) => {
                         need_usn_sync = true;
                     }
+                    Ok(IndexerCommand::ReconcileWatchedRoots) => {
+                        rescan_watched_roots = true;
+                    }
                     Ok(IndexerCommand::Reconcile(root)) => {
                         if !pending_reconciles.contains(&root) {
                             pending_reconciles.push_back(root);
@@ -555,6 +567,15 @@ fn run_indexer_loop(
             let guard = lock_unpoisoned(&watched_roots);
             guard.iter().cloned().collect()
         };
+
+        if rescan_watched_roots {
+            for root in &roots_vec {
+                if !pending_reconciles.contains(root) {
+                    pending_reconciles.push_back(root.clone());
+                }
+            }
+            rescan_watched_roots = false;
+        }
 
         if need_usn_sync {
             let active = usn_pool.sync_volumes(&roots_vec, &index);
@@ -747,4 +768,51 @@ pub(crate) fn is_path_excluded(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::SearchQuery;
+    use notify::event::Flag;
+
+    #[test]
+    fn pathless_notify_rescan_recovers_missed_rename() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        let old_path = root.join("rescan_old.txt");
+        let new_path = root.join("rescan_new.txt");
+        std::fs::write(&old_path, "rename me").unwrap();
+
+        let index = Arc::new(SearchIndex::open_in_memory().unwrap());
+        index
+            .index_directory(root, &CancellationToken::new())
+            .unwrap();
+        let indexer = IncrementalIndexer::start(Arc::clone(&index), Vec::new()).unwrap();
+
+        // Register the root with the worker without subscribing to individual OS events.
+        // The rescan signal is the only notification the worker receives about the rename.
+        lock_unpoisoned(&indexer.watched_roots).insert(root.to_path_buf());
+        std::fs::rename(&old_path, &new_path).unwrap();
+        let tx = lock_unpoisoned(&indexer.cmd_tx).as_ref().unwrap().clone();
+        forward_notify_event(Event::new(EventKind::Other).set_flag(Flag::Rescan), &tx);
+
+        let query = SearchQuery {
+            text: "rescan*".to_string(),
+            ..SearchQuery::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let hits = index.query(Some(root), &query).unwrap();
+            if hits.len() == 1 && hits[0].entry.path == new_path {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rescan did not replace {old_path:?} with {new_path:?}: {hits:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
