@@ -88,7 +88,7 @@ use onyx_core::{
     GenerationId, GridSize, GroupByMode, KnownFolder, KnownFolderKind, NavHistory, OnyxError,
     OnyxResult, RemoteVirtualPath, SortColumn, SortDirection, SortSpec, TabManager, TabState,
     ThemeMode, TreeRow, TreeState, TreeToggleAction, ViewMode, expand_env_vars, format_bytes,
-    fuzzy_match, group_entries, natural_cmp, normalize_display_path, parent_row_index,
+    fuzzy_match, group_indices, natural_cmp, normalize_display_path, parent_row_index,
     sort_entries, split_autocomplete_prefix, strip_prefix_ignore_ascii_case,
 };
 use onyx_fs::{

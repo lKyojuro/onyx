@@ -23,7 +23,7 @@ use gpui_kit::{
 use onyx_config::{ColumnConfig, FileColumn, SplitOrientation};
 use onyx_core::{
     BreadcrumbSegment, FileEntry, FileTag, GridSize, GroupByMode, SortColumn, SortDirection,
-    TreeRow, ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_entries,
+    TreeRow, ViewMode, build_breadcrumbs, format_bytes, format_timestamp, group_indices,
 };
 use onyx_fs::GitFileStatus;
 use std::path::Path;
@@ -1404,7 +1404,9 @@ pub fn render_file_pane(
                 },
                 Entry(usize),
             }
-            let groups = group_entries(entries, pane_group_by);
+            // Headers and counts only: the rows keep the pane's own list, so the grouping
+            // carries positions instead of a clone of every entry.
+            let groups = group_indices(entries, pane_group_by);
             let mut flat: Vec<GroupedRow> = Vec::with_capacity(count + groups.len());
             let mut entry_cursor = 0usize;
             for group in groups {

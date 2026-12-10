@@ -126,6 +126,35 @@ impl EntryGroup {
     }
 }
 
+/// A grouped section of `FileEntry` positions, as [`group_indices_at`] returns it.
+///
+/// The same grouping as [`EntryGroup`], without a copy of every entry: the panes that only need
+/// the headers and the order - or that reorder their own list - take this instead of paying one
+/// `FileEntry` clone per item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryGroupIndices {
+    /// Stable, machine-readable group key, identical to [`EntryGroup::key`].
+    pub key: String,
+    /// Human-readable section header label, identical to [`EntryGroup::label`].
+    pub label: String,
+    /// Positions in the input slice, preserving their relative input order.
+    pub indices: Vec<usize>,
+}
+
+impl EntryGroupIndices {
+    /// Number of entries in this group.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Returns `true` if the group contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+}
+
 /// Classifies a UTC Unix timestamp (seconds) into a `DateBucket` relative to `now_utc_secs`.
 #[must_use]
 pub fn classify_date_bucket(modified_utc_secs: Option<i64>, now_utc_secs: i64) -> DateBucket {
@@ -229,6 +258,13 @@ pub fn group_entries(entries: &[FileEntry], mode: GroupByMode) -> Vec<EntryGroup
     group_entries_at(entries, mode, Utc::now().timestamp())
 }
 
+/// Groups `entries` into their positions according to `mode`, using the current UTC wall-clock
+/// time.
+#[must_use]
+pub fn group_indices(entries: &[FileEntry], mode: GroupByMode) -> Vec<EntryGroupIndices> {
+    group_indices_at(entries, mode, Utc::now().timestamp())
+}
+
 /// Groups `entries` according to `mode` using an explicit `now_utc_secs` reference timestamp.
 ///
 /// - Empty input always returns an empty `Vec`.
@@ -240,23 +276,48 @@ pub fn group_entries_at(
     mode: GroupByMode,
     now_utc_secs: i64,
 ) -> Vec<EntryGroup> {
+    group_indices_at(entries, mode, now_utc_secs)
+        .into_iter()
+        .map(|group| EntryGroup {
+            key: group.key,
+            label: group.label,
+            entries: group
+                .indices
+                .into_iter()
+                .map(|index| entries[index].clone())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Groups `entries` into their positions according to `mode` using an explicit
+/// `now_utc_secs` reference timestamp.
+///
+/// Same rules and ordering as [`group_entries_at`]; the groups carry positions instead of copies
+/// of the entries.
+#[must_use]
+pub fn group_indices_at(
+    entries: &[FileEntry],
+    mode: GroupByMode,
+    now_utc_secs: i64,
+) -> Vec<EntryGroupIndices> {
     if entries.is_empty() {
         return Vec::new();
     }
 
     if mode == GroupByMode::None {
-        return vec![EntryGroup {
+        return vec![EntryGroupIndices {
             key: "all".to_string(),
             label: "All Items".to_string(),
-            entries: entries.to_vec(),
+            indices: (0..entries.len()).collect(),
         }];
     }
 
-    // Store (primary_rank, EntryGroup) keyed by stable group key.
+    // Store (primary_rank, EntryGroupIndices) keyed by stable group key.
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
-    let mut buckets: Vec<(u8, EntryGroup)> = Vec::new();
+    let mut buckets: Vec<(u8, EntryGroupIndices)> = Vec::new();
 
-    for entry in entries {
+    for (position, entry) in entries.iter().enumerate() {
         let (rank, key, label) = match mode {
             GroupByMode::None => (0, "all".to_string(), "All Items".to_string()),
             GroupByMode::Kind => kind_group_descriptor(entry),
@@ -280,16 +341,16 @@ pub fn group_entries_at(
         };
 
         if let Some(&idx) = index_by_key.get(&key) {
-            buckets[idx].1.entries.push(entry.clone());
+            buckets[idx].1.indices.push(position);
         } else {
             let idx = buckets.len();
             index_by_key.insert(key.clone(), idx);
             buckets.push((
                 rank,
-                EntryGroup {
+                EntryGroupIndices {
                     key,
                     label,
-                    entries: vec![entry.clone()],
+                    indices: vec![position],
                 },
             ));
         }
@@ -582,5 +643,70 @@ mod tests {
         assert_eq!(groups[3].entries[0].name, "doc.pdf");
         assert_eq!(groups[4].entries[0].name, "video.mp4");
         assert_eq!(groups[5].entries[0].name, "iso.img");
+    }
+
+    #[test]
+    fn index_groups_describe_the_same_sections_as_entry_groups() {
+        let entries = vec![
+            make_entry(
+                "main.rs",
+                FileKind::File,
+                Some("rs"),
+                100,
+                Some(NOW_UTC),
+                "",
+            ),
+            make_entry("docs", FileKind::Directory, None, 0, Some(NOW_UTC), ""),
+            make_entry(
+                "lib.rs",
+                FileKind::File,
+                Some("rs"),
+                200,
+                Some(NOW_UTC - DAY_SECS),
+                "",
+            ),
+            make_entry("photo.png", FileKind::File, Some("png"), 500, Some(0), ""),
+        ];
+        for mode in [
+            GroupByMode::None,
+            GroupByMode::Kind,
+            GroupByMode::Extension,
+            GroupByMode::ModifiedDate,
+            GroupByMode::Size,
+        ] {
+            let groups = group_entries_at(&entries, mode, NOW_UTC);
+            let index_groups = group_indices_at(&entries, mode, NOW_UTC);
+            let keys: Vec<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+            let index_keys: Vec<&str> = index_groups.iter().map(|g| g.key.as_str()).collect();
+            assert_eq!(
+                keys, index_keys,
+                "same sections in the same order: {mode:?}"
+            );
+
+            for (group, index_group) in groups.iter().zip(&index_groups) {
+                let resolved: Vec<&str> = index_group
+                    .indices
+                    .iter()
+                    .map(|index| entries[*index].name.as_str())
+                    .collect();
+                let expected: Vec<&str> = group
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                assert_eq!(resolved, expected, "same entries per section: {mode:?}");
+            }
+
+            let mut placed: Vec<usize> = index_groups
+                .iter()
+                .flat_map(|group| group.indices.iter().copied())
+                .collect();
+            placed.sort_unstable();
+            assert_eq!(
+                placed,
+                (0..entries.len()).collect::<Vec<_>>(),
+                "every entry is placed exactly once: {mode:?}"
+            );
+        }
     }
 }

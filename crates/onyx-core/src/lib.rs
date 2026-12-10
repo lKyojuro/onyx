@@ -15,8 +15,8 @@ pub use filter::{
     filter_entry_refs, fuzzy_match,
 };
 pub use group::{
-    DateBucket, EntryGroup, GroupByMode, SizeBucket, classify_date_bucket, classify_size_bucket,
-    group_entries, group_entries_at,
+    DateBucket, EntryGroup, EntryGroupIndices, GroupByMode, SizeBucket, classify_date_bucket,
+    classify_size_bucket, group_entries, group_entries_at, group_indices, group_indices_at,
 };
 pub use navigation::{NavHistory, TabManager, TabState};
 pub use path::{

@@ -470,6 +470,26 @@ fn sort_view_entries(entries: &mut [FileEntry], sort_spec: SortSpec) {
     }
 }
 
+/// Reorders `entries` into the sections [`onyx_core::group_entries`] would produce for `mode`.
+///
+/// Grouping only reorders: every position appears exactly once across the groups, so the entries
+/// are moved into place instead of being cloned into groups and flattened out again.
+fn reorder_by_group(entries: Vec<FileEntry>, mode: GroupByMode) -> Vec<FileEntry> {
+    let groups = group_indices(&entries, mode);
+    let mut slots: Vec<Option<FileEntry>> = entries.into_iter().map(Some).collect();
+    let ordered: Vec<FileEntry> = groups
+        .into_iter()
+        .flat_map(|group| group.indices)
+        .filter_map(|index| slots.get_mut(index).and_then(Option::take))
+        .collect();
+    debug_assert_eq!(
+        ordered.len(),
+        slots.len(),
+        "grouping must place every entry exactly once"
+    );
+    ordered
+}
+
 /// Copies the cached folder sizes the sources can use into a cache the worker owns.
 ///
 /// `FolderSizeCache` has no iterator, so one lookup per folder of the listing is the only way to
@@ -836,10 +856,7 @@ impl OnyxExplorer {
         } else {
             self.tree_rows.clear();
             self.entries = if self.group_by != GroupByMode::None {
-                group_entries(&primary, self.group_by)
-                    .into_iter()
-                    .flat_map(|g| g.entries)
-                    .collect()
+                reorder_by_group(primary, self.group_by)
             } else {
                 primary
             };
@@ -861,10 +878,7 @@ impl OnyxExplorer {
         } else {
             self.secondary.tree_rows.clear();
             self.secondary.entries = if self.secondary.group_by != GroupByMode::None {
-                group_entries(&secondary, self.secondary.group_by)
-                    .into_iter()
-                    .flat_map(|g| g.entries)
-                    .collect()
+                reorder_by_group(secondary, self.secondary.group_by)
             } else {
                 secondary
             };
