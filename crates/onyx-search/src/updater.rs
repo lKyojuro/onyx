@@ -390,25 +390,28 @@ fn set_usn_active_and_notify(
     }
 }
 
+/// Keeps the notify watcher attached to exactly the watched roots.
+///
+/// The journal reader does not replace it, even on a volume it covers: the journal is read in
+/// polls and lags behind a busy volume, while `notify` delivers the event as it happens. Both
+/// sources feed the same `pending_paths` map, which coalesces them, so carrying both costs
+/// duplicate events only for the debounce window and never a double upsert.
 fn sync_notify_watcher(
     watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
     notify_watched: &Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     watched_roots: &[PathBuf],
-    usn_pool: &UsnVolumePool,
 ) {
     let active_keys: HashSet<PathBuf> = watched_roots.iter().cloned().collect();
     let (to_unwatch, to_watch): (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) = {
         let notify_guard = lock_unpoisoned(notify_watched);
         let to_unwatch = notify_guard
             .iter()
-            .filter(|(canon, orig)| {
-                !active_keys.contains(*canon) || usn_pool.is_volume_active(orig)
-            })
+            .filter(|(canon, _orig)| !active_keys.contains(*canon))
             .map(|(canon, orig)| (canon.clone(), orig.clone()))
             .collect();
         let to_watch = watched_roots
             .iter()
-            .filter(|root| !usn_pool.is_volume_active(root) && !notify_guard.contains_key(*root))
+            .filter(|root| !notify_guard.contains_key(*root))
             .cloned()
             .collect();
         (to_unwatch, to_watch)
@@ -555,7 +558,7 @@ fn run_indexer_loop(
 
         if need_usn_sync {
             let active = usn_pool.sync_volumes(&roots_vec, &index);
-            sync_notify_watcher(&watcher, &notify_watched, &roots_vec, &usn_pool);
+            sync_notify_watcher(&watcher, &notify_watched, &roots_vec);
             set_usn_active_and_notify(&usn_active, &backend_callback, active);
             for root in usn_pool.collect_pending_reconcile_roots(&roots_vec) {
                 if !pending_reconciles.contains(&root) {
@@ -567,7 +570,7 @@ fn run_indexer_loop(
 
         if usn_pool.has_active_volumes() && (timed_out_for_usn || !pending_paths.is_empty()) {
             let outcome = usn_pool.poll_all(&index, &roots_vec, &excluded_dirs, &cancel);
-            sync_notify_watcher(&watcher, &notify_watched, &roots_vec, &usn_pool);
+            sync_notify_watcher(&watcher, &notify_watched, &roots_vec);
             set_usn_active_and_notify(
                 &usn_active,
                 &backend_callback,

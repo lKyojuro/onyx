@@ -131,6 +131,11 @@ impl UsnVolumePool {
         !self.volumes.is_empty()
     }
 
+    /// Whether a journal reader covers the volume `root` lives on.
+    ///
+    /// The notify watcher no longer asks: it stays attached to every watched root whether the
+    /// journal covers the volume or not. Only the tests read this.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_volume_active(&self, root: &Path) -> bool {
         extract_volume_letter(root).is_some_and(|letter| self.volumes.contains_key(&letter))

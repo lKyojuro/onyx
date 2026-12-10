@@ -1,55 +1,100 @@
-# Onyx — Übergabe (Stand: nach dem Fix-Plan)
+# Onyx — Übergabe (Stand: nach Push, CI und Review-Resten)
 
 Diese Datei existiert, damit ein neuer Chat ohne den alten Verlauf weiterarbeiten kann.
 Sie beschreibt nur, was im Repo belegbar ist.
 
 ## Wo der Stand steht
 
-- Branch `main`, Arbeitsbaum sauber. Letzte Commits (chronologisch):
-  - `7ac57ea` — Fix-Plan aus dem Review (`docs/FIX-PLAN.md`), nur verifizierte Befunde
-  - `2c92cd2` — Welle 1: Paste-Injection, OSC-7-Politik, Scrollregion, Alt-Screen-Modi,
-    Writer-Thread, Shell-Reaping, Teardown, Doku/CI
-  - `b770ac4` — Welle 2: Esc/Ctrl+C/Ctrl+A wie Windows Terminal, Auswahl + Cursor sichtbar,
-    Header bei 240 px, Clear-Gate, kein `is_dir()` pro Frame
-  - `73f8970` — Welle 3: Filter/Sortierung aus dem UI-Thread (Tastenpfad),
-    Preview-Cache ohne Volltextvergleich, Pending-cd sichtbar
-  - `18e84bc` — F7 fertig: alle 13 verbliebenen Refresh-Aufrufe asynchron
-- **Alles committet, nichts gepusht.** `git rev-list --count origin/main..HEAD` steht bei 29.
-  CI hat keinen dieser Commits gesehen, auch nicht die neuen `--ignored`-Schritte in
-  `.github/workflows/ci.yml`.
+- Branch `main`, Arbeitsbaum sauber, **alles gepusht** (kein Force).
+- Zwei Pushes in dieser Sitzung:
+  - `27fe4a6..26c7536` — die 30 übernommenen Commits aus dem Fix-Plan, die CI nie gesehen hatte.
+  - `26c7536..c60b158` — die vier Commits dieser Sitzung (siehe unten).
+- Commits dieser Sitzung, chronologisch:
+  - `d281656` — `all_entries` (und `secondary.all_entries`) ist `Arc<[FileEntry]>`; der Refresh-Job
+    teilt die Liste, statt pro Burst jeden Eintrag zu klonen. Schreiber über `Arc::from`,
+    Mutationen pro Treffer über `Arc::make_mut`.
+  - `7b70087` — Archiv-, Remote- und Share-Listings bringen ihren `SortSpec` in den Task mit, der
+    sie erzeugt; die Completion sortiert nicht mehr auf dem UI-Thread.
+  - `3e17c64` — `group_indices`/`group_indices_at` in `onyx-core`: Gruppen als Positionen statt
+    Eintragskopien, `group_entries_at` darauf neu aufgebaut. Die Pane ordnet ihre eigene Liste
+    durch Verschieben um, der gruppierte Zeilenbau klont keinen Ordner mehr pro Frame. Neuer
+    Vertragstest `index_groups_describe_the_same_sections_as_entry_groups`.
+  - `c60b158` — Wartefrist des Watcher-Tests `incremental_indexer_detects_create_rename_delete_and_concurrent_queries`
+    von 4 s auf 15 s (Details unter „CI").
+- Frühere Commits dieser Kette (`7ac57ea` … `18e84bc`) stehen in der Vorgängerfassung dieser Datei.
 
-## Verifikationsstand (ehrlich)
+## CI
+
+- `48437249271` (Push der 30 Commits) — **rot** an genau einer Stelle:
+  `cargo test --workspace` scheiterte an
+  `onyx-search::tests::incremental_indexer_detects_create_rename_delete_and_concurrent_queries`
+  mit `IncrementalIndexer did not index sentinel file` (Panik in `crates/onyx-search/src/lib.rs:609`).
+  Formatierung, Clippy und alle anderen Suiten waren grün; die ignorierten ConPTY-Schritte und der
+  Release-Build wurden wegen des Fehlers gar nicht mehr gestartet.
+- Ursache, so weit belegbar: der Test pollte 4 s auf einen Sentinel, den der Watcher nach seinem
+  Debounce-Fenster indiziert. Dieselbe Binärdatei lief in diesem Lauf in 4,2 s durch, und der Test
+  besteht lokal 12/12 seriell und 30/30 bei sechs parallelen Instanzen — die 4 s haben den Runner
+  gemessen, nicht den Indexer. Die Frist ist jetzt 15 s und begrenzt weiterhin einen echten Hänger.
+  **Nicht bewiesen** ist, ob zusätzlich ein `notify`-Event unter Last verloren geht; das bleibt ein
+  Verdacht, kein Befund.
+- `48441127240` (Push des Fixes) — Ergebnis siehe unten.
+
+## Verifikationsstand (lokal, nach dem letzten Commit)
 
 - Grün: `cargo fmt --all -- --check`, `cargo check --workspace`,
-  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
-  (23 Suiten, ~770 Tests), `cargo test -p onyx-terminal -- --ignored` und
-  `-p onyx-windows -- --ignored` (5 echte ConPTY-/Shell-Hook-Tests).
-- **Nicht** verifiziert: jede GUI-Interaktion. Kein Klickpfad wurde von einem Menschen
-  geprüft — weder Panel-Öffnen, Dock-Seiten, Drag-Auswahl, Esc in `vim`, noch der
-  240-px-Header. Prüfskript: `docs/TERMINAL-MANUAL.md` (Schritte A–AJ).
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace` (23 Suiten, 813 Tests, 0 fehlgeschlagen, 6 ignoriert),
+  `cargo test -p onyx-terminal -- --ignored` (4 Tests) und
+  `cargo test -p onyx-windows -- --ignored` (1 Test) — zusammen die 5 echten ConPTY-/Shell-Hook-Tests.
+- `cargo build --release` ist **am Linken gescheitert**: `error: failed to remove
+  D:\Onyx\target\release\onyx.exe — Zugriff verweigert (os error 5)`, weil die laufende `onyx.exe`
+  (PID beim Bau 16224) die Datei sperrt. Die App wurde nicht beendet. Statt dessen liegt eine
+  aktuelle Debug-Binary: `target/debug/onyx.exe`, `--version` meldet `onyx 0.3.0`.
+  `target/release/onyx.exe` ist damit **älter als der Stand dieses Commits**.
+- **Nicht** verifiziert: jede GUI-Interaktion. Kein Klickpfad wurde von einem Menschen geprüft —
+  weder Panel-Öffnen, Dock-Seiten, Drag-Auswahl, Esc in `vim`, noch der 240-px-Header. Prüfskript:
+  `docs/TERMINAL-MANUAL.md` (Schritte A–AJ).
+
+## Review-Reste: was erledigt ist und was nicht
+
+Erledigt (in `d281656`, `7b70087`, `3e17c64`):
+
+- Der letzte vollständige `Vec<FileEntry>`-Klon pro Refresh-Burst ist weg (`all_entries` als `Arc`).
+  Der Kommentar an `start_view_refresh_job` sagt jetzt, was tatsächlich noch auf dem UI-Thread
+  läuft: der Folder-Size-Snapshot.
+- `sort_entries` läuft für Archiv, Remote und UNC-Shares im jeweiligen Worker. Die lokale
+  Enumeration (`FsEngine::enumerate_dir`), der Flatten-Pfad und der Preflight sortieren schon im
+  Worker; ihre Sortieraufrufe in den Completions sind entfallen.
+- `group_entries` klont keine Einträge mehr für die beiden Aufrufer, die nur Kopfzeilen bzw. eine
+  Umsortierung brauchen (Indizes statt Einträge).
+
+Bewusst offen:
+
+- `tags.rs` sortiert die Tag-Liste weiterhin in der Completion auf dem UI-Thread. Das war im
+  Handoff nicht als Rest benannt, die Tag-Liste ist meist klein, und der Weg dorthin ist derselbe
+  wie bei den drei erledigten Quellen.
+- Preview-Cache: die Sekundenauflösung der mtime ist bereits an der Sache dokumentiert
+  (`CachedCodePreview::matches_identity` und `cached_code_preview` in
+  `crates/onyx-ui-gpui/src/components/preview_pane.rs`) — es wurde nichts geändert. Ein
+  Revisionstoken wäre nicht billig: er müsste aus dem Watcher kommen, und `FileEntry.modified`
+  trägt im ganzen Repo nur Sekunden.
 
 ## Was als Nächstes ansteht
 
-1. **Push** (`git push`) — braucht die Freigabe des Nutzers; danach läuft CI zum ersten Mal
-   über diese Commits und über die ignorierten ConPTY-Tests.
-2. **GUI-Durchlauf** nach `docs/TERMINAL-MANUAL.md`, Befunde als Issues/Commits festhalten.
-3. Offene Punkte aus `docs/FIX-PLAN.md`, die bewusst nicht angefasst wurden:
-   - `docs/TERMINAL-PLAN.md` Phase 5: Scrollback-Suche, Tabs, Links (OSC 8), IME,
-     Elevated Shell. Das sind Features, keine Defekte.
-   - Reste aus den Agentenberichten: der letzte `Vec<FileEntry>`-Klon pro Refresh-Burst
-     (`all_entries` als `Arc`), Preview-Cache unterscheidet nur auf Sekunden,
-     `group_entries` klont jeden Eintrag, `sort_entries` läuft bei nicht-vorsortierten
-     Quellen (Archiv/Remote/UNC) noch auf dem UI-Thread.
-4. Kleinere Ehrlichkeitspunkte: Badge-Tooltip ohne Session, Tooltip-Texte für
-   `cmd.exe`, `docs/PERFORMANCE.md`-Zahlen stammen aus einem unruhigen Messlauf
-   (sechs parallele Builds) — auf ruhiger Maschine neu messen.
+1. **GUI-Durchlauf** nach `docs/TERMINAL-MANUAL.md`, Befunde als Commits/Issues festhalten.
+2. Features aus `docs/TERMINAL-PLAN.md` Phase 5: Tabs (T5.1), Scrollback-Suche (T5.2), klickbare
+   Pfade/URLs (T5.3), BEL-Hinweis (T5.4), Drag & Drop in das Panel (T5.5), Elevated Shell (T5.6),
+   Splits (T5.8). Erledigt ist dort nur T5.7 (Mouse-Reporting). Das sind Features, keine Defekte.
+3. Kleinere Ehrlichkeitspunkte: Badge-Tooltip ohne Session, Tooltip-Texte für `cmd.exe`,
+   `docs/PERFORMANCE.md`-Zahlen stammen aus einem unruhigen Messlauf (sechs parallele Builds) —
+   auf ruhiger Maschine neu messen.
 
 ## Wie man hier weiterarbeitet
 
 - Bauen: `cargo build --release` (dauert wegen `lto = "fat"` ~10 min). Die laufende
   `onyx.exe` sperrt `target/release/onyx.exe`; vor dem Linken schließen.
 - Gates wie in `AGENTS.md`; zusätzlich die ignorierten Tests:
-  `cargo test -p onyx-terminal -- --ignored`.
+  `cargo test -p onyx-terminal -- --ignored` und `cargo test -p onyx-windows -- --ignored`.
 - Architektur des Terminals: `docs/ARCHITECTURE.md`, Entscheidung: `docs/decisions/0005-*.md`,
   manuelle Prüfung: `docs/TERMINAL-MANUAL.md`, Feature-Plan: `docs/TERMINAL-PLAN.md`,
   Defekt-Plan: `docs/FIX-PLAN.md`.
