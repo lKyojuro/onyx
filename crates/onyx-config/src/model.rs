@@ -1,6 +1,7 @@
 use crate::keybindings::KeyBindingsConfig;
 use onyx_core::{
-    FavoriteItem, FolderIconStyle, GridSize, GroupByMode, SortSpec, ThemeMode, ViewMode,
+    FavoriteItem, FolderIconColor, FolderIconStyle, GridSize, GroupByMode, SortSpec, ThemeMode,
+    ViewMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -107,6 +108,12 @@ pub struct AppConfig {
     /// Visual style for vector folder icons (`Warm`, `Obsidian`, `Classic`).
     #[serde(default)]
     pub folder_icon_style: FolderIconStyle,
+    /// Optional color override for folder icons in the file list and grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_icon_color: Option<FolderIconColor>,
+    /// When `true`, renders file-list folders in the clean flat Simple design (with empty & full states).
+    #[serde(default)]
+    pub simple_folder_icons: bool,
     pub show_hidden: bool,
     pub show_system: bool,
     pub default_view: ViewMode,
@@ -151,7 +158,7 @@ pub struct AppConfig {
     /// Verify copied/moved files byte-for-byte against their source before completing.
     #[serde(default)]
     pub verify_transfers: bool,
-    /// Whether the docked shell follows the active folder by writing a `cd` when it is idle.
+    /// Whether the docked shell follows folder changes in its original tab when it is idle.
     #[serde(default = "default_true")]
     pub terminal_follow_folder: bool,
     /// Font size of the docked terminal's grid in logical pixels, rewritten by the panel's zoom
@@ -183,6 +190,8 @@ impl Default for AppConfig {
             theme: ThemeMode::default(),
             accent_hex: None,
             folder_icon_style: FolderIconStyle::default(),
+            folder_icon_color: None,
+            simple_folder_icons: false,
             show_hidden: false,
             show_system: false,
             default_view: ViewMode::default(),

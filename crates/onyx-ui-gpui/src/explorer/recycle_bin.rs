@@ -200,8 +200,13 @@ impl OnyxExplorer {
         self.generation = self.generation.next();
         let generation = self.generation;
 
+        let path = Self::recycle_bin_path();
         if let Some(tab) = self.tabs.active_tab_mut() {
-            tab.navigate(Self::recycle_bin_path(), record_history);
+            let navigated = !same_path(&tab.path, &path);
+            tab.navigate(path.clone(), record_history);
+            if navigated {
+                self.sync_terminal_cwd(PaneId::Primary, &path, cx);
+            }
         }
         self.apply_resolved_view_for(PaneId::Primary, &Self::recycle_bin_path());
         // The bin is a list source of its own: neither a search result nor the browse

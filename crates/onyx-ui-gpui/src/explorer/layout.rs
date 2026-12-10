@@ -403,8 +403,18 @@ impl OnyxExplorer {
         if same_path(&primary, &secondary) {
             return;
         }
+        let old_owner = self.terminal_tab;
+        let primary_tab = self.terminal_tab_in_pane(PaneId::Primary);
+        let secondary_tab = self.terminal_tab_in_pane(PaneId::Secondary);
+        // Keep the shell with the directory that moved to the other pane.
+        self.terminal_tab = None;
         self.load_directory(secondary, false, true, cx);
         self.load_secondary_directory(primary, false, true, cx);
+        self.terminal_tab = match old_owner {
+            Some(tab) if Some(tab) == primary_tab => secondary_tab,
+            Some(tab) if Some(tab) == secondary_tab => primary_tab,
+            _ => old_owner,
+        };
         self.persist_session();
         cx.notify();
     }

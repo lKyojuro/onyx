@@ -639,6 +639,9 @@ pub struct OnyxExplorer {
     /// Read through [`OnyxExplorer::terminal_pending_folder`], which is what the panel shows as
     /// a "waits for the shell" hint: without it a queued `cd` behind a chatty shell is invisible.
     terminal_pending_cwd: Option<PathBuf>,
+    terminal_cwd_request: CancellationToken,
+    /// The pane and tab that own the current shell. Tab IDs are local to a pane.
+    terminal_tab: Option<(PaneId, u64)>,
     /// When the shell last produced output, for the idle gate before writing a `cd`.
     terminal_last_output_at: Instant,
     /// Whether the panel owned the keyboard on the last frame; a `cd` is never written then.
@@ -800,6 +803,8 @@ impl OnyxExplorer {
             palette: crate::theme::palette_for_mode(initial_config.theme),
             accent_rgb: fallback_accent,
             folder_icon_style: initial_config.folder_icon_style,
+            folder_icon_color: initial_config.folder_icon_color,
+            simple_folder_icons: initial_config.simple_folder_icons,
             custom_colors: None,
         };
         if let Some(custom_id) = initial_config.custom_theme.as_deref()
@@ -1070,6 +1075,8 @@ impl OnyxExplorer {
             terminal_error: None,
             terminal_cwd: None,
             terminal_pending_cwd: None,
+            terminal_cwd_request: CancellationToken::new(),
+            terminal_tab: None,
             terminal_last_output_at: Instant::now(),
             terminal_has_focus: false,
             terminal_cell_metrics: TerminalCellMetrics::default(),

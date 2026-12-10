@@ -3,11 +3,13 @@
 use crate::components::tooltip::with_tooltip;
 use crate::components::{ClickHandler, MouseMoveHandler};
 use crate::explorer::{OnyxExplorer, same_path};
-use crate::icons::{OnyxGlyph, RECYCLE_BIN_ICON_PREFIX, path_icon_key, render_glyph};
-use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_PILL, RADIUS_SM};
+use crate::icons::{
+    OnyxGlyph, RECYCLE_BIN_ICON_PREFIX, path_icon_key, render_file_folder_svg, render_glyph,
+};
+use crate::theme::{FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM};
 use gpui_kit::{
-    Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img,
+    AnyElement, Context, ExternalPaths, FontWeight, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderImage, Role, StatefulInteractiveElement, Styled, div, img,
     prelude::FluentBuilder, px, relative,
 };
 use onyx_config::{
@@ -49,7 +51,7 @@ pub fn render_sidebar(
         OnyxGlyph::Home,
         None,
         home_active,
-        false,
+        None,
         theme,
         cx.listener(move |explorer, _, _, cx| {
             explorer.navigate_to(home_target.clone(), cx);
@@ -101,14 +103,18 @@ pub fn render_sidebar(
                 let hover_target = fav.path.clone();
                 let fav_external_drop = fav.path.clone();
                 let fav_drop_hover = view.drag_hover_is(&fav.path);
-                let native_icon = view.icons.get(&path_icon_key(&fav.path)).map(Arc::clone);
+                let folder_icon = render_file_folder_svg(
+                    theme,
+                    fav_drop_hover || view.is_folder_non_empty(&fav.path),
+                    px(18.0),
+                );
                 fav_col = fav_col.child(sidebar_nav_row(
                     ("sidebar-fav", idx).into(),
                     &fav.name,
-                    OnyxGlyph::StarFilled,
-                    native_icon,
+                    OnyxGlyph::Folder,
+                    Some(folder_icon.into_any_element()),
                     is_active,
-                    true,
+                    Some(OnyxGlyph::StarFilled),
                     theme,
                     cx.listener(move |explorer, _, _, cx| {
                         explorer.navigate_to(nav_target.clone(), cx);
@@ -165,7 +171,7 @@ pub fn render_sidebar(
                 OnyxGlyph::Folder,
                 None,
                 is_active,
-                false,
+                None,
                 theme,
                 cx.listener(move |explorer, _, _, cx| {
                     explorer.navigate_to(target.clone(), cx);
@@ -203,9 +209,9 @@ pub fn render_sidebar(
         "sidebar-recycle-bin".into(),
         "Recycle Bin",
         OnyxGlyph::Trash,
-        recycle_icon,
+        recycle_icon.map(sidebar_native_icon),
         view.is_recycle_bin_mode(),
-        false,
+        None,
         theme,
         cx.listener(|explorer, _, _, cx| {
             explorer.open_recycle_bin(cx);
@@ -421,9 +427,9 @@ pub fn render_sidebar(
                 ("sidebar-net-unc", idx).into(),
                 &unc_label,
                 OnyxGlyph::Drive,
-                icon,
+                icon.map(sidebar_native_icon),
                 active,
-                true,
+                Some(OnyxGlyph::Close),
                 theme,
                 cx.listener(move |explorer, _, _, cx| {
                     explorer.navigate_to(nav_target.clone(), cx);
@@ -446,7 +452,7 @@ pub fn render_sidebar(
                 OnyxGlyph::Plus,
                 None,
                 false,
-                false,
+                None,
                 theme,
                 cx.listener(|explorer, _, window, cx| {
                     explorer.open_network_connect_dialog(window, cx);
@@ -518,7 +524,7 @@ pub fn render_sidebar(
                 OnyxGlyph::Plus,
                 None,
                 false,
-                false,
+                None,
                 theme,
                 cx.listener(|explorer, _, window, cx| {
                     explorer.open_remote_connect_dialog(window, cx);
@@ -545,7 +551,7 @@ pub fn render_sidebar(
                     OnyxGlyph::Globe,
                     None,
                     active,
-                    true,
+                    Some(OnyxGlyph::Close),
                     theme,
                     cx.listener(move |explorer, _, _, cx| {
                         explorer.navigate_to(target.clone(), cx);
@@ -755,11 +761,11 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .w_full()
-                .h(px(34.0))
-                .px(px(12.0))
-                .rounded(RADIUS_PILL)
+                .h(px(32.0))
+                .px(px(10.0))
+                .gap(px(10.0))
+                .rounded(RADIUS_MD)
                 .text_color(theme.text_secondary())
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.bg_hover()).text_color(theme.text_primary()))
@@ -767,29 +773,18 @@ pub fn render_sidebar(
                 .on_click(cx.listener(|explorer, _, window, cx| {
                     explorer.open_settings(window, cx);
                 }))
+                .child(render_glyph(
+                    OnyxGlyph::Settings,
+                    px(15.0),
+                    theme.text_secondary(),
+                ))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(10.0))
-                        .child(render_glyph(
-                            OnyxGlyph::Settings,
-                            px(15.0),
-                            theme.text_secondary(),
-                        ))
-                        .child(
-                            div()
-                                .text_size(FONT_SM)
-                                .text_color(theme.text_secondary())
-                                .child("Settings"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted())
-                        .child(view.theme.folder_icon_style.label()),
+                        .text_size(FONT_SM)
+                        .text_color(theme.text_secondary())
+                        .child("Settings"),
                 ),
             "Settings",
             Some("Ctrl+,"),
@@ -1079,6 +1074,14 @@ fn section_header(
         )
 }
 
+fn sidebar_native_icon(image: Arc<RenderImage>) -> AnyElement {
+    img(ImageSource::Render(image))
+        .w(px(18.0))
+        .h(px(18.0))
+        .flex_shrink_0()
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sidebar_nav_row<
     T: Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
@@ -1086,9 +1089,9 @@ fn sidebar_nav_row<
     id: gpui_kit::ElementId,
     label: &str,
     fallback_glyph: OnyxGlyph,
-    native_icon: Option<Arc<RenderImage>>,
+    icon: Option<AnyElement>,
     active: bool,
-    removable: bool,
+    remove_glyph: Option<OnyxGlyph>,
     theme: OnyxTheme,
     on_click: T,
     on_remove: Option<ClickHandler>,
@@ -1097,15 +1100,9 @@ fn sidebar_nav_row<
     external_drop_dir: Option<PathBuf>,
     cx: &mut Context<OnyxExplorer>,
 ) -> impl IntoElement + use<T> {
-    let icon_el = if let Some(render_img) = native_icon {
-        img(ImageSource::Render(render_img))
-            .w(px(18.0))
-            .h(px(18.0))
-            .flex_shrink_0()
-            .into_any_element()
-    } else {
+    let icon_el = icon.unwrap_or_else(|| {
         render_glyph(fallback_glyph, px(16.0), theme.sidebar_folder_tint(active)).into_any_element()
-    };
+    });
 
     let mut label_el = div()
         .flex_1()
@@ -1183,7 +1180,7 @@ fn sidebar_nav_row<
 
     row = row.child(icon_el).child(label_el.child(label.to_string()));
 
-    if removable && let Some(remove_cb) = on_remove {
+    if let (Some(glyph), Some(remove_cb)) = (remove_glyph, on_remove) {
         row = row.child(with_tooltip(
             div()
                 .id(format!("unpin-fav-{label}"))
@@ -1205,7 +1202,7 @@ fn sidebar_nav_row<
                     cx.stop_propagation();
                     remove_cb(ev, window, cx);
                 })
-                .child(render_glyph(OnyxGlyph::Close, px(12.0), theme.text_muted())),
+                .child(render_glyph(glyph, px(11.0), theme.text_secondary())),
             format!("Unpin {label}"),
             None,
             theme,

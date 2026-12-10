@@ -504,35 +504,6 @@ pub fn render_tab_bar(
             );
     }
 
-    // Settings button right before native Win11 window buttons (view/theme toggles live in Toolbar)
-    let quick_controls = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .gap(px(4.0))
-        .pr(px(6.0))
-        .child(with_tooltip(
-            fluent_button(
-                FluentButtonProps {
-                    id: "open-settings-btn".into(),
-                    glyph: Some(OnyxGlyph::Settings),
-                    label: None,
-                    active: view.settings_open,
-                    enabled: true,
-                    compact: true,
-                    min_width: px(28.0),
-                },
-                theme,
-                cx.listener(|explorer, _, window, cx| explorer.open_settings(window, cx)),
-            )
-            .aria_label("Open settings")
-            .aria_keyshortcuts("Ctrl+,"),
-            "Settings",
-            Some("Ctrl+,"),
-            theme,
-        ));
-
     // Native Windows 11 window control buttons (`WindowControlArea::Min/Max/Close`)
     // with direct GPUI click fallbacks so maximized corner/edge clicks always register on click 1.
     let window_controls = div()
@@ -605,7 +576,6 @@ pub fn render_tab_bar(
                 .bg(theme.border_subtle()),
         )
         .child(tab_strip)
-        .child(quick_controls)
         .child(window_controls)
 }
 

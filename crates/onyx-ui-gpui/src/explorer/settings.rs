@@ -625,18 +625,27 @@ impl OnyxExplorer {
         cx.notify();
     }
 
-    pub fn set_folder_icon_style(
+    pub fn set_folder_icon_color(
         &mut self,
-        style: onyx_core::FolderIconStyle,
+        color: onyx_core::FolderIconColor,
         cx: &mut Context<Self>,
     ) {
-        if self.config.folder_icon_style == style && self.theme.folder_icon_style == style {
+        if self.theme.resolved_folder_icon_color() == color {
             return;
         }
-        self.config.folder_icon_style = style;
-        self.theme.folder_icon_style = style;
+        self.config.folder_icon_color = Some(color);
+        self.theme.folder_icon_color = Some(color);
         self.persist_config();
-        self.status_message = Some(format!("Folder style: {}", style.label()));
+        cx.notify();
+    }
+
+    pub fn set_simple_folder_icons(&mut self, simple: bool, cx: &mut Context<Self>) {
+        if self.config.simple_folder_icons == simple && self.theme.simple_folder_icons == simple {
+            return;
+        }
+        self.config.simple_folder_icons = simple;
+        self.theme.simple_folder_icons = simple;
+        self.persist_config();
         cx.notify();
     }
 
@@ -800,9 +809,9 @@ impl OnyxExplorer {
         }
         self.persist_config();
         self.status_message = Some(if enable {
-            "The terminal follows the active folder.".to_string()
+            "The terminal follows its original tab.".to_string()
         } else {
-            "The terminal stays in the folder it was started in.".to_string()
+            "The terminal keeps its current folder.".to_string()
         });
         cx.notify();
     }

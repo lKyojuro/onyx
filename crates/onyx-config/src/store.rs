@@ -230,6 +230,8 @@ mod tests {
         let mut cfg = AppConfig {
             theme: ThemeMode::Light,
             accent_hex: Some("#0078D4".to_string()),
+            folder_icon_color: Some(onyx_core::FolderIconColor::White),
+            simple_folder_icons: true,
             show_hidden: true,
             show_system: false,
             default_view: ViewMode::Grid,
@@ -254,6 +256,8 @@ mod tests {
         cfg.theme = ThemeMode::System;
         cfg.accent_hex = Some("#FF5500".to_string());
         cfg.default_terminal = "cmd".to_string();
+        cfg.folder_icon_color = None;
+        cfg.simple_folder_icons = false;
         store.save_config(&cfg).unwrap();
         assert_eq!(store.load_config(), cfg);
 

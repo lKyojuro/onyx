@@ -47,6 +47,7 @@ impl OnyxExplorer {
             return;
         }
         if let Some((closing_id, title)) = closing_info {
+            self.detach_terminal_tab((PaneId::Primary, closing_id));
             let label = if title.is_empty() {
                 "Tab".to_string()
             } else {
@@ -182,6 +183,7 @@ impl OnyxExplorer {
                 if !self.secondary.tabs.close_tab(index) {
                     return;
                 }
+                self.detach_terminal_tab((PaneId::Secondary, tab_id));
                 if prev_active != self.secondary.tabs.active_tab().map(|t| t.id)
                     && let Some(tab) = self.secondary.tabs.active_tab().cloned()
                 {
@@ -300,6 +302,9 @@ impl OnyxExplorer {
                 self.load_secondary_directory(moved.path, false, true, cx);
             }
         }
+        if self.terminal_tab == Some((from_pane, tab_id)) {
+            self.terminal_tab = self.terminal_tab_in_pane(to_pane);
+        }
         self.persist_session();
         cx.notify();
     }
@@ -362,6 +367,12 @@ impl OnyxExplorer {
         secondary_tab.sort = self.secondary.sort_spec;
         secondary_tab.selected_paths = secondary_selected.into_iter().collect();
 
+        let primary_source = primary_tab_index
+            .or_else(|| (self.active_pane == PaneId::Primary).then(|| self.tabs.active_index()))
+            .and_then(|index| self.tabs.tabs().get(index))
+            .map(|tab| (PaneId::Primary, tab.id));
+        let secondary_source = self.terminal_tab_in_pane(PaneId::Secondary);
+        let swaps_tabs = primary_source.is_some() && self.tabs.tabs().len() == 1;
         if !transfer_tab_between_panes(
             &mut self.tabs,
             &mut secondary_tab,
@@ -369,6 +380,18 @@ impl OnyxExplorer {
             primary_tab_index,
         ) {
             return;
+        }
+
+        if self.terminal_tab.is_some() {
+            if self.terminal_tab == primary_source {
+                self.terminal_tab = secondary_source;
+            } else if self.terminal_tab == secondary_source {
+                if swaps_tabs || primary_source.is_none() {
+                    self.terminal_tab = self.terminal_tab_in_pane(PaneId::Primary);
+                } else if let Some(tab) = secondary_source {
+                    self.detach_terminal_tab(tab);
+                }
+            }
         }
 
         let secondary_path = secondary_tab.path.clone();
@@ -590,11 +613,12 @@ impl OnyxExplorer {
         let generation = self.generation;
 
         if let Some(tab) = self.tabs.active_tab_mut() {
+            let navigated = !same_path(&tab.path, &path);
             tab.navigate(path.clone(), record_history);
+            if navigated {
+                self.sync_terminal_cwd(PaneId::Primary, &path, cx);
+            }
         }
-        // The folder the user browses is the folder the shell should sit in; the helper itself
-        // decides whether it is safe to type a `cd` yet.
-        self.sync_terminal_cwd(cx);
         self.apply_resolved_view_for(PaneId::Primary, &path);
         // Navigating away ends the search list. The query stays in the box and
         // keeps filtering the new folder, which is what the browse list does.
@@ -1029,15 +1053,18 @@ impl OnyxExplorer {
         if record_history {
             self.secondary.history.push(path.clone());
         }
-        self.sync_terminal_cwd(cx);
         self.apply_resolved_view_for(PaneId::Secondary, &path);
         let sec_hist = self.secondary.history.clone();
         let sec_sort = self.secondary.sort_spec;
         if let Some(tab) = self.secondary.tabs.active_tab_mut() {
+            let navigated = !same_path(&tab.path, &path);
             tab.path = path.clone();
             tab.title = onyx_core::navigation::derive_tab_title(&path);
             tab.history = sec_hist;
             tab.sort = sec_sort;
+            if navigated {
+                self.sync_terminal_cwd(PaneId::Secondary, &path, cx);
+            }
         }
         if !is_same_dir_reload {
             self.clear_pane_selection(PaneId::Secondary);

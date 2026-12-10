@@ -8,7 +8,7 @@ use crate::components::tooltip::with_tooltip;
 use crate::components::{FluentButtonProps, fluent_button, fluent_chip};
 use crate::explorer::{OnyxExplorer, PaneId};
 use crate::icons::{
-    OnyxGlyph, entry_icon_key, render_folder_svg_styled, render_glyph, render_glyph_rotated,
+    OnyxGlyph, entry_icon_key, render_file_folder_svg, render_glyph, render_glyph_rotated,
 };
 use crate::theme::{FONT_MD, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use gpui_kit::{
@@ -1871,7 +1871,7 @@ fn entry_glyph(
 ) -> impl IntoElement {
     let is_dir = entry.is_dir();
     let main_icon = if is_dir {
-        render_folder_svg_styled(theme.folder_icon_style, folder_full, size).into_any_element()
+        render_file_folder_svg(theme, folder_full, size).into_any_element()
     } else if let Some(render_img) = native_icon {
         img(ImageSource::Render(render_img))
             .w(size)

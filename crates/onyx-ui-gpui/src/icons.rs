@@ -1,21 +1,22 @@
 //! Vector icons ported from `crates/onyx-ui/ui/components/icons.slint`
 //! and asynchronous Windows Shell icon decoding into `RenderImage` (BGRA).
 
+use crate::theme::OnyxTheme;
 use gpui_kit::{
     Hsla, Image, ImageFormat, ImageSource, IntoElement, ObjectFit, Pixels, RenderImage, Styled,
-    StyledImage, Transformation, img, radians, svg,
+    StyledImage, Transformation, img, px, radians, svg,
 };
 use image::{Frame, RgbaImage};
 use onyx_cache::{IconCache, RgbaImageData};
-use onyx_core::{FileEntry, FolderIconStyle, normalize_display_path};
+use onyx_core::{FileEntry, FolderIconColor, FolderIconStyle, normalize_display_path};
 use onyx_windows::RgbaIcon;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ONYX_FOLDER_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder.svg");
 const ONYX_FOLDER_FULL_SVG: &[u8] = include_bytes!("../../../assets/branding/onyx-folder-full.svg");
-const ONYX_FOLDER_WARM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const ONYX_FOLDER_WARM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 48 48" fill="none">
   <defs>
     <linearGradient id="warmFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
       <stop stop-color="#efc158"/>
@@ -26,7 +27,7 @@ const ONYX_FOLDER_WARM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
   <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#warmFolder)"/>
   <path d="M8 15.2H40" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1" stroke-linecap="round"/>
 </svg>"##;
-const ONYX_FOLDER_WARM_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const ONYX_FOLDER_WARM_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 48 48" fill="none">
   <defs>
     <linearGradient id="warmFolderFull" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
       <stop stop-color="#efc158"/>
@@ -39,7 +40,7 @@ const ONYX_FOLDER_WARM_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000
   <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#warmFolderFull)"/>
   <path d="M8 15.2H40" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1" stroke-linecap="round"/>
 </svg>"##;
-const ONYX_FOLDER_OBSIDIAN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const ONYX_FOLDER_OBSIDIAN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 48 48" fill="none">
   <defs>
     <linearGradient id="obsFolder" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
       <stop stop-color="#35353d"/>
@@ -49,7 +50,7 @@ const ONYX_FOLDER_OBSIDIAN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/
   <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="#27272c" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
   <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#obsFolder)" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
 </svg>"##;
-const ONYX_FOLDER_OBSIDIAN_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const ONYX_FOLDER_OBSIDIAN_FULL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 48 48" fill="none">
   <defs>
     <linearGradient id="obsFolderFull" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
       <stop stop-color="#35353d"/>
@@ -127,23 +128,241 @@ fn folder_svg_image_styled(style: FolderIconStyle, full: bool) -> Arc<Image> {
     }
 }
 
-/// Renders Onyx's crisp resolution-independent custom vector folder SVG in the given style.
-pub fn render_folder_svg_styled(
-    style: FolderIconStyle,
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum FolderRasterSize {
+    Small,
+    Large,
+}
+
+impl FolderRasterSize {
+    const fn pixels(self) -> u16 {
+        match self {
+            Self::Small => 96,
+            Self::Large => 384,
+        }
+    }
+}
+
+type FolderSvgCache = Mutex<HashMap<(FolderIconColor, bool, bool, FolderRasterSize), Arc<Image>>>;
+
+static FOLDER_SVG_CACHE: OnceLock<FolderSvgCache> = OnceLock::new();
+
+struct FolderColorPalette {
+    back: &'static str,
+    front_top: &'static str,
+    front_bot: &'static str,
+    front_flat: &'static str,
+    paper_back: &'static str,
+    paper_front: &'static str,
+    stroke: Option<(&'static str, &'static str)>,
+    highlight_opacity: &'static str,
+}
+
+const fn folder_palette(color: FolderIconColor) -> FolderColorPalette {
+    match color {
+        FolderIconColor::Yellow => FolderColorPalette {
+            back: "#c99330",
+            front_top: "#efc158",
+            front_bot: "#d49b35",
+            front_flat: "#e4b247",
+            paper_back: "#f3e3c2",
+            paper_front: "#fffaf0",
+            stroke: None,
+            highlight_opacity: "0.28",
+        },
+        FolderIconColor::White => FolderColorPalette {
+            back: "#b8b8c2",
+            front_top: "#f6f6f8",
+            front_bot: "#dcdce4",
+            front_flat: "#ececf0",
+            paper_back: "#8e8e98",
+            paper_front: "#ffffff",
+            stroke: Some(("#000000", "0.14")),
+            highlight_opacity: "0.55",
+        },
+        FolderIconColor::Black => FolderColorPalette {
+            back: "#1b1b20",
+            front_top: "#34343c",
+            front_bot: "#1a1a20",
+            front_flat: "#26262c",
+            paper_back: "#71717a",
+            paper_front: "#d4d4d8",
+            stroke: Some(("#ffffff", "0.18")),
+            highlight_opacity: "0.14",
+        },
+        FolderIconColor::Gray => FolderColorPalette {
+            back: "#5c606a",
+            front_top: "#9ca3af",
+            front_bot: "#767d8a",
+            front_flat: "#8b929e",
+            paper_back: "#d4d8df",
+            paper_front: "#f4f6f8",
+            stroke: None,
+            highlight_opacity: "0.24",
+        },
+        FolderIconColor::Blue => FolderColorPalette {
+            back: "#2563eb",
+            front_top: "#60a5fa",
+            front_bot: "#3b82f6",
+            front_flat: "#4f94f8",
+            paper_back: "#dbeafe",
+            paper_front: "#f5f9ff",
+            stroke: None,
+            highlight_opacity: "0.28",
+        },
+        FolderIconColor::Purple => FolderColorPalette {
+            back: "#7c3aed",
+            front_top: "#c084fc",
+            front_bot: "#9333ea",
+            front_flat: "#a855f7",
+            paper_back: "#ede9fe",
+            paper_front: "#faf7ff",
+            stroke: None,
+            highlight_opacity: "0.26",
+        },
+        FolderIconColor::Green => FolderColorPalette {
+            back: "#16a34a",
+            front_top: "#4ade80",
+            front_bot: "#22c55e",
+            front_flat: "#34d36c",
+            paper_back: "#dcfce7",
+            paper_front: "#f5fff8",
+            stroke: None,
+            highlight_opacity: "0.26",
+        },
+        FolderIconColor::Red => FolderColorPalette {
+            back: "#be123c",
+            front_top: "#fb7185",
+            front_bot: "#e11d48",
+            front_flat: "#f04465",
+            paper_back: "#ffe4e6",
+            paper_front: "#fff7f8",
+            stroke: None,
+            highlight_opacity: "0.26",
+        },
+        FolderIconColor::Orange => FolderColorPalette {
+            back: "#c2410c",
+            front_top: "#fb923c",
+            front_bot: "#ea580c",
+            front_flat: "#f37324",
+            paper_back: "#ffedd5",
+            paper_front: "#fffaf2",
+            stroke: None,
+            highlight_opacity: "0.28",
+        },
+    }
+}
+
+fn build_folder_svg_bytes(
+    color: FolderIconColor,
+    simple: bool,
     full: bool,
-    size: Pixels,
-) -> impl IntoElement {
-    img(ImageSource::Image(folder_svg_image_styled(style, full)))
+    raster: FolderRasterSize,
+) -> Vec<u8> {
+    // GPUI decodes ImageFormat::Svg at intrinsic size before laying out the image.
+    let extent = raster.pixels();
+    let p = folder_palette(color);
+    let stroke_attr = match p.stroke {
+        Some((s, op)) => format!(r#" stroke="{s}" stroke-opacity="{op}" stroke-width="1.2""#),
+        None => String::new(),
+    };
+
+    if simple {
+        // Clean, flat minimalist folder design with both Empty and Full variants.
+        let paper = if full {
+            format!(
+                r#"<rect x="9" y="11.8" width="30" height="6" rx="1.8" fill="{}"{stroke_attr}/>"#,
+                p.paper_front
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{extent}" height="{extent}" viewBox="0 0 48 48" fill="none">
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="{back}"{stroke_attr}/>
+  {paper}
+  <path d="M5 18C5 16.3431 6.34315 15 8 15H40C41.6569 15 43 16.3431 43 18V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V18Z" fill="{front}"{stroke_attr}/>
+</svg>"##,
+            back = p.back,
+            front = p.front_flat,
+        )
+        .into_bytes()
+    } else {
+        // Detailed folder design (gradient + specular edge + layered paper sheets when full).
+        let paper = if full {
+            format!(
+                r#"<rect x="11" y="11.2" width="26" height="6" rx="1.6" fill="{pb}"/>
+  <rect x="8.5" y="12.8" width="31" height="5.5" rx="1.6" fill="{pf}"{stroke_attr}/>"#,
+                pb = p.paper_back,
+                pf = p.paper_front,
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{extent}" height="{extent}" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="fg" x1="24" y1="14.5" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="{top}"/>
+      <stop offset="1" stop-color="{bot}"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.5 12.5H39C41.2091 12.5 43 14.2909 43 16.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V13Z" fill="{back}"{stroke_attr}/>
+  {paper}
+  <path d="M5 17.5C5 15.8431 6.34315 14.5 8 14.5H40C41.6569 14.5 43 15.8431 43 17.5V35C43 37.2091 41.2091 39 39 39H9C6.79086 39 5 37.2091 5 35V17.5Z" fill="url(#fg)"{stroke_attr}/>
+  <path d="M8 15.2H40" stroke="#ffffff" stroke-opacity="{hi}" stroke-width="1" stroke-linecap="round"/>
+</svg>"##,
+            top = p.front_top,
+            bot = p.front_bot,
+            back = p.back,
+            hi = p.highlight_opacity,
+        )
+        .into_bytes()
+    }
+}
+
+fn folder_svg_image_colored(
+    color: FolderIconColor,
+    simple: bool,
+    full: bool,
+    raster: FolderRasterSize,
+) -> Arc<Image> {
+    let cache = FOLDER_SVG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (color, simple, full, raster);
+    let mut images = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(images.entry(key).or_insert_with(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            build_folder_svg_bytes(color, simple, full, raster),
+        ))
+    }))
+}
+
+fn file_folder_svg_image(theme: OnyxTheme, full: bool, size: Pixels) -> Arc<Image> {
+    if !theme.simple_folder_icons && theme.folder_icon_color.is_none() {
+        return folder_svg_image_styled(theme.folder_icon_style, full);
+    }
+    folder_svg_image_colored(
+        theme.resolved_folder_icon_color(),
+        theme.simple_folder_icons,
+        full,
+        if size <= px(32.0) {
+            FolderRasterSize::Small
+        } else {
+            FolderRasterSize::Large
+        },
+    )
+}
+
+/// Renders the file pane's folder design with the selected color and occupancy state.
+pub fn render_file_folder_svg(theme: OnyxTheme, full: bool, size: Pixels) -> impl IntoElement {
+    img(ImageSource::Image(file_folder_svg_image(theme, full, size)))
         .w(size)
         .h(size)
         .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
-}
-
-/// Renders Onyx's crisp resolution-independent custom vector folder SVG (Classic style).
-#[allow(dead_code)]
-pub fn render_folder_svg(full: bool, size: Pixels) -> impl IntoElement {
-    render_folder_svg_styled(FolderIconStyle::Classic, full, size)
 }
 
 /// Standard Onyx vector icon glyphs matching `icons.slint`.
@@ -530,5 +749,44 @@ mod tests {
         assert_eq!(closed.format(), ImageFormat::Svg);
         assert_eq!(full.format(), ImageFormat::Svg);
         assert_ne!(closed.bytes(), full.bytes());
+    }
+
+    #[test]
+    fn colored_folder_svgs_distinguish_empty_full_and_simple_for_every_color() {
+        for color in onyx_core::FolderIconColor::ALL {
+            for simple in [false, true] {
+                let empty = super::folder_svg_image_colored(
+                    color,
+                    simple,
+                    false,
+                    super::FolderRasterSize::Large,
+                );
+                let full = super::folder_svg_image_colored(
+                    color,
+                    simple,
+                    true,
+                    super::FolderRasterSize::Large,
+                );
+                assert_eq!(empty.format(), ImageFormat::Svg);
+                let extent = br#"width="384" height="384""#;
+                assert!(
+                    empty
+                        .bytes()
+                        .windows(extent.len())
+                        .any(|part| part == extent)
+                );
+                assert_eq!(full.format(), ImageFormat::Svg);
+                assert_ne!(
+                    empty.bytes(),
+                    full.bytes(),
+                    "empty and full SVGs must differ for {color:?} (simple={simple})"
+                );
+            }
+            let detailed =
+                super::folder_svg_image_colored(color, false, true, super::FolderRasterSize::Large);
+            let simple =
+                super::folder_svg_image_colored(color, true, true, super::FolderRasterSize::Large);
+            assert_ne!(detailed.bytes(), simple.bytes());
+        }
     }
 }

@@ -11,7 +11,7 @@ use crate::components::animations::{
 };
 use crate::explorer::{OnyxExplorer, PaneId, same_path};
 use crate::icons::{
-    OnyxGlyph, path_icon_key, render_folder_svg_styled, render_glyph, render_glyph_rotated,
+    OnyxGlyph, path_icon_key, render_file_folder_svg, render_glyph, render_glyph_rotated,
 };
 use crate::theme::{FONT_XS, RADIUS_LG, RADIUS_PILL};
 use gpui_kit::{
@@ -269,9 +269,7 @@ fn render_held_visual(
     theme: crate::theme::OnyxTheme,
 ) -> impl IntoElement {
     let icon = match visual {
-        HeldVisual::FolderSvg => {
-            render_folder_svg_styled(theme.folder_icon_style, true, px(size)).into_any_element()
-        }
+        HeldVisual::FolderSvg => render_file_folder_svg(theme, true, px(size)).into_any_element(),
         HeldVisual::Thumbnail(thumb) => img(thumb)
             .w(px(size))
             .h(px(size))

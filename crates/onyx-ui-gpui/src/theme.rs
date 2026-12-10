@@ -9,7 +9,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, rgb, rgba, solid_background,
 };
 use onyx_config::ResolvedCustomColors;
-use onyx_core::{FolderIconStyle, ThemeMode as OnyxThemeMode};
+use onyx_core::{FolderIconColor, FolderIconStyle, ThemeMode as OnyxThemeMode};
 
 /// Default Windows 11 Dark Fluent accent (`#60cdff`).
 pub const DEFAULT_ACCENT_RGB: u32 = 0x60cdff;
@@ -235,6 +235,8 @@ pub struct OnyxTheme {
     pub palette: ThemePalette,
     pub accent_rgb: u32,
     pub folder_icon_style: FolderIconStyle,
+    pub folder_icon_color: Option<FolderIconColor>,
+    pub simple_folder_icons: bool,
     pub custom_colors: Option<ResolvedCustomColors>,
 }
 
@@ -246,12 +248,23 @@ impl Default for OnyxTheme {
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
             folder_icon_style: FolderIconStyle::Warm,
+            folder_icon_color: None,
+            simple_folder_icons: false,
             custom_colors: None,
         }
     }
 }
 
 impl OnyxTheme {
+    pub fn resolved_folder_icon_color(self) -> FolderIconColor {
+        self.folder_icon_color
+            .unwrap_or(match self.folder_icon_style {
+                FolderIconStyle::Warm => FolderIconColor::Yellow,
+                FolderIconStyle::Obsidian => FolderIconColor::Black,
+                FolderIconStyle::Classic => FolderIconColor::Purple,
+            })
+    }
+
     /// Creates a theme configured for dark or light mode with the default accent.
     #[allow(dead_code)]
     #[must_use]
@@ -262,6 +275,8 @@ impl OnyxTheme {
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
             folder_icon_style: FolderIconStyle::Warm,
+            folder_icon_color: None,
+            simple_folder_icons: false,
             custom_colors: None,
         }
     }
@@ -276,6 +291,8 @@ impl OnyxTheme {
             palette: ThemePalette::Standard,
             accent_rgb: DEFAULT_ACCENT_RGB,
             folder_icon_style: FolderIconStyle::Warm,
+            folder_icon_color: None,
+            simple_folder_icons: false,
             custom_colors: None,
         }
     }
@@ -291,6 +308,8 @@ impl OnyxTheme {
                 palette,
                 accent_rgb: spec.default_accent,
                 folder_icon_style: FolderIconStyle::Warm,
+                folder_icon_color: None,
+                simple_folder_icons: false,
                 custom_colors: None,
             }
         } else {

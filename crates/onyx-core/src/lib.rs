@@ -31,6 +31,6 @@ pub use tree::{
 };
 pub use types::{
     DriveInfo, DriveKind, FavoriteItem, FileAttributes, FileEntry, FileKind, FileTag,
-    FolderIconStyle, GenerationId, GridSize, KnownFolder, KnownFolderKind, PaneId, ThemeMode,
-    ViewMode,
+    FolderIconColor, FolderIconStyle, GenerationId, GridSize, KnownFolder, KnownFolderKind, PaneId,
+    ThemeMode, ViewMode,
 };

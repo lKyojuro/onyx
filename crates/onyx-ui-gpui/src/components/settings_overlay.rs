@@ -7,7 +7,7 @@ use crate::components::a11y;
 use crate::components::tooltip::with_tooltip;
 use crate::components::{ActionButtonProps, fluent_action_button, fluent_chip, vertical_divider};
 use crate::explorer::OnyxExplorer;
-use crate::icons::{OnyxGlyph, render_glyph};
+use crate::icons::{OnyxGlyph, render_file_folder_svg, render_glyph};
 use crate::theme::{
     ACCENT_PRESETS, CELESTIAL_THEMES, FONT_LG, FONT_SM, FONT_XS, OnyxTheme, RADIUS_LG, RADIUS_MD,
     RADIUS_SM,
@@ -18,7 +18,7 @@ use gpui_kit::{
     linear_gradient, px, rgb,
 };
 use onyx_config::{FolderSizeMode, SplitOrientation, TerminalFontFamily, UiDensity};
-use onyx_core::{FolderIconStyle, GridSize, ThemeMode, ViewMode};
+use onyx_core::{FolderIconColor, GridSize, ThemeMode, ViewMode};
 use std::path::{Path, PathBuf};
 
 const CARD_WIDTH: f32 = 960.0;
@@ -425,23 +425,91 @@ pub fn render_settings_overlay(
         );
     }
 
-    let folder_style_controls: Vec<AnyElement> = FolderIconStyle::ALL
+    let mut folder_color_controls: Vec<AnyElement> = FolderIconColor::ALL
         .into_iter()
-        .map(|style| {
+        .map(|color| {
             let handle = ring.slot();
-            let is_active = config.folder_icon_style == style;
+            let is_active = theme.resolved_folder_icon_color() == color;
+            let swatch_color: gpui_kit::Hsla = gpui_kit::rgb(color.preview_rgb()).into();
+            div()
+                .id(format!("settings-folder-color-{}", color.label()))
+                .role(Role::RadioButton)
+                .aria_label(format!("Folder color: {}", color.label()))
+                .aria_selected(is_active)
+                .track_focus(&handle)
+                .focus_visible(move |s| a11y::focus_ring_style(theme, s))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_full()
+                .cursor_pointer()
+                .border_2()
+                .border_color(if is_active {
+                    theme.text_primary()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(move |s| {
+                    if !is_active {
+                        s.border_color(theme.border_strong())
+                    } else {
+                        s
+                    }
+                })
+                .on_click(cx.listener(move |explorer, _, _, cx| {
+                    explorer.set_folder_icon_color(color, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .bg(swatch_color),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    // Live mini preview showing Empty + Full folder side by side in the chosen color & design.
+    folder_color_controls.push(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .ml(px(6.0))
+            .px(px(6.0))
+            .h(px(26.0))
+            .rounded(RADIUS_SM)
+            .bg(theme.bg_input())
+            .border_1()
+            .border_color(theme.border_subtle())
+            .child(render_file_folder_svg(theme, false, px(18.0)))
+            .child(render_file_folder_svg(theme, true, px(18.0)))
+            .into_any_element(),
+    );
+
+    let folder_design_controls: Vec<AnyElement> = [(false, "Detailed"), (true, "Simple")]
+        .into_iter()
+        .map(|(simple, label)| {
+            let handle = ring.slot();
+            let is_active = config.simple_folder_icons == simple;
             fluent_chip(
-                format!("settings-folder-style-{}", style.label()).into(),
-                style.label(),
+                format!("settings-folder-design-{label}").into(),
+                label,
                 is_active,
                 true,
                 theme,
                 Some(Box::new(cx.listener(move |explorer, _, _, cx| {
-                    explorer.set_folder_icon_style(style, cx);
+                    explorer.set_simple_folder_icons(simple, cx);
                 }))),
             )
             .role(Role::RadioButton)
-            .aria_label(format!("Folder icon style: {}", style.label()))
+            .aria_label(format!("Folder design: {label}"))
             .aria_selected(is_active)
             .track_focus(&handle)
             .focus_visible(move |s| a11y::focus_ring_style(theme, s))
@@ -980,10 +1048,16 @@ pub fn render_settings_overlay(
                     accent_controls,
                 ))
                 .child(settings_row(
-                    "Folder icon style",
-                    "Choose Warm amber, Obsidian monochrome, or Classic Onyx folders.",
+                    "Folder color",
+                    "Change the color of file-list folders (empty and full preview on the right).",
                     theme,
-                    folder_style_controls,
+                    folder_color_controls,
+                ))
+                .child(settings_row(
+                    "Folder design",
+                    "Choose Detailed (gradient & sheets) or Simple (flat minimal) folders — both show empty and full states.",
+                    theme,
+                    folder_design_controls,
                 ))
                 .child(settings_row(
                     "Custom theme (.toml)",
@@ -1171,7 +1245,7 @@ pub fn render_settings_overlay(
                 ))
                 .child(settings_row(
                     "Terminal follows the folder",
-                    "Move the docked shell to each folder you open, while it is idle and unfocused.",
+                    "Follow folder changes in the tab where the shell started, while it is idle and unfocused.",
                     theme,
                     terminal_follow_controls,
                 ));

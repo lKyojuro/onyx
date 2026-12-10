@@ -301,6 +301,7 @@ impl OnyxExplorer {
             return;
         }
         self.terminal_visible = false;
+        self.clear_pending_terminal_cwd();
         // Dropping the task cancels the poll: no timer, no notify, no render while docked away.
         self.terminal_wake_task = None;
         // The panel's own menu has no panel to point at any more.
@@ -348,7 +349,21 @@ impl OnyxExplorer {
 
     /// Drops a `cd` that was queued while the shell was busy or focused.
     pub(crate) fn clear_pending_terminal_cwd(&mut self) {
+        self.terminal_cwd_request.cancel();
         self.terminal_pending_cwd = None;
+    }
+
+    pub(super) fn terminal_tab_in_pane(&self, pane: PaneId) -> Option<(PaneId, u64)> {
+        self.pane_tabs(pane)
+            .get(self.pane_active_tab_index(pane))
+            .map(|tab| (pane, tab.id))
+    }
+
+    pub(super) fn detach_terminal_tab(&mut self, tab: (PaneId, u64)) {
+        if self.terminal_tab == Some(tab) {
+            self.terminal_tab = None;
+            self.clear_pending_terminal_cwd();
+        }
     }
 
     /// Cycles the panel through [`TerminalDock::ALL`]; the header button calls this.
@@ -394,6 +409,8 @@ impl OnyxExplorer {
         {
             return;
         }
+        self.clear_pending_terminal_cwd();
+        self.terminal_tab = None;
         if self.terminal.take().is_some() {
             // The shell exited: drop the dead pseudo console so reopening the panel starts a
             // fresh one instead of typing into a closed pipe.
@@ -409,6 +426,12 @@ impl OnyxExplorer {
         match TerminalSession::spawn(&cwd, shell, TerminalSize::DEFAULT) {
             Ok(session) => {
                 self.terminal_generation = session.generation();
+                let pane = if self.dual_pane {
+                    self.active_pane
+                } else {
+                    PaneId::Primary
+                };
+                self.terminal_tab = self.terminal_tab_in_pane(pane);
                 self.terminal_cwd = Some(cwd);
                 self.terminal_error = None;
                 self.terminal_rows_cache = TerminalRowsCache::default();
@@ -1527,50 +1550,60 @@ impl OnyxExplorer {
         }
     }
 
-    /// Moves the shell to the folder the user is now browsing, if that is safe.
-    ///
-    /// Called after every directory change. The target is compared against
-    /// [`OnyxExplorer::terminal_current_directory`], so a shell that reports its own folder
-    /// through `OSC 7` is never sent a `cd` for the folder it already sits in. The write is
-    /// skipped - and remembered - while the panel holds the keyboard (the user is typing into
-    /// the shell) or while the shell is running a command; [`OnyxExplorer::try_apply_terminal_cwd`]
-    /// retries from the wake loop once that is over. Virtual folders (archives, remotes, the
-    /// Recycle Bin) have no shell counterpart, so they leave the shell where it is.
-    pub(crate) fn sync_terminal_cwd(&mut self, cx: &mut Context<Self>) {
-        if !self.config.terminal_follow_folder || !self.terminal_visible {
-            self.terminal_pending_cwd = None;
-            return;
-        }
-        if self
-            .terminal
-            .as_ref()
-            .is_none_or(|session| session.is_exited())
+    /// Follows directory changes made in the shell's own explorer tab.
+    /// The shell may be busy when navigation happens, so the wake loop retries the queued change.
+    pub(crate) fn sync_terminal_cwd(
+        &mut self,
+        pane: PaneId,
+        target: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.terminal_follow_folder
+            || !self.terminal_visible
+            || !terminal_tab_can_follow(self.terminal_tab, self.terminal_tab_in_pane(pane))
+            || self
+                .terminal
+                .as_ref()
+                .is_none_or(TerminalSession::is_exited)
         {
-            self.terminal_pending_cwd = None;
             return;
         }
-        let target = self.active_directory();
-        if !target.is_dir() {
+        self.clear_pending_terminal_cwd();
+        if Self::is_recycle_bin_path(target) {
             return;
         }
-        let target_key = normalize_folder_key(&target);
+        let target_key = normalize_folder_key(target);
         if self
             .terminal_current_directory()
             .as_deref()
             .is_some_and(|cwd| normalize_folder_key(cwd) == target_key)
         {
-            self.terminal_pending_cwd = None;
             return;
         }
-        if self.terminal_pending_folder() == Some(target.as_path()) {
-            // The same folder is already queued and the wake loop retries it: re-queueing it
-            // would only rewrite the hint the panel renders.
-            return;
-        }
-        self.terminal_pending_cwd = Some(target);
-        if self.try_apply_terminal_cwd() {
-            cx.notify();
-        }
+
+        // Verify the target on a worker; network and virtual paths may not be local directories.
+        let target = target.to_path_buf();
+        let cancel = CancellationToken::new();
+        self.terminal_cwd_request = cancel.clone();
+        let request = cancel.clone();
+        let (tx, rx) = oneshot::channel();
+        self.runtime.spawn_blocking(move || {
+            if !request.is_cancelled() {
+                let _ = tx.send(target.is_dir().then_some(target));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(target)) = rx.await {
+                let _ = this.update(cx, |explorer, cx| {
+                    if !cancel.is_cancelled() {
+                        explorer.terminal_pending_cwd = Some(target);
+                        explorer.try_apply_terminal_cwd();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Writes the pending `cd` once the shell may take one and the panel is not focused.
@@ -1591,7 +1624,10 @@ impl OnyxExplorer {
         let Some(target) = self.terminal_pending_cwd.clone() else {
             return false;
         };
-        if !self.config.terminal_follow_folder || !self.terminal_visible {
+        if !self.config.terminal_follow_folder
+            || !self.terminal_visible
+            || self.terminal_tab.is_none()
+        {
             self.terminal_pending_cwd = None;
             return true;
         }
@@ -1638,7 +1674,7 @@ impl OnyxExplorer {
         self.terminal_wake_task = None;
         self.terminal_rows_cache = TerminalRowsCache::default();
         self.terminal_cwd = None;
-        self.terminal_pending_cwd = None;
+        self.clear_pending_terminal_cwd();
         self.terminal_error = None;
         self.terminal_measured_box = None;
         self.terminal_has_focus = false;
@@ -1737,7 +1773,7 @@ impl OnyxExplorer {
     pub(crate) fn sync_terminal_for_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.terminal_visible {
             // A closed panel takes no `cd`; nothing may stay queued behind it.
-            self.terminal_pending_cwd = None;
+            self.clear_pending_terminal_cwd();
             self.terminal_has_focus = false;
             return;
         }
@@ -2055,9 +2091,25 @@ fn measure_terminal_cell_metrics(
         )
 }
 
+fn terminal_tab_can_follow(owner: Option<(PaneId, u64)>, source: Option<(PaneId, u64)>) -> bool {
+    owner.is_some() && owner == source
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_follows_only_the_tab_that_opened_the_shell() {
+        let owner = Some((PaneId::Primary, 1));
+        assert!(terminal_tab_can_follow(owner, owner));
+        assert!(!terminal_tab_can_follow(owner, Some((PaneId::Primary, 2))));
+        assert!(!terminal_tab_can_follow(
+            owner,
+            Some((PaneId::Secondary, 1))
+        ));
+        assert!(!terminal_tab_can_follow(None, None));
+    }
 
     #[test]
     fn cache_is_stale_only_when_generation_or_exit_changes() {

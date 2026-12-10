@@ -415,6 +415,77 @@ impl<'de> Deserialize<'de> for ThemeMode {
     }
 }
 
+/// User-selectable color for vector folder icons in file lists, grids, and drag previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FolderIconColor {
+    /// Classic warm yellow-gold folder (default).
+    #[default]
+    Yellow,
+    /// Clean crisp white folder.
+    White,
+    /// Deep obsidian black folder.
+    Black,
+    /// Neutral silver-gray folder.
+    Gray,
+    /// Cool cobalt blue folder.
+    Blue,
+    /// Soft violet-purple folder.
+    Purple,
+    /// Fresh emerald green folder.
+    Green,
+    /// Warm rose-red folder.
+    Red,
+    /// Vibrant tangerine orange folder.
+    Orange,
+}
+
+impl FolderIconColor {
+    /// All selectable folder colors in display order.
+    pub const ALL: [Self; 9] = [
+        Self::Yellow,
+        Self::White,
+        Self::Black,
+        Self::Gray,
+        Self::Blue,
+        Self::Purple,
+        Self::Green,
+        Self::Red,
+        Self::Orange,
+    ];
+
+    /// Human-readable label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Yellow => "Yellow",
+            Self::White => "White",
+            Self::Black => "Black",
+            Self::Gray => "Gray",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Green => "Green",
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+        }
+    }
+
+    /// Representative 24-bit RGB swatch color shown in Settings.
+    #[must_use]
+    pub const fn preview_rgb(self) -> u32 {
+        match self {
+            Self::Yellow => 0xefc158,
+            Self::White => 0xf4f4f6,
+            Self::Black => 0x26262c,
+            Self::Gray => 0x9ca3af,
+            Self::Blue => 0x60a5fa,
+            Self::Purple => 0xc084fc,
+            Self::Green => 0x4ade80,
+            Self::Red => 0xfb7185,
+            Self::Orange => 0xfb923c,
+        }
+    }
+}
+
 /// Visual style for vector folder icons in file lists, grids, and drag previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FolderIconStyle {
