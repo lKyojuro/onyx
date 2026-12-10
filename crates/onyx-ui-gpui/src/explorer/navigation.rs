@@ -680,6 +680,9 @@ impl OnyxExplorer {
             ..EnumerationOptions::default()
         };
 
+        // Archive, remote and share listings come back in source order; they are ordered with
+        // this spec on the worker that produced them, not when they land.
+        let task_sort = self.sort_spec;
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
         let flatten_active = self.flatten_mode;
@@ -694,24 +697,29 @@ impl OnyxExplorer {
             runtime.spawn(async move {
                 let res = remote::load_remote_dir_async(vpath, creds, show_hidden, cancel)
                     .await
-                    .map(|entries| (entries, false, None));
+                    .map(|mut entries| {
+                        sort_entries(&mut entries, task_sort);
+                        (entries, false, None)
+                    });
                 let _ = tx.send(res);
             });
         } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
                 let res = load_archive_dir_async(vpath, cached_archive, archive_password, cancel)
                     .await
-                    .map(|(entries, cache_upd)| (entries, false, cache_upd));
+                    .map(|(mut entries, cache_upd)| {
+                        sort_entries(&mut entries, task_sort);
+                        (entries, false, cache_upd)
+                    });
                 let _ = tx.send(res);
             });
         } else if let Some(server) = bare_server {
             runtime.spawn_blocking(move || {
                 let result = enumerate_server_shares(&server, false).map(|shares| {
-                    (
-                        shares.into_iter().map(remote_share_to_entry).collect(),
-                        false,
-                        None,
-                    )
+                    let mut entries: Vec<FileEntry> =
+                        shares.into_iter().map(remote_share_to_entry).collect();
+                    sort_entries(&mut entries, task_sort);
+                    (entries, false, None)
                 });
                 let _ = tx.send(result);
             });
@@ -749,11 +757,10 @@ impl OnyxExplorer {
                 }
                 explorer.is_loading = false;
                 match result {
-                    Ok((mut entries, truncated, cache_upd)) => {
+                    Ok((entries, truncated, cache_upd)) => {
                         if let Some((arch_path, len, mtime, full_entries)) = cache_upd {
                             explorer.cache_archive_listing(arch_path, len, mtime, full_entries);
                         }
-                        sort_entries(&mut entries, explorer.sort_spec);
                         explorer.flatten_truncated = truncated;
                         if !flatten_active {
                             explorer.directories.put(path.clone(), entries.clone());
@@ -1101,6 +1108,8 @@ impl OnyxExplorer {
             ..EnumerationOptions::default()
         };
 
+        // Same rule as the primary pane: the unsorted sources are ordered on their worker.
+        let task_sort = self.secondary.sort_spec;
         let runtime = Arc::clone(&self.runtime);
         let path_for_task = path.clone();
         type SecArchiveCache = Option<(PathBuf, u64, u64, Vec<ArchiveEntry>)>;
@@ -1112,22 +1121,29 @@ impl OnyxExplorer {
             runtime.spawn(async move {
                 let res = remote::load_remote_dir_async(vpath, creds, show_hidden, cancel)
                     .await
-                    .map(|entries| (entries, None));
+                    .map(|mut entries| {
+                        sort_entries(&mut entries, task_sort);
+                        (entries, None)
+                    });
                 let _ = tx.send(res);
             });
         } else if let Some(vpath) = virtual_archive {
             runtime.spawn(async move {
-                let res =
-                    load_archive_dir_async(vpath, cached_archive, archive_password, cancel).await;
+                let res = load_archive_dir_async(vpath, cached_archive, archive_password, cancel)
+                    .await
+                    .map(|(mut entries, cache_upd)| {
+                        sort_entries(&mut entries, task_sort);
+                        (entries, cache_upd)
+                    });
                 let _ = tx.send(res);
             });
         } else if let Some(server) = bare_server {
             runtime.spawn_blocking(move || {
                 let result = enumerate_server_shares(&server, false).map(|shares| {
-                    (
-                        shares.into_iter().map(remote_share_to_entry).collect(),
-                        None,
-                    )
+                    let mut entries: Vec<FileEntry> =
+                        shares.into_iter().map(remote_share_to_entry).collect();
+                    sort_entries(&mut entries, task_sort);
+                    (entries, None)
                 });
                 let _ = tx.send(result);
             });
@@ -1151,11 +1167,10 @@ impl OnyxExplorer {
                 }
                 explorer.secondary.is_loading = false;
                 match result {
-                    Ok((mut entries, cache_upd)) => {
+                    Ok((entries, cache_upd)) => {
                         if let Some((arch_path, len, mtime, full_entries)) = cache_upd {
                             explorer.cache_archive_listing(arch_path, len, mtime, full_entries);
                         }
-                        sort_entries(&mut entries, explorer.secondary.sort_spec);
                         explorer.directories.put(path.clone(), entries.clone());
                         let kept_root = same_path(explorer.secondary.tree_state.root(), &path);
                         if kept_root {
